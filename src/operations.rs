@@ -1,0 +1,975 @@
+use crate::{
+    duplicates::{self, Copy, Report},
+    gdu::Scan,
+    model::{Id, Index, Settings},
+    platform::{self, Fingerprint, Identity},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[cfg(target_os = "macos")]
+mod local;
+#[cfg(target_os = "macos")]
+pub use local::LocalRemoval;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Target {
+    pub path: PathBuf,
+    pub bytes: u64,
+    #[serde(default)]
+    pub size_unknown: bool,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_reasons: Vec<String>,
+    #[serde(default)]
+    pub verified_copy: bool,
+    #[serde(default)]
+    pub rescue_copy: bool,
+    fingerprint: Option<Fingerprint>,
+}
+
+impl Target {
+    /// Saving a bookmark grants no permission to modify its path. Removal still
+    /// requires the indexed policy, matching identity, and a fresh review.
+    pub fn bookmark(path: PathBuf, bytes: u64, folder: bool, reason: String) -> Self {
+        let fingerprint = finder_fingerprint(&path, folder).ok();
+        Self {
+            path,
+            bytes,
+            size_unknown: false,
+            reason,
+            fingerprint,
+            other_reasons: Vec::new(),
+            verified_copy: false,
+            rescue_copy: false,
+        }
+    }
+
+    pub fn verified_copy(copy: &Copy) -> Self {
+        Self {
+            path: copy.path.clone(),
+            bytes: copy.allocated,
+            size_unknown: false,
+            reason: "Verified duplicate".into(),
+            other_reasons: Vec::new(),
+            verified_copy: true,
+            rescue_copy: false,
+            fingerprint: Some(copy.fingerprint.clone()),
+        }
+    }
+
+    pub fn merge_evidence(&mut self, previous: &Self) {
+        if self.fingerprint != previous.fingerprint {
+            return;
+        }
+        self.verified_copy |= previous.verified_copy;
+        self.rescue_copy |= previous.rescue_copy;
+        for reason in std::iter::once(&previous.reason).chain(&previous.other_reasons) {
+            if reason != &self.reason && !self.other_reasons.contains(reason) {
+                self.other_reasons.push(reason.clone());
+            }
+        }
+    }
+
+    pub fn reasons(&self) -> String {
+        std::iter::once(&self.reason)
+            .chain(&self.other_reasons)
+            .map(|reason| {
+                if reason == "Old installers" && !crate::analytics::installer_file(&self.path) {
+                    "Saved under the previous archive rule"
+                } else {
+                    reason.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    pub fn matches_review(&self, review: &FinderReview) -> bool {
+        platform::volume_alias(&self.path) == platform::volume_alias(&review.path)
+            && self.fingerprint.as_ref() == Some(&review.fingerprint)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Trash,
+    Permanent,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Outcome {
+    pub at: i64,
+    pub path: PathBuf,
+    pub action: String,
+    pub result: String,
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder_witness: Option<FinderWitness>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FinderWitness {
+    parent: Identity,
+    item: Fingerprint,
+    folder: bool,
+}
+
+impl FinderWitness {
+    pub fn observe(&self, path: &Path) -> Result<bool> {
+        ensure!(
+            finder_fingerprint(path.parent().context("Missing parent folder")?, true)?.identity
+                == self.parent,
+            "The original parent folder changed identity"
+        );
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+            Ok(_) => {
+                ensure!(
+                    finder_fingerprint(path, self.folder)? == self.item,
+                    "The original path now contains a changed item"
+                );
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn check_policy(path: &Path, root: &Path, settings: &Settings, signed_bundle: bool) -> Result<()> {
+    ensure!(
+        path != root && platform::beneath(path, root),
+        "Target is outside the scanned root"
+    );
+    ensure!(
+        (signed_bundle || !platform::protected(path)) && !platform::cloud_location(path),
+        "Protected system, application, backup, cloud, or dependency location"
+    );
+    ensure!(
+        !settings
+            .protected
+            .iter()
+            .chain(&settings.exclusions)
+            .chain(managed_workspace_roots(settings))
+            .any(|p| platform::protection_contains(p, path)),
+        "Target is in an excluded or protected location"
+    );
+    Ok(())
+}
+
+pub fn restriction(scan: &Scan, id: Id, settings: &Settings) -> Result<()> {
+    ensure!(
+        !scan.index.get(id).folder,
+        "Folder contents require a separate removal review."
+    );
+    indexed_restriction(scan, id, settings, false)
+}
+
+fn indexed_restriction(
+    scan: &Scan,
+    id: Id,
+    settings: &Settings,
+    signed_bundle: bool,
+) -> Result<()> {
+    let n = scan.index.get(id);
+    ensure!(
+        !scan.no_delete,
+        "Changes are disabled by GDU policy or policy could not be verified"
+    );
+    ensure!(n.parent.is_some(), "Scanned roots are protected");
+    ensure!(
+        !n.a.notreg && !n.unsafe_name,
+        "Links and ambiguous paths are protected"
+    );
+    ensure!(!n.a.hlnkc, "Hard-linked files are protected");
+    ensure!(
+        signed_bundle || !matches!(n.category, 0 | 1 | 10 | 12 | 18 | 24 | 26),
+        "Application, system, dependency, environment, or backup item"
+    );
+    ensure!(
+        !scan
+            .index
+            .ancestors(id)
+            .any(|i| scan.index.get(i).a.read_error),
+        "GDU reported incomplete access along this path"
+    );
+    let path = scan.index.path(id);
+    let root = scan.index.path(scan.index.root(id));
+    check_policy(&path, &root, &scan.settings, signed_bundle)?;
+    check_policy(&path, &root, settings, signed_bundle)
+}
+
+/// A reviewed item for a Finder handoff. The plan has no filesystem mutation capability.
+#[derive(Debug)]
+pub struct FinderReview {
+    pub entries: Range<Id>,
+    pub path: PathBuf,
+    pub allocated: u64,
+    pub folder: bool,
+    pub shared: bool,
+    fingerprint: Fingerprint,
+    parent: Identity,
+    subtree: Option<blake3::Hash>,
+    scan_root: PathBuf,
+    signed_bundle: bool,
+    #[cfg(target_os = "macos")]
+    application: Option<crate::inventory::review::VerifiedBundle>,
+}
+
+impl FinderReview {
+    pub fn application_identifier(&self) -> Option<&str> {
+        #[cfg(target_os = "macos")]
+        return self.application.as_ref().map(|app| app.identifier());
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    pub fn witness(&self) -> FinderWitness {
+        FinderWitness {
+            parent: self.parent.clone(),
+            item: self.fingerprint.clone(),
+            folder: self.folder,
+        }
+    }
+
+    pub fn prepare(
+        scan: &Scan,
+        id: Id,
+        settings: &Settings,
+        retained: Option<Id>,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        Self::prepare_scoped(scan, id, settings, retained, false, cancel)
+    }
+
+    fn prepare_scoped(
+        scan: &Scan,
+        id: Id,
+        settings: &Settings,
+        retained: Option<Id>,
+        signed_bundle: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        indexed_restriction(scan, id, settings, signed_bundle)?;
+        let index = &scan.index;
+        let node = index.get(id);
+        let path = index.path(id);
+        let scan_root = index.path(index.root(id));
+        let entries = id..node.end;
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        ensure!(
+            !retained.is_some_and(|id| entries.contains(&id)),
+            "This selection contains a retained duplicate copy"
+        );
+        if node.folder {
+            check_folder_policy(&path, settings)?;
+            check_folder_policy(&path, &scan.settings)?;
+        }
+        let fingerprint = finder_fingerprint(&path, node.folder)?;
+        #[cfg(target_os = "macos")]
+        let cutoff = {
+            let start = scan.started_at.duration_since(std::time::UNIX_EPOCH)?;
+            (
+                i64::try_from(start.as_secs())?,
+                i64::from(start.subsec_nanos()),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        ensure!(
+            fingerprint.changed.is_some_and(|stamp| stamp <= cutoff),
+            "The item changed after the scan began. Rescan before continuing."
+        );
+        let parent = path
+            .parent()
+            .context("The selection has no parent folder")?;
+        #[cfg(target_os = "macos")]
+        platform::check_finder_permissions(&path, parent)?;
+        let parent = finder_fingerprint(parent, true)?.identity;
+        let root_identity = finder_fingerprint(&scan_root, true)?.identity;
+        #[cfg(unix)]
+        ensure!(
+            scan.root_identity(&scan_root) == Some(&root_identity),
+            "The scan root changed identity or could not be identified. Rescan before continuing."
+        );
+        ensure!(
+            root_identity.volume == fingerprint.identity.volume
+                && parent.volume == fingerprint.identity.volume,
+            "The selection crosses a volume boundary"
+        );
+        if !node.folder {
+            ensure!(fingerprint.links == 1, "Hard-linked files are protected");
+            ensure!(
+                matches_scan_file(index, id, &fingerprint),
+                "File changed since scanning. Rescan it before reviewing deletion."
+            );
+        }
+        #[cfg(target_os = "macos")]
+        let (subtree, shared) = if node.folder {
+            let (digest, shared) = verify_folder(
+                index,
+                id,
+                signed_bundle.then_some(path.as_path()),
+                FolderCheck {
+                    volume: fingerprint.identity.volume,
+                    cutoff,
+                    relocation: None,
+                    fingerprints: None,
+                },
+                cancel,
+            )?;
+            (Some(digest), shared)
+        } else {
+            let (file, live) = platform::open_metadata(&path)?;
+            ensure!(
+                platform::live_fingerprint(&live) == fingerprint,
+                "File changed during review"
+            );
+            (
+                None,
+                platform::clone_references(&file).is_some_and(|count| count > 1),
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (subtree, shared) = (None, false);
+        Ok(Self {
+            entries,
+            path,
+            allocated: node.a.allocated,
+            folder: node.folder,
+            shared: shared || node.a.shared != 0,
+            fingerprint,
+            parent,
+            subtree,
+            scan_root,
+            signed_bundle,
+            #[cfg(target_os = "macos")]
+            application: None,
+        })
+    }
+
+    pub fn revalidate(&self, settings: &Settings) -> Result<()> {
+        self.revalidate_saved_policy(settings)?;
+        ensure!(
+            finder_fingerprint(&self.path, self.folder)? == self.fingerprint,
+            "The item changed during review. Rescan before continuing."
+        );
+        ensure!(
+            finder_fingerprint(self.path.parent().context("Missing parent folder")?, true)?
+                .identity
+                == self.parent,
+            "The parent folder moved or changed identity"
+        );
+        Ok(())
+    }
+
+    fn revalidate_saved_policy(&self, settings: &Settings) -> Result<()> {
+        check_policy(&self.path, &self.scan_root, settings, self.signed_bundle)?;
+        if self.folder {
+            check_folder_policy(&self.path, settings)?;
+        }
+        Ok(())
+    }
+}
+
+fn matches_scan_file(index: &Index, id: Id, fingerprint: &Fingerprint) -> bool {
+    let inode = index.get(id).a.inode;
+    fingerprint.identity.inode != 0
+        && (inode == 0 || inode == fingerprint.identity.inode)
+        && duplicates::matches_scan(index, id, fingerprint)
+}
+
+#[cfg(target_os = "macos")]
+struct FolderCheck<'a> {
+    volume: u64,
+    cutoff: (i64, i64),
+    relocation: Option<(&'a Path, &'a Path)>,
+    fingerprints: Option<&'a mut Vec<Fingerprint>>,
+}
+
+#[cfg(target_os = "macos")]
+fn verify_folder(
+    index: &Index,
+    root: Id,
+    bundle: Option<&Path>,
+    mut check: FolderCheck<'_>,
+    cancel: &AtomicBool,
+) -> Result<(blake3::Hash, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut digest = blake3::Hasher::new();
+    let mut shared = false;
+    for id in root..index.get(root).end {
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        let node = index.get(id);
+        let path = index.path(id);
+        if id != root {
+            ensure!(
+                !node.a.read_error
+                    && !node.a.notreg
+                    && !node.a.hlnkc
+                    && !node.unsafe_name
+                    && bundle.map_or_else(
+                        || !matches!(node.category, 0 | 1 | 10 | 12 | 18 | 24 | 26)
+                            && !platform::protected(&path),
+                        |bundle| crate::inventory::review::content_allowed(&path, bundle)
+                    )
+                    && !platform::cloud_location(&path),
+                "The scan recorded a protected, linked or inaccessible descendant: {}",
+                path.display()
+            );
+        }
+        let relocated;
+        let live = if let Some((source, destination)) = check.relocation {
+            relocated = destination.join(path.strip_prefix(source)?);
+            &relocated
+        } else {
+            &path
+        };
+        let (file, meta) = platform::open_metadata(live)?;
+        platform::check_mutable_flags(&meta)?;
+        let fp = platform::live_fingerprint(&meta);
+        ensure!(
+            fp.identity.volume == check.volume
+                && meta.is_dir() == node.folder
+                && ((id == root && check.relocation.is_some())
+                    || fp.changed.is_some_and(|stamp| stamp <= check.cutoff)),
+            "A descendant changed or crossed a volume boundary: {}",
+            path.display()
+        );
+        if node.folder {
+            let live = platform::folder_entry_count(&file)
+                .with_context(|| format!("Checking {}", path.display()))?;
+            ensure!(
+                index.children(id).count() == live as usize,
+                "A folder's current entries differ from the scan: {}",
+                path.display()
+            );
+            ensure!(
+                platform::live_fingerprint(&file.metadata()?) == fp,
+                "Folder changed during review"
+            );
+        } else {
+            ensure!(
+                fp.links == 1 && matches_scan_file(index, id, &fp),
+                "A descendant is linked or changed since scanning: {}",
+                path.display()
+            );
+            shared |= node.a.shared != 0
+                || platform::clone_references(&file).is_some_and(|count| count > 1);
+        }
+        for field in [
+            fp.identity.inode,
+            fp.links,
+            fp.len,
+            meta.mtime() as u64,
+            meta.mtime_nsec() as u64,
+        ] {
+            digest.update(&field.to_le_bytes());
+        }
+        // The reviewed root has its own fingerprint. Moving it changes its ctime.
+        if id != root {
+            digest.update(&meta.ctime().to_le_bytes());
+            digest.update(&meta.ctime_nsec().to_le_bytes());
+        }
+        if let Some(fingerprints) = &mut check.fingerprints {
+            fingerprints.push(fp);
+        }
+    }
+    Ok((digest.finalize(), shared))
+}
+
+pub const FINDER_BATCH_LIMIT: usize = 256;
+
+#[derive(Debug)]
+pub struct FinderBatch {
+    pub parent: PathBuf,
+    pub items: Vec<FinderReview>,
+    pub remaining: usize,
+    pub overlapping: usize,
+    pub method: Method,
+    pub rescue_ids: HashSet<Id>,
+    verified_copies: Vec<(Id, PathBuf, Fingerprint)>,
+}
+
+impl FinderBatch {
+    #[cfg(target_os = "macos")]
+    pub fn prepare_application(
+        scan: &Scan,
+        app: &crate::inventory::Application,
+        settings: &Settings,
+        retained: &[Id],
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let path = app
+            .location
+            .as_ref()
+            .context("No installed bundle was observed")?;
+        let id = scan
+            .index
+            .find_alias(path)
+            .context("Scan the folder containing this application before preparing removal")?;
+        Self::prepare_scanned_application(
+            scan,
+            id,
+            Some(&app.identifier),
+            settings,
+            retained,
+            cancel,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_scanned_application(
+        scan: &Scan,
+        id: Id,
+        expected_identifier: Option<&str>,
+        settings: &Settings,
+        retained: &[Id],
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        indexed_restriction(scan, id, settings, true)?;
+        crate::gdu::verify_review_policy(scan)?;
+        let indexed = scan.index.get(id);
+        ensure!(
+            indexed.end.saturating_sub(id) <= 24_000 && indexed.a.apparent <= 4 << 30,
+            "The bundle exceeds safe review limits"
+        );
+        let mut item = FinderReview::prepare_scoped(
+            scan,
+            id,
+            settings,
+            first_retained(retained, id..scan.index.get(id).end),
+            true,
+            cancel,
+        )?;
+        let authority = crate::inventory::review::inspect(scan, id, expected_identifier, cancel)?;
+        item.revalidate(settings)?;
+        ensure!(item.path == authority.path(), "The selected bundle changed");
+        item.application = Some(authority);
+        Ok(Self {
+            parent: item
+                .path
+                .parent()
+                .context("The bundle has no parent")?
+                .to_owned(),
+            items: vec![item],
+            remaining: 0,
+            overlapping: 0,
+            method: Method::Trash,
+            rescue_ids: HashSet::new(),
+            verified_copies: Vec::new(),
+        })
+    }
+
+    pub fn application_identifier(&self) -> Option<&str> {
+        self.items
+            .iter()
+            .find_map(FinderReview::application_identifier)
+    }
+
+    pub fn application_team(&self) -> Option<&str> {
+        #[cfg(target_os = "macos")]
+        return self
+            .items
+            .iter()
+            .find_map(|item| item.application.as_ref())
+            .and_then(|app| app.team());
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    pub fn prepare(
+        scan: &Scan,
+        ids: &[Id],
+        anchor: Id,
+        settings: &Settings,
+        retained: &[Id],
+        method: Method,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let index = &scan.index;
+        ensure!(!ids.is_empty(), "Select files or folders first");
+        ensure!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "Selection is ambiguous"
+        );
+        ensure!(
+            ids.last()
+                .is_some_and(|&id| (id as usize) < index.nodes.len()),
+            "Selection no longer refers to the scanned index"
+        );
+        ensure!(
+            ids.binary_search(&anchor).is_ok(),
+            "Choose an item from the selection"
+        );
+        #[cfg(target_os = "macos")]
+        if ids.len() == 1
+            && index.get(anchor).folder
+            && crate::inventory::review::standalone_location(
+                &index.path(anchor),
+                dirs::home_dir().as_deref(),
+            )
+        {
+            ensure!(
+                method == Method::Trash,
+                "Application bundles are reviewed for Trash"
+            );
+            return Self::prepare_scanned_application(
+                scan, anchor, None, settings, retained, cancel,
+            );
+        }
+        let position = ids.partition_point(|&id| id <= anchor);
+        let anchor = ids[..position]
+            .iter()
+            .copied()
+            .find(|&id| index.get(id).end > anchor)
+            .context("The selected folder group is no longer available")?;
+        let parent = index
+            .get(anchor)
+            .parent
+            .context("Scan roots are protected. Choose an item inside the scanned root.")?;
+        let mut batch = Self {
+            parent: index.path(parent),
+            items: Vec::new(),
+            remaining: 0,
+            overlapping: 0,
+            method,
+            rescue_ids: HashSet::new(),
+            verified_copies: Vec::new(),
+        };
+        let mut covered = 0;
+        for &id in ids {
+            ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+            if id < covered {
+                batch.overlapping += 1;
+                continue;
+            }
+            let node = index.get(id);
+            covered = node.end;
+            if node.parent != Some(parent) || batch.items.len() >= FINDER_BATCH_LIMIT {
+                batch.remaining += 1;
+                continue;
+            }
+            let keeper = first_retained(retained, id..node.end);
+            let review = FinderReview::prepare(scan, id, settings, keeper, cancel)
+                .with_context(|| format!("Reviewing {}", index.path(id).display()))?;
+            batch.items.push(review);
+        }
+        ensure!(
+            !batch.items.is_empty(),
+            "No selected items belong to this folder group"
+        );
+        Ok(batch)
+    }
+
+    pub fn prepare_basket(
+        scan: &Scan,
+        bookmarks: &std::collections::BTreeMap<Id, Target>,
+        settings: &Settings,
+        retained: &[Id],
+        method: Method,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let mut combined: Option<Self> = None;
+        let mut verified_copies = Vec::new();
+        let mut covered = 0;
+        for (&id, bookmark) in bookmarks {
+            ensure!(!cancel.load(Ordering::Relaxed), "Review cancelled");
+            ensure!((id as usize) < scan.index.nodes.len(), "The scan changed");
+            let path = scan.index.path(id);
+            if bookmark.verified_copy || bookmark.rescue_copy {
+                let stamp = bookmark
+                    .fingerprint
+                    .as_ref()
+                    .context("Verify this copy again")?;
+                verified_copies.push((id, path.clone(), stamp.clone()));
+            }
+            if id < covered {
+                ensure!(
+                    !bookmark.rescue_copy,
+                    "Review this installer separately from its enclosing folder"
+                );
+                let fingerprint = finder_fingerprint(&path, scan.index.get(id).folder)?;
+                ensure!(
+                    platform::volume_alias(&bookmark.path) == platform::volume_alias(&path)
+                        && bookmark.fingerprint.as_ref() == Some(&fingerprint),
+                    "A nested item changed. Inspect it and add it again."
+                );
+                combined.as_mut().expect("covering folder").overlapping += 1;
+                continue;
+            }
+            let mut next = Self::prepare(scan, &[id], id, settings, retained, method, cancel)?;
+            ensure!(
+                bookmark.matches_review(&next.items[0]),
+                "A queued file changed. Inspect {} and add it again if appropriate.",
+                bookmark.path.display()
+            );
+            if bookmark.rescue_copy {
+                ensure!(
+                    method == Method::Trash,
+                    "Free-space plan items require Trash"
+                );
+                next.rescue_ids.insert(id);
+            }
+            covered = next.items[0].entries.end;
+            if let Some(batch) = &mut combined {
+                batch.items.append(&mut next.items);
+                batch.rescue_ids.extend(next.rescue_ids);
+            } else {
+                combined = Some(next);
+            }
+        }
+        let mut batch = combined.context("Select at least one item for review")?;
+        batch.verified_copies = verified_copies;
+        Ok(batch)
+    }
+
+    pub fn finder_compatible(&self) -> bool {
+        self.items.len() <= FINDER_BATCH_LIMIT
+            && self
+                .items
+                .iter()
+                .all(|item| item.path.parent() == Some(self.parent.as_path()))
+    }
+
+    pub fn revalidate(
+        &self,
+        scan: &Scan,
+        settings: &Settings,
+        retained: &[Id],
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        crate::gdu::verify_review_policy(scan)?;
+        let saved = crate::history::read_settings()?;
+        for item in &self.items {
+            item.revalidate_saved_policy(&saved)?;
+            item.revalidate(settings)?;
+            let current = FinderReview::prepare_scoped(
+                scan,
+                item.entries.start,
+                settings,
+                first_retained(retained, item.entries.clone()),
+                item.signed_bundle,
+                cancel,
+            )?;
+            ensure!(
+                current.path == item.path
+                    && current.fingerprint == item.fingerprint
+                    && current.parent == item.parent
+                    && current.subtree == item.subtree
+                    && current.shared == item.shared,
+                "Item or descendants changed during review: {}",
+                item.path.display()
+            );
+            #[cfg(target_os = "macos")]
+            if let Some(application) = &item.application {
+                ensure!(
+                    self.method == Method::Trash && application.path() == item.path,
+                    "A reviewed bundle can only be moved to Trash at its verified path"
+                );
+                let signed = crate::inventory::review::inspect(
+                    scan,
+                    item.entries.start,
+                    Some(application.identifier()),
+                    cancel,
+                )?;
+                ensure!(
+                    &signed == application,
+                    "Application signing information changed"
+                );
+                item.revalidate(settings)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn revalidate_rescue(&self, report: &Report) -> Result<()> {
+        ensure!(
+            self.method == Method::Trash,
+            "Storage Rescue requires Trash"
+        );
+        for item in self.items.iter().filter(|item| {
+            self.rescue_ids.is_empty() || self.rescue_ids.contains(&item.entries.start)
+        }) {
+            ensure!(
+                item.entries.len() == 1 && !item.folder && !item.shared,
+                "Storage Rescue requires individually allocated regular files"
+            );
+            let id = item.entries.start;
+            let (_, copy) = report
+                .non_keeper(id)
+                .context("Duplicate evidence is unavailable")?;
+            ensure!(
+                copy.path == item.path
+                    && !copy.shared
+                    && !copy.protected
+                    && crate::rescue::independent(&item.path, &copy.fingerprint),
+                "A Rescue copy changed or its allocation is no longer verified"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn require_selected_duplicate_evidence(&mut self, report: &Report) {
+        for item in &self.items {
+            let id = item.entries.start;
+            if report.membership.contains_key(&id) {
+                self.verified_copies
+                    .push((id, item.path.clone(), item.fingerprint.clone()));
+            }
+        }
+    }
+
+    pub fn confirm_duplicate_copies<'a>(
+        &self,
+        report: impl Into<Option<&'a Report>>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Copy>> {
+        let report = report.into();
+        for (id, path, stamp) in &self.verified_copies {
+            ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+            ensure!(
+                report
+                    .and_then(|r| r.non_keeper(*id))
+                    .is_some_and(|(_, copy)| !copy.protected
+                        && copy.path == *path
+                        && copy.fingerprint == *stamp),
+                "Verify duplicates and review the keeper again for {}",
+                path.display()
+            );
+        }
+        let Some(report) = report else {
+            return Ok(Vec::new());
+        };
+        let mut checked = HashSet::new();
+        let mut keepers = Vec::new();
+        for item in &self.items {
+            for id in item.entries.clone() {
+                ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+                if report.membership.contains_key(&id) {
+                    let (group_index, selected) = report.non_keeper(id).context(
+                        "The selection contains a retained copy or outdated duplicate evidence",
+                    )?;
+                    let group = &report.groups[group_index];
+                    duplicates::confirm(
+                        &selected.path,
+                        &selected.fingerprint,
+                        &group.files[0],
+                        cancel,
+                    )
+                    .with_context(|| format!("Rechecking duplicate {}", selected.path.display()))?;
+                    if checked.insert(group_index) {
+                        keepers.push(group.files[0].clone());
+                    }
+                }
+            }
+        }
+        Ok(keepers)
+    }
+
+    pub fn revalidate_duplicate_keepers(keepers: &[Copy]) -> Result<()> {
+        for keeper in keepers {
+            ensure!(
+                duplicates::retained_copy_is_current(keeper),
+                "The retained duplicate changed before Finder handoff: {}",
+                keeper.path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Check the identities again at handoff, following any long verification work.
+    pub fn revalidate_paths(&self, settings: &Settings) -> Result<()> {
+        let saved = crate::history::read_settings()?;
+        for item in &self.items {
+            item.revalidate_saved_policy(&saved)?;
+            item.revalidate(settings)?;
+        }
+        Ok(())
+    }
+
+    pub fn original_path_absent(item: &FinderReview) -> Result<bool> {
+        item.witness().observe(&item.path)
+    }
+}
+
+fn first_retained(retained: &[Id], range: Range<Id>) -> Option<Id> {
+    retained
+        .get(retained.partition_point(|&id| id < range.start))
+        .copied()
+        .filter(|&id| range.contains(&id))
+}
+
+fn managed_workspace_roots(settings: &Settings) -> impl Iterator<Item = &PathBuf> {
+    use crate::workspace::catalog::Module;
+    settings
+        .workspace_rules
+        .iter()
+        .filter(|rule| matches!(rule.module, Module::Models | Module::Infrastructure))
+        .map(|rule| &rule.root)
+}
+
+fn check_folder_policy(path: &Path, settings: &Settings) -> Result<()> {
+    ensure!(
+        !settings
+            .exclusions
+            .iter()
+            .chain(&settings.protected)
+            .chain(managed_workspace_roots(settings))
+            .any(|other| {
+                platform::protection_contains(path, other)
+                    || platform::canonical(other)
+                        .is_ok_and(|resolved| platform::protection_contains(path, &resolved))
+            }),
+        "This folder contains excluded or protected locations"
+    );
+    Ok(())
+}
+
+fn finder_fingerprint(path: &Path, folder: bool) -> Result<Fingerprint> {
+    if folder {
+        #[cfg(unix)]
+        return platform::capture_directory(path);
+        #[cfg(not(unix))]
+        anyhow::bail!("Folder review is available in the macOS preview");
+    }
+    platform::capture(path)
+}
+
+pub fn target(
+    scan: &Scan,
+    id: Id,
+    settings: &Settings,
+    duplicates: Option<&Report>,
+    reason: String,
+) -> Result<Target> {
+    restriction(scan, id, settings)?;
+    let index = &scan.index;
+    let node = index.get(id);
+    let path = index.path(id);
+    let fingerprint = platform::capture(&path)?;
+    ensure!(fingerprint.links == 1, "Hard-linked files are protected");
+    ensure!(
+        duplicates::matches_scan(index, id, &fingerprint),
+        "File changed since scanning. Rescan it before making changes."
+    );
+    if let Some((_, i)) = duplicates.and_then(|r| r.membership.get(&id).copied()) {
+        ensure!(i != 0, "This copy is marked for retention in Duplicates");
+    }
+    Ok(Target {
+        path,
+        bytes: node.a.allocated,
+        size_unknown: false,
+        reason,
+        other_reasons: Vec::new(),
+        verified_copy: duplicates.is_some_and(|r| r.membership.contains_key(&id)),
+        rescue_copy: false,
+        fingerprint: Some(fingerprint),
+    })
+}

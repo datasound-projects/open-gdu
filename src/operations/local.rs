@@ -1,0 +1,697 @@
+use super::*;
+use objc2::rc::autoreleasepool;
+use objc2_foundation::{NSFileManager, NSString, NSURL};
+use std::{
+    ffi::{CStr, CString},
+    fs::{File, Metadata},
+    io,
+    mem::MaybeUninit,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
+    },
+};
+
+pub struct LocalRemoval {
+    pub outcomes: Vec<Outcome>,
+    pub changed: bool,
+}
+
+const PERMANENT_ENTRY_LIMIT: usize = 24_000;
+
+struct VerifiedStage {
+    root: Fingerprint,
+    members: Vec<Fingerprint>,
+}
+
+impl FinderBatch {
+    pub fn can_remove_here(&self) -> bool {
+        !cfg!(debug_assertions)
+            && (self.method == Method::Trash
+                || (self.application_identifier().is_none()
+                    && self
+                        .items
+                        .iter()
+                        .all(|item| item.entries.len() <= PERMANENT_ENTRY_LIMIT)))
+    }
+
+    /// Consume the exact review approved in the modal. Nothing is resumed from the journal.
+    pub fn remove_here(
+        self,
+        scan: &Scan,
+        settings: &Settings,
+        retained: &[Id],
+        duplicates: Option<&Report>,
+        cancel: &AtomicBool,
+        confirmation: &str,
+    ) -> Result<LocalRemoval> {
+        ensure!(self.can_remove_here(), "Use Finder for this selection");
+        ensure!(
+            self.method != Method::Permanent || confirmation == "DELETE",
+            "Permanent deletion requires the typed confirmation"
+        );
+        let _removal_lock = crate::history::lock_removal()?;
+        self.revalidate(scan, settings, retained, cancel)?;
+        crate::history::validate_removal_journal()?;
+        let keepers = self.confirm_duplicate_copies(duplicates, cancel)?;
+        if !self.rescue_ids.is_empty() {
+            self.revalidate_rescue(duplicates.context("Verify the installer copies again")?)?;
+        }
+        self.revalidate_paths(settings)?;
+        Self::revalidate_duplicate_keepers(&keepers)?;
+        let mut results = LocalRemoval {
+            outcomes: Vec::with_capacity(self.items.len()),
+            changed: false,
+        };
+        for item in &self.items {
+            let rescue_copy = self.rescue_ids.contains(&item.entries.start);
+            let action = match self.method {
+                Method::Trash if item.application.is_some() => "Application bundle · Move to Trash",
+                Method::Trash if rescue_copy => "Free-space target · Move to Trash",
+                Method::Trash => "Move to Trash",
+                Method::Permanent => "Delete permanently",
+            };
+            let mut outcome = Outcome {
+                at: crate::model::now(),
+                path: item.path.clone(),
+                action: action.into(),
+                result: String::new(),
+                verified: false,
+                finder_witness: None,
+            };
+            let key = crate::history::journal_key();
+            let mut operation = || -> Result<PathBuf> {
+                ensure!(
+                    !cancel.load(Ordering::Relaxed),
+                    "Cancelled before moving this item"
+                );
+                Self::revalidate_duplicate_keepers(&keepers)?;
+                item.revalidate(settings)?;
+                let mut staged = Staging::new(item)?;
+                outcome.result = format!(
+                    "Approved. If interrupted, check the original path, Trash and {}.",
+                    staged.payload.display()
+                );
+                crate::history::record(&key, &outcome)
+                    .context("Could not write the removal journal")?;
+                item.revalidate_saved_policy(&crate::history::read_settings()?)?;
+                item.revalidate(settings)?;
+                ensure!(
+                    !cancel.load(Ordering::Relaxed),
+                    "Cancelled before moving this item"
+                );
+                if rescue_copy {
+                    ensure!(
+                        crate::rescue::independent(&item.path, &item.fingerprint),
+                        "Installer allocation changed during review"
+                    );
+                }
+                staged.take(item)?;
+                results.changed = true;
+                let mut removed = 0;
+                let moved = staged
+                    .check(item, scan, self.method, cancel)
+                    .and_then(|checked| {
+                        item.revalidate_saved_policy(&crate::history::read_settings()?)?;
+                        Self::revalidate_duplicate_keepers(&keepers)?;
+                        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled before removal");
+                        staged.finish(item, scan, self.method, checked, cancel, &mut removed)
+                    });
+                match moved {
+                    Ok(destination) => Ok(destination),
+                    Err(error) => match staged.restore() {
+                        Ok(()) if removed != 0 => Err(error.context(format!(
+                            "Removal stopped after deleting {removed} reviewed entries. Remaining contents were restored"
+                        ))),
+                        Ok(()) => Err(error.context("Removal stopped. The item was restored")),
+                        Err(restore) => Err(error.context(format!(
+                            "Removal stopped. Check Trash, {} and the original path. Restore returned: {restore:#}",
+                            staged.payload.display()
+                        ))),
+                    },
+                }
+            };
+            match (operation)() {
+                Ok(destination) => {
+                    outcome.verified = matches!(Self::original_path_absent(item), Ok(true));
+                    outcome.result = match self.method {
+                        Method::Trash => format!("Moved to Trash at {}.", destination.display()),
+                        Method::Permanent => "Permanently deleted the reviewed item.".into(),
+                    };
+                    if !outcome.verified {
+                        outcome
+                            .result
+                            .push_str(" The original path could not be verified absent.");
+                    }
+                }
+                Err(error) => outcome.result = format!("Removal needs review. {error:#}"),
+            }
+            if let Err(error) = crate::history::record(&key, &outcome) {
+                outcome
+                    .result
+                    .push_str(&format!(" Journal write failed. {error:#}"));
+            }
+            results.outcomes.push(outcome);
+        }
+        Ok(results)
+    }
+}
+
+// Reserve an exclusive, private name beside the original so the item never crosses a mount.
+// Verify the captured object before any irreversible operation. A replacement is restored
+// without overwriting, or retained at a known recovery path if the original name is occupied.
+struct Staging {
+    parent: File,
+    directory: File,
+    wrapper: PathBuf,
+    payload: PathBuf,
+    leaf: CString,
+}
+
+impl Staging {
+    fn new(item: &FinderReview) -> Result<Self> {
+        let path = item.path.parent().context("Missing parent folder")?;
+        let (parent, meta) = platform::open_metadata(path)?;
+        ensure!(
+            meta.is_dir() && platform::live_fingerprint(&meta).identity == item.parent,
+            "The original parent changed"
+        );
+        let mut stats = MaybeUninit::<libc::statfs>::uninit();
+        let inspected = unsafe { libc::fstatfs(parent.as_raw_fd(), stats.as_mut_ptr()) };
+        ensure!(inspected == 0, "The volume could not be verified");
+        let stats = unsafe { stats.assume_init() };
+        let kind = unsafe { CStr::from_ptr(stats.f_fstypename.as_ptr()) };
+        ensure!(
+            kind == c"apfs"
+                && stats.f_flags & libc::MNT_LOCAL as u32 != 0
+                && stats.f_flags & libc::MNT_RDONLY as u32 == 0,
+            "In-app removal requires a writable local APFS volume. Use Finder for this item."
+        );
+        let name = item.path.file_name().context("Missing item name")?;
+        let leaf = CString::new(name.as_bytes())?;
+        let wrapper = tempfile::Builder::new()
+            .prefix(".open-gdu-removal-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(path)?
+            .keep();
+        let (directory, live) = platform::open_metadata(&wrapper)?;
+        ensure!(
+            live.is_dir()
+                && live.mode() & 0o777 == 0o700
+                && live.uid() == unsafe { libc::geteuid() }
+                && live.dev() == meta.dev(),
+            "The private removal directory could not be verified"
+        );
+        let (current_parent, _) = platform::open_metadata(path)?;
+        ensure!(
+            platform::live_fingerprint(&current_parent.metadata()?).identity == item.parent,
+            "The original parent moved"
+        );
+        Ok(Self {
+            parent,
+            directory,
+            payload: wrapper.join(name),
+            wrapper,
+            leaf,
+        })
+    }
+
+    fn rename(&self, from: &File, to: &File) -> Result<()> {
+        // Both directories are held open. An unexpected destination is never overwritten.
+        let rc = unsafe {
+            libc::renameatx_np(
+                from.as_raw_fd(),
+                self.leaf.as_ptr(),
+                to.as_raw_fd(),
+                self.leaf.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    fn take(&self, item: &FinderReview) -> Result<()> {
+        platform::check_finder_permissions(
+            &item.path,
+            item.path.parent().context("Missing parent folder")?,
+        )?;
+        self.rename(&self.parent, &self.directory)
+            .context("Could not reserve the reviewed item")
+    }
+
+    fn payload_metadata(&self, item: &FinderReview) -> Result<Metadata> {
+        let wrapper = platform::open_metadata(&self.wrapper)?.1;
+        let held = self.directory.metadata()?;
+        ensure!(
+            (wrapper.dev(), wrapper.ino()) == (held.dev(), held.ino()),
+            "The private removal directory moved"
+        );
+        let live = platform::open_metadata(&self.payload)?.1;
+        platform::check_mutable_flags(&live)?;
+        let mut fingerprint = platform::live_fingerprint(&live);
+        fingerprint.changed = item.fingerprint.changed; // A rename updates ctime.
+        ensure!(
+            fingerprint == item.fingerprint && live.is_dir() == item.folder,
+            "The item at the approved path changed during removal"
+        );
+        Ok(live)
+    }
+
+    fn check(
+        &self,
+        item: &FinderReview,
+        scan: &Scan,
+        method: Method,
+        cancel: &AtomicBool,
+    ) -> Result<VerifiedStage> {
+        let root = platform::live_fingerprint(&self.payload_metadata(item)?);
+        let mut members = Vec::new();
+        if let Some(expected) = item.subtree {
+            let start = scan.started_at.duration_since(std::time::UNIX_EPOCH)?;
+            let (digest, _) = verify_folder(
+                &scan.index,
+                item.entries.start,
+                item.signed_bundle.then_some(item.path.as_path()),
+                FolderCheck {
+                    volume: item.fingerprint.identity.volume,
+                    cutoff: (
+                        i64::try_from(start.as_secs())?,
+                        i64::from(start.subsec_nanos()),
+                    ),
+                    relocation: Some((&item.path, &self.payload)),
+                    fingerprints: (method == Method::Permanent).then_some(&mut members),
+                },
+                cancel,
+            )?;
+            ensure!(
+                digest == expected,
+                "The folder contents changed during removal"
+            );
+        }
+        Ok(VerifiedStage { root, members })
+    }
+
+    fn finish(
+        &self,
+        item: &FinderReview,
+        scan: &Scan,
+        method: Method,
+        checked: VerifiedStage,
+        cancel: &AtomicBool,
+        removed: &mut usize,
+    ) -> Result<PathBuf> {
+        ensure!(
+            platform::live_fingerprint(&self.payload_metadata(item)?) == checked.root,
+            "The staged item changed before removal"
+        );
+        match method {
+            Method::Trash => {
+                let path = self
+                    .payload
+                    .to_str()
+                    .context("The file has an unsupported path")?;
+                let destination = autoreleasepool(|_| -> Result<PathBuf> {
+                    let url =
+                        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), item.folder);
+                    let mut destination = None;
+                    NSFileManager::defaultManager()
+                        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut destination))
+                        .map_err(|e| {
+                            anyhow::anyhow!("macOS Trash: {}", e.localizedDescription())
+                        })?;
+                    Ok(PathBuf::from(
+                        destination
+                            .and_then(|url| url.path())
+                            .context("macOS did not provide a Trash destination")?
+                            .to_string(),
+                    ))
+                })?;
+                let identity =
+                    platform::live_fingerprint(&platform::open_metadata(&destination)?.1).identity;
+                ensure!(
+                    identity == item.fingerprint.identity,
+                    "The Trash destination could not be verified: {}",
+                    destination.display()
+                );
+                Ok(destination)
+            }
+            Method::Permanent => {
+                if item.folder {
+                    self.remove_entries(item, &scan.index, &checked.members, cancel, removed)?;
+                } else {
+                    remove_entry(&self.directory, &self.leaf, false)?;
+                    *removed += 1;
+                }
+                Ok(PathBuf::new())
+            }
+        }
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        self.rename(&self.directory, &self.parent)
+    }
+
+    fn remove_entries(
+        &self,
+        item: &FinderReview,
+        index: &Index,
+        members: &[Fingerprint],
+        cancel: &AtomicBool,
+        removed: &mut usize,
+    ) -> Result<()> {
+        ensure!(
+            members.len() == item.entries.len(),
+            "The reviewed folder is incomplete"
+        );
+        let first = item.entries.start;
+        for id in item.entries.clone().rev() {
+            ensure!(
+                !cancel.load(Ordering::Relaxed),
+                "Cancelled before removing the next entry"
+            );
+            let path = self.payload.join(index.path(id).strip_prefix(&item.path)?);
+            let directory = index.get(id).folder;
+            let (handle, meta) = platform::open_metadata(&path)?;
+            let current = platform::live_fingerprint(&meta);
+            let expected = &members[(id - first) as usize];
+            platform::check_mutable_flags(&meta)?;
+            ensure!(
+                meta.is_dir() == directory
+                    && current.identity == expected.identity
+                    && (directory || &current == expected),
+                "A reviewed entry changed before deletion: {}",
+                path.display()
+            );
+            if id == first {
+                remove_entry(&self.directory, &self.leaf, true)?;
+            } else {
+                let parent_id = index
+                    .get(id)
+                    .parent
+                    .filter(|parent| (first..id).contains(parent))
+                    .context("A reviewed entry has no parent")?;
+                let parent_index = (parent_id - first) as usize;
+                let parent_expected = members
+                    .get(parent_index)
+                    .context("The reviewed parent is missing")?;
+                let (parent, meta) =
+                    platform::open_metadata(path.parent().context("Missing parent")?)?;
+                ensure!(
+                    platform::live_fingerprint(&meta).identity == parent_expected.identity
+                        && platform::live_fingerprint(&handle.metadata()?) == current,
+                    "A reviewed path or its parent changed before deletion"
+                );
+                let name =
+                    CString::new(path.file_name().context("Missing entry name")?.as_bytes())?;
+                remove_entry(&parent, &name, directory)?;
+            }
+            *removed += 1;
+        }
+        Ok(())
+    }
+}
+
+fn remove_entry(parent: &File, leaf: &CStr, folder: bool) -> Result<()> {
+    // AT_REMOVEDIR removes only empty directories. Entries absent from the reviewed
+    // GDU interval are never traversed or removed here.
+    let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
+    let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), flags) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let (Ok(current), Ok(held)) = (
+            fs::symlink_metadata(&self.wrapper),
+            self.directory.metadata(),
+        ) && current.is_dir()
+            && (current.dev(), current.ino()) == (held.dev(), held.ino())
+        {
+            // Only remove the empty wrapper. Recovery contents must survive every error.
+            let _ = fs::remove_dir(&self.wrapper);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scanned(root: &Path, name: &str) -> (Scan, Id) {
+        let scan = crate::gdu::scan(
+            vec![root.to_owned()],
+            Settings::default(),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let id = scan.index.find(&root.join(name)).unwrap();
+        (scan, id)
+    }
+
+    #[test]
+    fn staged_replacement_is_restored_without_removing_either_file() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let path = root.join("approved.txt");
+        fs::write(&path, b"original").unwrap();
+        let (scan, id) = scanned(&root, "approved.txt");
+        let cancel = AtomicBool::new(false);
+        let review = FinderReview::prepare(&scan, id, &scan.settings, None, &cancel).unwrap();
+        let mut staged = Staging::new(&review).unwrap();
+        let old = root.join("old.txt");
+        fs::rename(&path, &old).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        staged.take(&review).unwrap();
+        assert!(
+            staged
+                .check(&review, &scan, Method::Trash, &cancel)
+                .is_err()
+        );
+        staged.restore().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+        assert_eq!(fs::read(old).unwrap(), b"original");
+    }
+
+    #[test]
+    fn protection_applies_to_alias_and_interrupted_observation_is_read_only() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = root.join("approved");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("item.txt");
+        fs::write(&path, b"fixture").unwrap();
+        let alias = root.join("alias");
+        symlink(&folder, &alias).unwrap();
+        let (scan, id) = scanned(&root, "approved/item.txt");
+        let cancel = AtomicBool::new(false);
+        let settings = Settings {
+            protected: vec![alias],
+            ..Settings::default()
+        };
+        assert!(platform::protected(Path::new(
+            "/SYSTEM/Volumes/Data/Library/fixture"
+        )));
+        assert!(platform::protected(Path::new("/aPpLiCaTiOnS/fixture.app")));
+        assert!(FinderReview::prepare(&scan, id, &settings, None, &cancel).is_err());
+        let item = FinderReview::prepare(&scan, id, &scan.settings, None, &cancel).unwrap();
+        let witness = item.witness();
+        assert!(!witness.observe(&path).unwrap());
+        let moved = folder.join("moved.txt");
+        fs::rename(&path, &moved).unwrap();
+        assert!(witness.observe(&path).unwrap());
+        fs::write(&path, b"fixture").unwrap();
+        assert!(witness.observe(&path).is_err());
+        assert_eq!(fs::read(moved).unwrap(), b"fixture");
+        assert_eq!(fs::read(path).unwrap(), b"fixture");
+    }
+
+    #[test]
+    fn same_size_replacement_and_replaced_scan_root_require_rescan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let fixture = fixture.path().canonicalize().unwrap();
+        let root = fixture.join("scanned");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("item.txt");
+        fs::write(&path, b"original").unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let (scan, id) = scanned(&root, "item.txt");
+        let cancel = AtomicBool::new(false);
+        fs::rename(&path, root.join("saved.txt")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        File::open(&path).unwrap().set_modified(mtime).unwrap();
+        assert!(FinderReview::prepare(&scan, id, &scan.settings, None, &cancel).is_err());
+        fs::rename(&root, fixture.join("saved-root")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert_ne!(
+            scan.root_identity(&root),
+            Some(&platform::capture_directory(&root).unwrap().identity)
+        );
+    }
+
+    #[test]
+    fn permanent_removal_requires_exact_confirmation_and_current_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let path = root.join("approved.txt");
+        fs::write(&path, b"disposable").unwrap();
+        let (scan, id) = scanned(&root, "approved.txt");
+        let cancel = AtomicBool::new(false);
+        let prepare = || {
+            FinderBatch::prepare(
+                &scan,
+                &[id],
+                id,
+                &scan.settings,
+                &[],
+                Method::Permanent,
+                &cancel,
+            )
+            .unwrap()
+        };
+        assert!(
+            prepare()
+                .remove_here(&scan, &scan.settings, &[], None, &cancel, "delete")
+                .is_err()
+        );
+        assert!(path.exists());
+        let plan = prepare();
+        if cfg!(debug_assertions) {
+            assert!(
+                plan.remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                    .is_err()
+            );
+            assert!(path.exists());
+        } else {
+            let result = plan
+                .remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                .unwrap();
+            assert!(result.changed);
+            assert!(result.outcomes[0].verified, "{}", result.outcomes[0].result);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn folder_change_after_staging_blocks_removal_and_restores_children() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let folder = root.join("approved");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("original.txt"), b"disposable").unwrap();
+        let (scan, id) = scanned(&root, "approved");
+        let cancel = AtomicBool::new(false);
+        let review = FinderReview::prepare(&scan, id, &scan.settings, None, &cancel).unwrap();
+        let mut staged = Staging::new(&review).unwrap();
+        staged.take(&review).unwrap();
+        staged
+            .check(&review, &scan, Method::Trash, &cancel)
+            .unwrap();
+        fs::write(staged.payload.join("unexpected.txt"), b"preserve").unwrap();
+        assert!(
+            staged
+                .check(&review, &scan, Method::Trash, &cancel)
+                .is_err()
+        );
+        staged.restore().unwrap();
+        assert_eq!(
+            fs::read(folder.join("unexpected.txt")).unwrap(),
+            b"preserve"
+        );
+    }
+
+    #[test]
+    fn permanent_folder_removes_only_reviewed_descendants() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("approved/nested")).unwrap();
+        fs::write(root.join("approved/nested/item.txt"), b"disposable").unwrap();
+        fs::write(root.join("sibling.txt"), b"preserve").unwrap();
+        let (scan, id) = scanned(&root, "approved");
+        let cancel = AtomicBool::new(false);
+        let plan = FinderBatch::prepare(
+            &scan,
+            &[id],
+            id,
+            &scan.settings,
+            &[],
+            Method::Permanent,
+            &cancel,
+        )
+        .unwrap();
+        if !cfg!(debug_assertions) {
+            let outcome = plan
+                .remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                .unwrap();
+            assert!(
+                outcome.outcomes[0].verified,
+                "{}",
+                outcome.outcomes[0].result
+            );
+            assert!(!root.join("approved").exists());
+        }
+        assert_eq!(fs::read(root.join("sibling.txt")).unwrap(), b"preserve");
+    }
+
+    #[test]
+    #[ignore = "requires a separate disposable APFS volume and a write-restricted sandbox"]
+    fn native_trash_moves_a_reviewed_disposable_folder() {
+        let volume = PathBuf::from(std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").unwrap());
+        assert_eq!(
+            volume.file_name().and_then(|p| p.to_str()),
+            Some("native-trash-volume")
+        );
+        assert_eq!(
+            fs::read(volume.join(".open-gdu-test-volume")).unwrap(),
+            b"disposable APFS fixture\n"
+        );
+        assert_ne!(
+            fs::metadata(&volume).unwrap().dev(),
+            fs::metadata("/").unwrap().dev()
+        );
+        let root = tempfile::tempdir_in(&volume).unwrap();
+        let root = root.path().canonicalize().unwrap();
+        fs::create_dir(root.join("approved")).unwrap();
+        fs::write(root.join("approved/fixture.txt"), b"synthetic contents").unwrap();
+        let (scan, id) = scanned(&root, "approved");
+        let cancel = AtomicBool::new(false);
+        let plan = FinderBatch::prepare(
+            &scan,
+            &[id],
+            id,
+            &scan.settings,
+            &[],
+            Method::Trash,
+            &cancel,
+        )
+        .unwrap();
+        let outcome = plan
+            .remove_here(&scan, &scan.settings, &[], None, &cancel, "")
+            .unwrap();
+        if std::env::var_os("OPEN_GDU_EXPECT_TRASH_DENIED").is_some() {
+            assert!(!outcome.outcomes[0].verified);
+            assert!(outcome.outcomes[0].result.contains("restored"));
+            assert_eq!(
+                fs::read(root.join("approved/fixture.txt")).unwrap(),
+                b"synthetic contents"
+            );
+            return;
+        }
+        assert!(
+            outcome.outcomes[0].verified,
+            "{}",
+            outcome.outcomes[0].result
+        );
+        assert!(!root.join("approved").exists());
+    }
+}

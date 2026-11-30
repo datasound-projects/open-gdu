@@ -1,0 +1,43 @@
+# Inspecting and managing files on macOS
+
+Focus an item in **Explore** and press **Space**, click **Inspect**, or choose **Inspect** in its context menu. Double-clicking a file or pressing **Return** on it also opens the inspector. Use **File properties** for classifications, timestamps and GDU hints. **Open Quick Look** uses a private, temporary copy of the checked file. Use **Open in default app** only when you want to open the original.
+
+## Formats
+
+| Inspection | Coverage |
+| --- | --- |
+| Quick Look | Recognized PDFs, common Office, OpenDocument and iWork containers, RTF, supported raster images and selected audio formats. Rendering depends on the macOS Quick Look provider. |
+| Local content | Up to 64 KiB of UTF-8 or BOM-marked UTF-16 text, including source code, logs and structured text. The PNG, JPEG, GIF and WebP preview uses a bounded first image. |
+| Archive listing | ZIP containers, TAR, gzip- or bzip2-compressed TAR, and CPIO where the system archive library supports the header. Lists up to 500 entries without extraction. The inspector identifies formats such as 7-Zip, RAR, XZ, Zstandard and XAR and shows metadata and bounded hex for them. |
+| SQLite | Reads the schema from an immutable in-memory copy up to 12 MiB. The preview lists object names and types. WAL changes and table data are outside this view. |
+| Other files and folders | Recognized signatures, registered macOS type and MIME where available, file metadata and the first 4 KiB in hex. Application bundles show fields from their indexed Info.plist. Executables and script contents are inspected as data. Video uses metadata and hex. |
+
+Quick Look copies are limited to 48 MiB. Links, special files, unreadable paths and recognized cloud placeholders show scan metadata. Native filesystem permissions still apply. The inspector reports when a preview reaches a limit.
+
+## Categorisation and filters
+
+The initial pass classifies every GDU entry from names, extensions, location context, configured rules and upstream GDU matches. This pass reads only GDU output. Opening the inspector checks the file signature and macOS type registration. Explore can refine a type from this evidence for the current scan. Overview totals retain the scan-time categories. Duplicate status is a filter for content-verified groups and stays independent of the storage categories.
+
+**Filters** combines categories, formats, duplicate status, allocated size, location and dates. Choose creation dates to query available filesystem metadata on a cancellable worker. The list and chart share the search, filters and selected files. GDU supplies modification times. Items with unavailable creation dates show a dash. Use the secondary sort and grouping controls to refine results.
+
+## Cleanup basket
+
+Presets preview matches. Choose the files to add. Each path contributes its allocation once even when several sources identify it. Review basket and Past actions can open before a scan. Acting on a saved path requires a current scan that includes it.
+
+Select individual entries or **Select all** in **Cleanup → Review basket**. Choose **Move to Trash…** or **Delete permanently…**. Each review lists the paths in one folder and how many selected paths remain for later review. Permanent deletion has a red confirmation dialog and requires typing **DELETE**. **Remove from basket** keeps the files on disk. Free-space installer copies and standalone application bundles use Trash.
+
+## Removal review
+
+Click a row to focus it. Use checkboxes or Command-click to toggle items and Shift-click to add a range. **Select results** or Command–A adds the current results. Switch between Files and Size over time to inspect the same selection. Changing the result query clears the previous selection. Inspect an item there, reveal it in Finder, ask AI about selected items, or use × to remove it from the list. The allocation estimate collapses nested selections. Shared blocks, Trash, and filesystem snapshots affect actual free space.
+
+Use **Move to Trash…** for eligible selections in Files or Size over time, or open the item menu in Overview. Duplicates, eligible developer resources, standalone applications, cleanup suggestions and the free-space plan also open removal review from the relevant item or selection. On Overview, select a file tile or a largest-item row. Double-click a largest-item row to open it in Explore. Path charts retain folder drill-down. Category and date aggregates open filtered views. **Back** and **Forward** also work with **Command–[** and **Command–]**.
+
+Cleanup’s review basket checks all selected paths together. Direct Finder review covers the focused item or up to 256 selected paths with the same parent. Pick a row in **Selection** to choose the parent group. The review lists affected descendants and blocks protected locations, links, retained duplicate copies, changes since the scan began, permission failures and unreviewed children. Folder review requires exact directory entry counts. A new scan clears selections from the old index.
+
+In a release build on writable local APFS, click **Move to Trash** to remove reviewed items from their original locations. To remove reviewed files or folders irreversibly, choose **Permanent deletion…**, type **DELETE**, and click **Delete permanently**. In-app permanent removal supports up to 24,000 reviewed entries per folder. Verified standalone applications and eligible installer copies from the free-space plan use Trash.
+
+The operation journal records the approved original path, and the results show the verified Trash destination. To recover a trashed item, move it from Trash to the recorded original location. The **Select in Finder** option also supports Finder's separate confirmation and recovery workflow. If verification finds a changed item, the app stops and restores what it can without overwriting another file. The results report any remaining recovery path or partial outcome. The app refreshes GDU after changes. Trash and shared blocks can still occupy storage.
+
+After an interrupted write, Open-GDU validates the completed journal records. It restores a missing delimiter when the final record is readable. An incomplete final record is preserved in the local app data folder for review. An unreadable completed record still blocks removal. Any staged user files remain available for manual recovery at their recorded paths.
+
+See [validation and known limits](VALIDATION.md) for the release checks.

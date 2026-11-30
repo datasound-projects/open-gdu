@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Open-GDU · Live preview</title>
+<style>
+:root { color-scheme:dark; font:13px ui-monospace,Menlo,monospace; color:#b7c0c8; background:#090909 }
+* { box-sizing:border-box }
+body { margin:0; height:100dvh; display:flex; flex-direction:column }
+#viewport { flex:1 1 0; overflow:auto; min-height:0; position:relative }
+#surface { position:relative; margin:0 auto; overflow:hidden; touch-action:none; outline:none }
+#surface img { width:100%; height:100%; display:block; pointer-events:none; user-select:none }
+#widgets { position:absolute; inset:0 }
+.native { position:absolute; display:block; margin:0; padding:0; border:0; color:transparent; background:transparent; overflow:hidden; white-space:nowrap }
+#notice { position:absolute; top:42%; width:100%; padding:20px; text-align:center; pointer-events:none }
+footer { display:flex; align-items:center; gap:.7rem; min-height:32px; padding:4px 10px; border-top:1px solid #272727; background:#101010 }
+footer small { flex:1; color:#9ca7ae }
+button,summary { font:inherit; color:inherit; cursor:pointer }
+footer button,dialog button { border:1px solid #343434; border-radius:4px; background:#191919; padding:3px 8px }
+details { position:relative }
+summary { list-style:none; padding:4px 0 }
+details p { position:absolute; right:0; bottom:100%; width:min(330px,75vw); margin:0 0 5px; padding:12px; background:#181818; border:1px solid #353535; border-radius:5px; line-height:1.55 }
+dialog { max-width:360px; color:inherit; background:#151515; border:1px solid #383838; border-radius:7px; padding:18px }
+dialog h2 { margin:0; font-size:16px; color:#eee } dialog p { line-height:1.5 } dialog form { display:flex; justify-content:flex-end; gap:8px }
+button:focus-visible,summary:focus-visible { outline:2px solid #00ce88; outline-offset:2px }
+[hidden] { display:none !important }
+</style>
+<main id="viewport" aria-label="Live native window">
+  <div id="surface" tabindex="0" role="application" aria-label="Open-GDU native interface" hidden>
+    <img id="pixels" alt="" draggable="false"><div id="widgets"></div>
+  </div>
+  <p id="notice" role="status">Connecting to Open-GDU…</p>
+</main>
+<footer aria-label="Development preview">
+  <small id="status" role="status"></small>
+  <button id="relaunch" hidden></button>
+  <button id="zoom" aria-pressed="false" title="Toggle between a window sized for this panel and a desktop window at native size">Desktop size</button>
+  <details><summary>Preview info</summary><p>This is the native development window. Use the browser’s <strong>Ask for changes</strong> control to annotate an element. Folder pickers, Finder, sign-in, and macOS permission prompts open on your Mac. This window uses a separate development profile.</p></details>
+</footer>
+<dialog id="confirm"><h2>Relaunch the development window?</h2><p>The new window reopens its last saved scan. An active scan, an unsaved scan, and open reviews will close.</p><form method="dialog"><button value="cancel" autofocus>Keep current window</button><button value="relaunch">Apply build</button></form></dialog>
+<script src="/preview.js" defer></script>
+</html>
