@@ -18,11 +18,11 @@ The macOS release workflow remaps Rust build paths. The pinned Go helper build s
 - Keep filesystem traversal and storage totals in GDU. Use temporary fixtures for file-operation tests.
 - Run `cargo fmt --all -- --check` and the [isolated test runner](scripts/test-isolated-macos.py) before opening a pull request. If dependencies change, update the relevant lockfile and bundled third-party notices.
 
-Follow the [source build instructions](README.md#run-on-macos) to set up a local checkout. Changes are contributed under the [MIT License](LICENSE).
+For development in a clone, install the tools in the [Mac installation guide](README.md#run-on-macos). From the repository root, run `python3 scripts/fetch-engine.py` to prepare GDU, then `cargo run --locked` to launch a development build. Changes are contributed under the [MIT License](LICENSE).
 
 ## Build a local Mac installer
 
-After setting up the tools listed in the README, run these commands from the repository root on the Mac that will use the app.
+After preparing GDU as described above, run these commands from the repository root on the Mac that will use the app.
 
 ```sh
 export MACOSX_DEPLOYMENT_TARGET=13.0
