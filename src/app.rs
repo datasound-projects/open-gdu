@@ -1,0 +1,4031 @@
+use crate::{age_plot::AgePlot, charts::*, duplicate_view, rescue_view, selection, views};
+use eframe::egui::{
+    self, Color32, Context, FontFamily, FontId, Key, Modifiers, RichText, Stroke, TextStyle, Ui,
+};
+use open_gdu::{
+    analytics::{Filter, Rows},
+    duplicates,
+    gdu::{self, Drive, Scan},
+    history::{self, Changes, Impact, Snapshot},
+    inspection::{self, Inspection, PreviewCopy},
+    inventory::{self, Application},
+    model::{Id, Index, Settings},
+    operations::{self, FinderBatch, Method, Outcome, Target},
+    platform,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Overview,
+    Explore,
+    Age,
+    Duplicates,
+    Applications,
+    Workspace,
+    Cleanup,
+    #[cfg(target_os = "macos")]
+    Cybersecurity,
+    Rescue,
+}
+
+impl View {
+    pub const ALL: [Self; 7 + cfg!(target_os = "macos") as usize] = [
+        Self::Overview,
+        Self::Explore,
+        Self::Age,
+        Self::Duplicates,
+        Self::Applications,
+        Self::Cleanup,
+        #[cfg(target_os = "macos")]
+        Self::Cybersecurity,
+        Self::Rescue,
+    ];
+    pub fn section(self) -> Self {
+        match self {
+            Self::Applications | Self::Workspace | Self::Age => Self::Explore,
+            Self::Duplicates | Self::Rescue => Self::Cleanup,
+            other => other,
+        }
+    }
+
+    fn shows_files(self) -> bool {
+        matches!(self, Self::Explore | Self::Age)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Explore => "Explore",
+            Self::Age => "Size over time",
+            Self::Duplicates => "Duplicates",
+            Self::Applications => "Applications",
+            Self::Workspace => "Developer & AI",
+            Self::Cleanup => "Cleanup",
+            #[cfg(target_os = "macos")]
+            Self::Cybersecurity => "Security Inbox",
+            Self::Rescue => "Free up space",
+        }
+    }
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Explore => "explore",
+            Self::Age => "age",
+            Self::Duplicates => "duplicates",
+            Self::Applications => "applications",
+            Self::Workspace => "workspace",
+            Self::Cleanup => "cleanup",
+            #[cfg(target_os = "macos")]
+            Self::Cybersecurity => "cybersecurity",
+            Self::Rescue => "rescue",
+        }
+    }
+}
+
+pub enum Action {
+    Explore(Id),
+    Open(Id),
+    Reveal(Id),
+    SelectForRemoval(Id),
+    ReviewRemoval(Id, Method),
+    #[cfg(target_os = "macos")]
+    AskAi(Id, &'static str),
+    Copy(Id),
+    Preview(Id),
+    Stage(Id),
+    ScanFolder(Id),
+}
+
+pub const CLEANUP_PREVIEW_LIMIT: usize = 80;
+
+pub struct Job<T, P = String> {
+    rx: Receiver<Result<T, String>>,
+    progress: Arc<Mutex<Option<P>>>,
+    cancel: Arc<AtomicBool>,
+    pub label: P,
+    pub started: Instant,
+}
+
+impl<T: Send + 'static> Job<T> {
+    pub(crate) fn spawn(
+        ctx: &Context,
+        label: &str,
+        task: impl FnOnce(&AtomicBool, &dyn Fn(String)) -> Result<T, String> + Send + 'static,
+    ) -> Self {
+        Self::reporting(ctx, label, label.to_owned(), task)
+    }
+}
+
+impl<T: Send + 'static, P: Send + 'static> Job<T, P> {
+    pub(crate) fn reporting(
+        ctx: &Context,
+        name: &str,
+        label: P,
+        task: impl FnOnce(&AtomicBool, &dyn Fn(P)) -> Result<T, String> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        let progress = Arc::new(Mutex::new(None));
+        let latest = progress.clone();
+        let repaint = ctx.clone();
+        let start = thread::Builder::new().name(name.into()).spawn(move || {
+            let progress = |message| {
+                if let Ok(mut slot) = latest.lock() {
+                    *slot = Some(message);
+                }
+                repaint.request_repaint();
+            };
+            let result = task(&token, &progress);
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+        let _ = start; // A failed spawn drops the sender and is reported by poll.
+        Self {
+            rx,
+            progress,
+            cancel,
+            label,
+            started: Instant::now(),
+        }
+    }
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    pub fn cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn wait_until(&self, deadline: Instant) -> Option<Result<T, String>> {
+        match self
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Some(Err("Background worker stopped unexpectedly".into()))
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<Result<T, String>> {
+        if let Ok(mut progress) = self.progress.try_lock()
+            && let Some(label) = progress.take()
+        {
+            self.label = label;
+        }
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("Background worker stopped unexpectedly".into()))
+            }
+        }
+    }
+}
+
+impl<T, P> Drop for Job<T, P> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Projection {
+    #[default]
+    Location,
+    Sunburst,
+    Category,
+    Age,
+    Cleanup,
+    Relationships,
+}
+impl Projection {
+    pub const ALL: [Self; 6] = [
+        Self::Location,
+        Self::Sunburst,
+        Self::Category,
+        Self::Age,
+        Self::Cleanup,
+        Self::Relationships,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Location => "Treemap",
+            Self::Sunburst => "Sunburst",
+            Self::Category => "Categories",
+            Self::Age => "Timeline",
+            Self::Cleanup => "Cleanup",
+            Self::Relationships => "Relationships",
+        }
+    }
+}
+
+pub struct InspectionUi {
+    pub id: Id,
+    pub path: PathBuf,
+    pub result: Option<Result<Inspection, String>>,
+    pub texture: Option<egui::TextureHandle>,
+}
+
+struct LocalHistory {
+    snapshots: Vec<Snapshot>,
+    outcomes: Result<Vec<Outcome>, String>,
+    basket: Option<selection::Basket>,
+    maintenance_error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct DuplicateScope {
+    files: Arc<HashSet<Id>>,
+    retained: Arc<Vec<Id>>,
+}
+
+pub(crate) struct FinderHandoff {
+    batch: FinderBatch,
+    checked_at: Instant,
+    logs: Vec<(String, Outcome)>,
+    left_app: bool,
+    removal_lock: std::fs::File,
+}
+
+#[derive(Default)]
+pub struct FileResults {
+    pub filter: Filter,
+    pub rows: Rows,
+    requested: Option<Filter>,
+    pub job: Option<Job<Rows>>,
+    pub error: Option<String>,
+    chart_job: Option<Job<open_gdu::age_index::Spatial>>,
+    pub chart_error: Option<String>,
+}
+
+impl FileResults {
+    fn prepare_chart(&mut self, ctx: &Context, index: Arc<Index>) {
+        if self.job.is_some()
+            || self.error.is_some()
+            || self.rows.spatial.is_some()
+            || self.chart_job.is_some()
+            || self.chart_error.is_some()
+        {
+            return;
+        }
+        let ids = self.rows.ids.clone();
+        let field = self.filter.date_field;
+        let dates = self.rows.metadata_dates(field);
+        self.chart_job = Some(Job::spawn(ctx, "Preparing chart", move |cancel, _| {
+            open_gdu::age_index::Spatial::from_index(
+                &index,
+                &ids,
+                |id| open_gdu::age_clusters::timestamp(&index, id, field, dates.as_deref()),
+                cancel,
+            )
+        }));
+    }
+}
+
+pub struct PresetPreview {
+    pub name: String,
+    pub files: Vec<(Id, bool)>,
+}
+
+#[derive(Default)]
+pub struct CleanupReview {
+    pub basket: selection::Basket,
+    pub checked: HashSet<PathBuf>,
+    staging: Option<Job<StagedTargets>>,
+    dirty: bool,
+    saving: Option<Job<()>>,
+    pub finding: Option<Job<(Vec<Id>, String)>>,
+    pub preview: Option<PresetPreview>,
+}
+
+struct StagedTargets {
+    entries: Vec<Target>,
+    skipped: usize,
+    issue: Option<String>,
+}
+
+pub(crate) enum RemovalApproval {
+    Finder(FinderHandoff),
+    #[cfg(target_os = "macos")]
+    Local(operations::LocalRemoval),
+}
+
+#[derive(Clone)]
+struct Place {
+    view: View,
+    folder: Option<Id>,
+    focus: Option<Id>,
+    category: Option<u16>,
+    search: String,
+    cleanup_page: usize,
+}
+
+impl Place {
+    fn remap(&mut self, before: &Index, after: &Index) {
+        self.folder = self.folder.and_then(|id| {
+            before
+                .path(id)
+                .ancestors()
+                .find_map(|path| after.find_alias(path).filter(|&id| after.get(id).folder))
+        });
+        self.focus = self.focus.and_then(|id| after.find_alias(&before.path(id)));
+        self.category = self.category.filter(|&id| {
+            usize::from(id) < open_gdu::model::CATEGORIES.len() + after.custom.len()
+                && before.category(id) == after.category(id)
+        });
+    }
+}
+
+#[derive(Default)]
+struct Navigation {
+    back: Vec<Place>,
+    forward: Vec<Place>,
+    replayed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LargestSort {
+    Size,
+    Name,
+    Modified,
+}
+
+pub struct App {
+    pub view: View,
+    navigation: Navigation,
+    removal_target: Option<(View, Id)>,
+    pub compact_navigation: bool,
+    capture: Option<(PathBuf, u8)>,
+    waiting_for_capture: bool,
+    close_after_capture: bool,
+    pub scan: Option<Arc<Scan>>,
+    pub rescue: rescue_view::State,
+    pub roots: Vec<PathBuf>,
+    pub system_scope: bool,
+    initial_scan_view: Option<View>,
+    pub drives: Vec<Drive>,
+    pub drive_error: Option<String>,
+    pub settings: Settings,
+    saved_settings: Settings,
+    pub settings_error: Option<String>,
+    pub scan_job: Option<Job<Scan, gdu::ScanProgress>>,
+    drive_job: Option<Job<Vec<Drive>>>,
+    pub dup_job: Option<Job<(duplicates::Report, DuplicateScope)>>,
+    pub dup: Option<Arc<duplicates::Report>>,
+    duplicate_scope: DuplicateScope,
+    pub inventory_job: Option<Job<Vec<Application>>>,
+    pub inventory: Option<Vec<Application>>,
+    pub inventory_error: Option<String>,
+    pub app_query: String,
+    pub app_selected: Option<usize>,
+    pub app_checked: HashSet<usize>,
+    pub app_rows: Vec<(usize, Option<u64>)>,
+    pub app_rows_dirty: bool,
+    pub app_sort: (inventory::SortBy, bool),
+    pub app_size_job: Option<Job<inventory::BundleMeasurements>>,
+    pub app_sizes: inventory::BundleMeasurements,
+    pub projection: Projection,
+    pub largest_folders: bool,
+    pub largest_sort: LargestSort,
+    map_key: Option<(Option<Id>, bool)>,
+    pub directory_map: Option<Result<DirectoryMap, String>>,
+    directory_map_job: Option<Job<DirectoryMap>>,
+    pub folder: Option<Id>,
+    pub selected: selection::Selection,
+    pub show_selection: bool,
+    pub show_explorer_filters: bool,
+    pub selection_totals: Option<selection::Totals>,
+    pub selection_merge: Option<Job<selection::Selection>>,
+    selection_summary: Option<Job<selection::Totals>>,
+    selection_revision: u64,
+    selection_anchor: Option<usize>,
+    pub focus: Option<Id>,
+    pub reveal_row: Option<Id>,
+    pub category: Option<u16>,
+    pub search: String,
+    pub files: FileResults,
+    pub age_plot: Option<AgePlot>,
+    observed_categories: Arc<HashMap<Id, u16>>,
+    pub cleanup_review: CleanupReview,
+    pub privacy_confirmation: Option<history::StoredData>,
+    privacy_job: Option<Job<history::StoredData>>,
+    pub cleanup_events: Vec<Outcome>,
+    pub journal_error: Option<String>,
+    pub impact: Option<Impact>,
+    pending_impact: Option<(Arc<Scan>, usize)>,
+    pub snapshots: Vec<Snapshot>,
+    pub intelligence: crate::intelligence_view::Intelligence,
+    history_loaded: bool,
+    history_job: Option<Job<LocalHistory>>,
+    pub snapshot_number: usize,
+    pub snapshot_job: Option<Job<Snapshot>>,
+    pub comparison_job: Option<Job<Changes>>,
+    pub comparison: Option<Changes>,
+    pub cleanup_page: usize,
+    pub stale: bool,
+    pub status: String,
+    pub scan_error: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub last_scan_cancelled: bool,
+    pub setup_pending: bool,
+    pub first_scan: bool,
+    #[cfg(target_os = "macos")]
+    pub setup_error: Option<String>,
+    pub show_scope: bool,
+    pub scope_draft: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    pub(crate) scan_access: crate::access::State,
+    pub scope_add: String,
+    pub show_preferences: bool,
+    #[cfg(target_os = "macos")]
+    pub menu_bar: crate::menu_bar::Monitor,
+    pub show_coverage: bool,
+    pub show_snapshot: bool,
+    pub finder_review: Option<Result<FinderBatch, String>>,
+    pub finder_review_job: Option<Job<FinderBatch>>,
+    pub finder_approval_method: Method,
+    pub finder_rescue: bool,
+    pub finder_confirmation: String,
+    pub finder_approval_job: Option<Job<RemovalApproval>>,
+    finder_handoff: Option<FinderHandoff>,
+    finder_verify: Option<Job<Vec<Outcome>>>,
+    pub finder_outcomes: Vec<Outcome>,
+    pub show_finder_outcomes: bool,
+    pub preview: Option<InspectionUi>,
+    preview_job: Option<Job<Inspection>>,
+    pub quick_look_job: Option<Job<PreviewCopy>>,
+    #[cfg(target_os = "macos")]
+    preview_window: Option<crate::preview_window::PreviewWindow>,
+    pub duplicates_view: duplicate_view::State,
+    pub settings_path: String,
+    pub settings_category: String,
+    #[cfg(target_os = "macos")]
+    pub assistant: crate::assistant::Assistant,
+    #[cfg(target_os = "macos")]
+    pub security: crate::security_view::SecurityUi,
+}
+
+impl App {
+    pub fn new(ctx: &Context, roots: Vec<PathBuf>, view: View, capture: Option<PathBuf>) -> Self {
+        theme(ctx);
+        #[cfg(target_os = "macos")]
+        let (setup_pending, setup_error) = match history::setup_completed() {
+            Ok(complete) => (!complete, None),
+            Err(error) => (
+                true,
+                Some(format!("Could not read setup preferences. {error:#}")),
+            ),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let setup_pending = false;
+        let (settings, settings_error) = match history::read_settings() {
+            Ok(settings) => (settings, None),
+            Err(error) => (Settings::default(), Some(message(error))),
+        };
+        let start = !roots.is_empty();
+        #[cfg(target_os = "macos")]
+        let restore_scan = !setup_pending && !start && capture.is_none();
+        let mut app = Self {
+            view,
+            navigation: Navigation::default(),
+            removal_target: None,
+            compact_navigation: false,
+            capture: capture.map(|p| (p, 0)),
+            waiting_for_capture: false,
+            close_after_capture: true,
+            scan: None,
+            roots,
+            system_scope: false,
+            initial_scan_view: start.then_some(view),
+            drives: vec![],
+            drive_error: None,
+            saved_settings: settings.clone(),
+            settings,
+            settings_error,
+            scan_job: None,
+            rescue: rescue_view::State::default(),
+            drive_job: None,
+            dup_job: None,
+            dup: None,
+            duplicate_scope: DuplicateScope::default(),
+            inventory_job: None,
+            inventory: None,
+            inventory_error: None,
+            app_query: String::new(),
+            app_selected: None,
+            app_checked: HashSet::new(),
+            app_rows: Vec::new(),
+            app_rows_dirty: true,
+            app_sort: (inventory::SortBy::Size, true),
+            app_size_job: None,
+            app_sizes: inventory::BundleMeasurements::default(),
+            projection: Projection::default(),
+            largest_folders: false,
+            largest_sort: LargestSort::Size,
+            map_key: None,
+            directory_map: None,
+            directory_map_job: None,
+            folder: None,
+            selected: selection::Selection::default(),
+            show_selection: false,
+            show_explorer_filters: false,
+            selection_totals: Some(selection::Totals::default()),
+            selection_merge: None,
+            selection_summary: None,
+            selection_revision: 0,
+            selection_anchor: None,
+            focus: None,
+            reveal_row: None,
+            category: None,
+            search: String::new(),
+            files: FileResults {
+                filter: Filter {
+                    global: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            age_plot: None,
+            observed_categories: Arc::default(),
+            cleanup_review: CleanupReview::default(),
+            privacy_confirmation: None,
+            privacy_job: None,
+            cleanup_events: Vec::new(),
+            journal_error: None,
+            impact: history::read("last-impact.json"),
+            pending_impact: None,
+            snapshots: Vec::new(),
+            intelligence: Default::default(),
+            history_loaded: false,
+            history_job: None,
+            snapshot_number: 0,
+            snapshot_job: None,
+            comparison_job: None,
+            comparison: None,
+            cleanup_page: 0,
+            stale: false,
+            status: String::new(),
+            scan_error: None,
+            #[cfg(target_os = "macos")]
+            last_scan_cancelled: false,
+            setup_pending,
+            first_scan: false,
+            #[cfg(target_os = "macos")]
+            setup_error,
+            show_scope: false,
+            scope_draft: Vec::new(),
+            #[cfg(target_os = "macos")]
+            scan_access: crate::access::State::new(ctx, restore_scan),
+            scope_add: String::new(),
+            show_preferences: false,
+            #[cfg(target_os = "macos")]
+            menu_bar: Default::default(),
+            show_coverage: false,
+            show_snapshot: false,
+            finder_review: None,
+            finder_review_job: None,
+            finder_approval_method: Method::Trash,
+            finder_rescue: false,
+            finder_confirmation: String::new(),
+            finder_approval_job: None,
+            finder_handoff: None,
+            finder_verify: None,
+            finder_outcomes: Vec::new(),
+            show_finder_outcomes: false,
+            preview: None,
+            preview_job: None,
+            quick_look_job: None,
+            #[cfg(target_os = "macos")]
+            preview_window: None,
+            duplicates_view: duplicate_view::State::default(),
+            settings_path: String::new(),
+            settings_category: String::new(),
+            #[cfg(target_os = "macos")]
+            assistant: crate::assistant::Assistant::restored(ctx),
+            #[cfg(target_os = "macos")]
+            security: Default::default(),
+        };
+        if start && !setup_pending {
+            app.start_scan(ctx);
+        }
+        if !setup_pending && view == View::Applications {
+            app.load_inventory(ctx);
+        }
+        if let Some(error) = &app.settings_error {
+            app.status = error.clone();
+        }
+        let remember =
+            app.settings_error.is_none() && app.settings.retention.remember_cleanup_queue;
+        app.history_job = Some(Job::spawn(ctx, "Checking local history", move |_, _| {
+            let maintenance_error = [open_gdu::scratch::reclaim(), history::recover_pending_snapshots()]
+                .into_iter()
+                .find_map(|result| result.err())
+                .map(|error| format!("Could not recover temporary app data. Check access and available disk space. {}", message(error)));
+            let outcomes = history::reconcile_finder_handoffs()
+                .and_then(|()| history::operations())
+                .map_err(message);
+            let basket = remember.then(|| {
+                let entries: Vec<Target> =
+                    history::read_bounded(history::BASKET_FILE, history::QUEUE_LIMIT_BYTES);
+                let mut basket = selection::Basket::default();
+                for entry in entries.into_iter().take(selection::BASKET_LIMIT) {
+                    basket.insert(entry);
+                }
+                basket
+            });
+            Ok(LocalHistory {
+                snapshots: history::list(),
+                outcomes,
+                basket,
+                maintenance_error,
+            })
+        }));
+        app
+    }
+
+    pub fn restore_last_scan(&mut self, ctx: &Context) {
+        if !self.setup_pending
+            && self.scan_job.is_none()
+            && self.roots.is_empty()
+            && self.capture.is_none()
+            && history::data_dir().is_ok_and(|dir| dir.join(gdu::last_scan::FILE_NAME).is_file())
+        {
+            self.scan_job = Some(Job::reporting(
+                ctx,
+                "Opening last scan",
+                gdu::ScanProgress::new(gdu::Stage::Restoring),
+                |cancel, _| {
+                    gdu::last_scan::restore(cancel).map_err(|e| {
+                        format!(
+                            "Could not open the saved scan. Choose a location to scan again. {e:#}"
+                        )
+                    })
+                },
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn finish_setup(&mut self, ctx: &Context) {
+        if let Err(error) = history::complete_setup() {
+            self.setup_error = Some(format!(
+                "Could not save setup. Check available disk space and try again. {error:#}"
+            ));
+            return;
+        }
+        self.continue_setup_this_session(ctx);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn continue_setup_this_session(&mut self, ctx: &Context) {
+        self.setup_pending = false;
+        self.first_scan = true;
+        self.setup_error = None;
+        self.scan_access.proceed_with_current_access();
+        if self.system_scope || !self.roots.is_empty() {
+            // Only an explicit command-line scope can be waiting behind first-run setup.
+            self.start_scan(ctx);
+        } else if self.view == View::Applications {
+            self.load_inventory(ctx);
+        }
+    }
+
+    pub fn load_drives(&mut self, ctx: &Context) {
+        if self.drive_job.is_none() {
+            self.drive_error = None;
+            self.drive_job = Some(Job::spawn(ctx, "Loading drives", |_, _| {
+                gdu::drives().map_err(message)
+            }));
+        }
+    }
+
+    pub fn loading_drives(&self) -> bool {
+        self.drive_job.is_some()
+    }
+
+    pub(crate) fn wait_for_capture_key(&mut self) {
+        self.waiting_for_capture = self.capture.is_some();
+        self.close_after_capture = false;
+    }
+
+    pub fn open_scope(&mut self, ctx: &Context) {
+        if self.setup_pending || self.scan_job.is_some() {
+            return;
+        }
+        self.scope_draft = if self.system_scope {
+            Vec::new()
+        } else {
+            self.roots.clone()
+        };
+        self.scope_add.clear();
+        self.show_scope = true;
+        if self.drives.is_empty() && self.drive_error.is_none() {
+            self.load_drives(ctx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn start_system_scan(&mut self, ctx: &Context) {
+        if self.scan_ready(ctx) {
+            if self.scan.is_none() {
+                self.initial_scan_view = Some(self.view);
+            }
+            self.show_scope = false;
+            self.scan_access.request(ctx);
+        }
+    }
+
+    fn scan_available(&self) -> bool {
+        !self.setup_pending
+            && self.finder_handoff.is_none()
+            && self.finder_verify.is_none()
+            && self.finder_approval_job.is_none()
+            && self.scan_job.is_none()
+            && self.snapshot_job.is_none()
+            && self.app_size_job.is_none()
+    }
+
+    fn scan_ready(&mut self, ctx: &Context) -> bool {
+        if self.finder_handoff.is_some() {
+            self.verify_finder(ctx);
+        }
+        self.scan_available()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn scan_system_with_current_access(&mut self, ctx: &Context) -> bool {
+        if !self.scan_ready(ctx) {
+            return false;
+        }
+        self.scan_access.proceed_with_current_access();
+        self.scan_access.refresh(ctx);
+        self.start_scan_now(ctx, true);
+        true
+    }
+
+    pub fn scan_locations(&mut self, ctx: &Context, paths: Vec<PathBuf>) -> bool {
+        if paths.is_empty() || !self.scan_ready(ctx) {
+            return false;
+        }
+        self.system_scope = false;
+        self.roots = paths;
+        self.start_scan(ctx);
+        true
+    }
+
+    pub fn start_scan(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        if self.system_scope {
+            self.start_system_scan(ctx);
+            return;
+        }
+        if !self.scan_ready(ctx) {
+            return;
+        }
+        if self.roots.is_empty() {
+            self.open_scope(ctx);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.scan_access.dismiss();
+            self.scan_access.refresh(ctx);
+        }
+        self.start_scan_now(ctx, false);
+    }
+
+    fn start_scan_now(&mut self, ctx: &Context, system_scope: bool) {
+        self.system_scope = system_scope;
+        let roots = self.roots.clone();
+        let settings = self.settings.clone();
+        self.show_scope = false;
+        if self.view == View::Rescue {
+            self.initial_scan_view = Some(View::Rescue);
+        }
+        self.scan_error = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.last_scan_cancelled = false;
+            self.security.pause_for_storage();
+        }
+        let scope = if system_scope {
+            gdu::ScanScope::EntireSystem
+        } else {
+            gdu::ScanScope::Locations(roots)
+        };
+        self.scan_job = Some(Job::reporting(
+            ctx,
+            "Storage scan",
+            gdu::ScanProgress::new(gdu::Stage::Starting),
+            move |cancel, progress| {
+                let mut scan =
+                    gdu::scan_reporting(scope, settings, cancel, progress).map_err(message)?;
+                progress(gdu::ScanProgress::new(gdu::Stage::Retaining));
+                if let Err(error) = gdu::last_scan::save(&scan, cancel) {
+                    scan.warnings.push(format!(
+                        "Could not keep this scan for next launch. {error:#}"
+                    ));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                Ok(scan)
+            },
+        ));
+        self.status.clear();
+        self.close_finder_review();
+        self.close_preview();
+        self.clear_visible_selection();
+        self.stale = self.scan.is_some();
+        self.dup_job = None;
+        self.duplicates_view.reset();
+        self.cleanup_review.finding = None;
+        self.cleanup_review.preview = None;
+        self.cleanup_review.staging = None;
+        self.comparison_job = None;
+        self.intelligence.begin_scan();
+    }
+
+    pub fn change_view(&mut self, view: View, ctx: &Context) {
+        if self.view != view && !(self.view.shows_files() && view.shows_files()) {
+            self.clear_visible_selection();
+            if self.files.job.take().is_some() {
+                self.files.requested = None;
+            }
+        }
+        self.view = view;
+        if view == View::Applications && self.inventory.is_none() {
+            self.load_inventory(ctx);
+        }
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            view: self.view,
+            folder: self.folder,
+            focus: self.focus,
+            category: self.category,
+            search: self.search.clone(),
+            cleanup_page: self.cleanup_page,
+        }
+    }
+
+    fn note_navigation(&mut self, previous: Place) {
+        if std::mem::take(&mut self.navigation.replayed) {
+            return;
+        }
+        if self.view == View::Cleanup && previous.cleanup_page != self.cleanup_page {
+            self.clear_visible_selection();
+        }
+        if previous.view != self.view
+            || (matches!(self.view, View::Overview | View::Explore)
+                && previous.folder != self.folder)
+            || (self.view == View::Cleanup && previous.cleanup_page != self.cleanup_page)
+        {
+            if self.navigation.back.len() == 48 {
+                self.navigation.back.remove(0);
+            }
+            self.navigation.back.push(previous);
+            self.navigation.forward.clear();
+        }
+    }
+
+    pub fn can_navigate(&self, forward: bool) -> bool {
+        if forward {
+            !self.navigation.forward.is_empty()
+        } else {
+            !self.navigation.back.is_empty()
+        }
+    }
+
+    pub fn navigate(&mut self, ctx: &Context, forward: bool) {
+        let current = self.place();
+        let destination = if forward {
+            self.navigation
+                .forward
+                .pop()
+                .inspect(|_| self.navigation.back.push(current))
+        } else {
+            self.navigation
+                .back
+                .pop()
+                .inspect(|_| self.navigation.forward.push(current))
+        };
+        if let Some(place) = destination {
+            self.close_preview();
+            if !(self.view.shows_files()
+                && place.view.shows_files()
+                && self.folder == place.folder
+                && self.search == place.search
+                && self.category == place.category)
+            {
+                self.clear_visible_selection();
+            }
+            self.change_view(place.view, ctx);
+            self.folder = place.folder;
+            self.focus = place.focus;
+            self.category = place.category;
+            self.search = place.search;
+            self.cleanup_page = place.cleanup_page;
+            self.selection_anchor = None;
+            self.reveal_row = place.focus;
+            self.navigation.replayed = true;
+        }
+    }
+
+    pub fn select_for_removal(&mut self, id: Id) {
+        if !self.results_current() {
+            return;
+        }
+        if matches!(self.view, View::Overview | View::Cleanup) {
+            self.close_finder_review();
+            self.removal_target = Some((self.view, id));
+            self.focus = Some(id);
+        } else if matches!(self.view, View::Explore | View::Age) {
+            self.select(id, false);
+        }
+    }
+
+    pub fn page_item_selected(&self, id: Id) -> bool {
+        self.removal_target == Some((self.view, id))
+    }
+
+    pub fn current_removal_count(&self) -> usize {
+        if !self.results_current() {
+            return 0;
+        }
+        match self.view {
+            View::Cleanup if self.cleanup_page == 1 => self.cleanup_review.checked.len(),
+            View::Cleanup if self.cleanup_page != 0 => 0,
+            View::Overview | View::Cleanup => usize::from(
+                self.removal_target
+                    .is_some_and(|(view, _)| view == self.view),
+            ),
+            View::Explore | View::Age if self.rows_current() => self.selected.len(),
+            View::Explore | View::Age => 0,
+            View::Duplicates => self.duplicates_view.selected_count(),
+            View::Applications => {
+                usize::from(self.app_checked.is_empty() && self.app_selected.is_some())
+            }
+            #[cfg(target_os = "macos")]
+            View::Cybersecurity => 0,
+            View::Rescue | View::Workspace => 0,
+        }
+    }
+
+    pub fn review_current_page(&mut self, ctx: &Context, method: Method) {
+        match self.view {
+            View::Cleanup if self.cleanup_page == 1 => self.review_basket_selection(ctx, method),
+            View::Cleanup if self.cleanup_page != 0 => (),
+            View::Overview | View::Cleanup => {
+                if let Some((view, id)) = self.removal_target
+                    && view == self.view
+                {
+                    self.review_one(ctx, id, method);
+                }
+            }
+            View::Explore | View::Age => self.review_selected(ctx, method),
+            View::Duplicates => {
+                let ids = self.duplicates_view.selected_ids();
+                self.review_duplicate_items(ctx, ids, method);
+            }
+            #[cfg(target_os = "macos")]
+            View::Applications => {
+                if self.app_checked.is_empty()
+                    && let Some(item) = self
+                        .app_selected
+                        .and_then(|id| self.inventory.as_ref()?.get(id))
+                        .cloned()
+                {
+                    self.review_application(ctx, item);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            View::Applications => (),
+            #[cfg(target_os = "macos")]
+            View::Cybersecurity => (),
+            View::Rescue | View::Workspace => (),
+        }
+    }
+
+    pub fn load_directory_map(
+        &mut self,
+        ctx: &Context,
+        index: &Arc<Index>,
+        folder: Option<Id>,
+        rings: bool,
+    ) {
+        let key = (folder, rings);
+        if self.map_key == Some(key) {
+            return;
+        }
+        self.map_key = Some(key);
+        self.directory_map = None;
+        let index = index.clone();
+        self.directory_map_job = Some(Job::spawn(
+            ctx,
+            "Laying out storage map",
+            move |cancel, _| directory_map(&index, folder, rings, cancel),
+        ));
+    }
+
+    pub fn load_inventory(&mut self, ctx: &Context) {
+        if self.inventory_job.is_none() {
+            self.inventory_error = None;
+            self.inventory_job = Some(Job::spawn(
+                ctx,
+                "Reading application inventory",
+                |cancel, _| inventory::applications(cancel).map_err(message),
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn measure_app_sizes(&mut self, ctx: &Context, selected: Option<PathBuf>) {
+        if self.scan_job.is_some() || self.app_size_job.is_some() || self.inventory_job.is_some() {
+            return;
+        }
+        let Some(apps) = &self.inventory else {
+            return;
+        };
+        let bundles: Vec<_> = apps.iter().filter_map(|app| app.location.clone()).collect();
+        let roots = if let Some(path) = selected {
+            vec![path]
+        } else {
+            let mut roots = vec![
+                PathBuf::from("/Applications"),
+                PathBuf::from("/System/Applications"),
+                PathBuf::from("/System/Library/CoreServices"),
+            ];
+            if let Some(home) = dirs::home_dir() {
+                roots.push(home.join("Applications"));
+            }
+            roots.retain(|root| {
+                bundles
+                    .iter()
+                    .any(|path| platform::volume_alias(path).starts_with(root))
+            });
+            roots
+        };
+        if roots.is_empty() {
+            self.status = "Choose an application to measure its bundle.".into();
+            return;
+        }
+        let settings = self.settings.clone();
+        self.security.pause_for_storage();
+        self.app_size_job = Some(Job::spawn(
+            ctx,
+            "Measuring app bundles",
+            move |cancel, progress| {
+                inventory::bundle_sizes(roots, bundles, settings, cancel, progress).map_err(message)
+            },
+        ));
+    }
+
+    pub fn duplicates_ready(&self) -> bool {
+        !self.stale
+            && self.privacy_job.is_none()
+            && self.scan_job.is_none()
+            && self.app_size_job.is_none()
+            && self.dup_job.is_none()
+            && self.finder_handoff.is_none()
+            && self.finder_verify.is_none()
+            && self.finder_approval_job.is_none()
+    }
+
+    pub fn start_duplicates(&mut self, ctx: &Context) {
+        if !self.duplicates_ready() {
+            return;
+        }
+        let Some(scan) = &self.scan else {
+            return;
+        };
+        let index = scan.index.clone();
+        let settings = self.settings.clone();
+        self.close_finder_review();
+        self.duplicates_view.reset();
+        let (sender, receiver) = mpsc::sync_channel(64);
+        self.duplicates_view.update_stream = Some(receiver);
+        let repaint = ctx.clone();
+        self.dup_job = Some(Job::spawn(
+            ctx,
+            "Grouping files by logical size",
+            move |cancel, _| {
+                let report = duplicates::verify(&index, &settings, cancel, &|event| {
+                    if sender.try_send(event).is_ok() {
+                        repaint.request_repaint();
+                    }
+                })
+                .map_err(message)?;
+                let mut retained: Vec<_> = report
+                    .groups
+                    .iter()
+                    .map(|group| group.files[0].id)
+                    .collect();
+                retained.sort_unstable();
+                let files = report.membership.keys().copied().collect();
+                Ok((
+                    report,
+                    DuplicateScope {
+                        files: Arc::new(files),
+                        retained: Arc::new(retained),
+                    },
+                ))
+            },
+        ));
+    }
+
+    pub fn select(&mut self, id: Id, multi: bool) {
+        if !self.results_current() {
+            return;
+        }
+        self.close_finder_review();
+        self.selection_merge = None;
+        if multi {
+            self.selected.toggle(id);
+        } else {
+            self.selected.one(id);
+        }
+        self.focus = Some(id);
+    }
+
+    pub fn select_row(&mut self, ctx: &Context, id: Id, row: usize, multi: bool, range: bool) {
+        if !self.rows_current() || self.files.rows.ids.get(row) != Some(&id) {
+            return;
+        }
+        if range && let Some(anchor) = self.selection_anchor {
+            self.add_rows(ctx, anchor.min(row)..anchor.max(row).saturating_add(1));
+            self.focus = Some(id);
+        } else {
+            self.select(id, multi);
+            self.selection_anchor = Some(row);
+        }
+    }
+
+    pub fn select_results(&mut self, ctx: &Context) {
+        self.add_rows(ctx, 0..self.files.rows.ids.len());
+    }
+
+    fn add_rows(&mut self, ctx: &Context, rows: std::ops::Range<usize>) {
+        if !self.rows_current() || self.selection_merge.is_some() {
+            return;
+        }
+        if self
+            .files
+            .rows
+            .ids
+            .get(rows.clone())
+            .is_none_or(|items| items.is_empty())
+        {
+            return;
+        }
+        self.close_finder_review();
+        let current = self.selected.clone();
+        let ids = self.files.rows.ids.clone();
+        if rows.len() <= 2048 && current.len() <= 4096 {
+            self.selected = current.merged(ids[rows].to_vec());
+            return;
+        }
+        self.selection_merge = Some(Job::spawn(ctx, "Selecting results", move |cancel, _| {
+            let selected = current.merged(ids[rows].to_vec());
+            if cancel.load(Ordering::Relaxed) {
+                Err("Selection cancelled".into())
+            } else {
+                Ok(selected)
+            }
+        }));
+    }
+
+    pub fn select_age_region(
+        &mut self,
+        ctx: &Context,
+        spatial: Arc<open_gdu::age_index::Spatial>,
+        bounds: open_gdu::age_index::Bounds,
+        additive: bool,
+    ) {
+        if self.view != View::Age || !self.rows_current() {
+            return;
+        }
+        self.close_finder_review();
+        self.selection_anchor = None;
+        let current = if additive {
+            self.selected.clone()
+        } else {
+            self.selected.clear();
+            self.focus = None;
+            self.selected.clone()
+        };
+        self.selection_merge = Some(Job::spawn(
+            ctx,
+            "Selecting files in chart",
+            move |cancel, _| {
+                let ids = spatial.select(bounds, cancel)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Selection cancelled".into());
+                }
+                Ok(current.merged(ids))
+            },
+        ));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.close_finder_review();
+        self.selection_merge = None;
+        self.selection_anchor = None;
+        self.selected.clear();
+    }
+
+    pub(crate) fn clear_visible_selection(&mut self) {
+        self.clear_selection();
+        self.focus = None;
+        self.reveal_row = None;
+        self.removal_target = None;
+        self.app_selected = None;
+        self.app_checked.clear();
+        self.duplicates_view.clear_selection();
+    }
+
+    pub fn set_folder(&mut self, folder: Option<Id>) {
+        if self.folder != folder {
+            self.clear_visible_selection();
+            self.folder = folder;
+        }
+    }
+
+    pub fn open_explorer(&mut self, index: &Index, id: Id) {
+        if !self.results_current() {
+            return;
+        }
+        self.clear_visible_selection();
+        self.files.requested = None;
+        self.files.job = None;
+        self.search.clear();
+        self.category = None;
+        self.files.filter = Filter::default();
+        let n = index.get(id);
+        self.folder = if n.folder { Some(id) } else { n.parent };
+        self.focus = Some(id);
+        self.reveal_row = (!n.folder).then_some(id);
+        self.view = View::Explore;
+    }
+
+    pub fn set_scope(&mut self, root: PathBuf) {
+        self.system_scope = false;
+        self.roots.clear();
+        self.roots.push(root);
+    }
+
+    pub fn action(&mut self, ctx: &Context, action: Action) {
+        if !self.results_current() {
+            self.status = "Complete a current scan before acting on these results.".into();
+            return;
+        }
+        let Some(scan) = self.scan.clone() else {
+            return;
+        };
+        let index = &scan.index;
+        match action {
+            Action::Explore(id) => self.open_explorer(index, id),
+            Action::SelectForRemoval(id) => self.select_for_removal(id),
+            Action::ScanFolder(id) => {
+                let node = index.get(id);
+                if node.folder && !node.unsafe_name && !self.stale && self.scan_job.is_none() {
+                    self.set_scope(index.path(id));
+                    self.start_scan(ctx);
+                }
+            }
+            Action::Copy(id) => ctx.copy_text(index.path(id).to_string_lossy().into_owned()),
+            #[cfg(target_os = "macos")]
+            Action::AskAi(id, question) => self.ask_ai(ctx, vec![id], question),
+            Action::Open(id) | Action::Reveal(id) => {
+                let path = index.path(id);
+                let node = index.get(id);
+                let reveal = matches!(action, Action::Reveal(_));
+                #[cfg(target_os = "macos")]
+                if !reveal && self.security.flagged_file(&path) {
+                    self.status = "Review this file’s static evidence in Cybersecurity.".into();
+                    return;
+                }
+                if node.unsafe_name || (!reveal && node.a.notreg) || self.stale {
+                    self.status = "Scan the current regular path before opening it.".into();
+                    return;
+                }
+                let result = if reveal {
+                    if cfg!(target_os = "macos") {
+                        platform::select_in_finder(&path, node.folder)
+                    } else {
+                        platform::reveal(&path)
+                    }
+                } else {
+                    let current = if node.folder {
+                        platform::check_chain(&path).and_then(|meta| {
+                            anyhow::ensure!(
+                                meta.is_dir(),
+                                "This folder changed. Scan it again before opening."
+                            );
+                            Ok(())
+                        })
+                    } else {
+                        platform::capture(&path).and_then(|fp| {
+                            anyhow::ensure!(
+                                duplicates::matches_scan(index, id, &fp),
+                                "This file changed. Scan it again before opening."
+                            );
+                            Ok(())
+                        })
+                    };
+                    current.and_then(|()| open::that_detached(&path).map_err(Into::into))
+                };
+                if let Err(e) = result {
+                    self.status = message(e);
+                }
+            }
+            Action::Preview(id) => {
+                if self.stale || self.scan_job.is_some() {
+                    self.status = "Complete a current scan before inspecting this item.".into();
+                    return;
+                }
+                let path = index.path(id);
+                #[cfg(target_os = "macos")]
+                if self.security.flagged_file(&path) {
+                    self.status = "Review this file’s static evidence in Cybersecurity.".into();
+                    return;
+                }
+                self.close_preview();
+                self.preview = Some(InspectionUi {
+                    id,
+                    path,
+                    result: None,
+                    texture: None,
+                });
+                let index = index.clone();
+                self.preview_job = Some(Job::spawn(ctx, "Inspecting file", move |cancel, _| {
+                    inspection::inspect(&index, id, cancel).map_err(message)
+                }));
+            }
+            Action::ReviewRemoval(id, method) => {
+                self.review_one(ctx, id, method);
+            }
+            Action::Stage(id) => {
+                self.bookmark_ids(ctx, vec![id], "Selected for review");
+            }
+        }
+    }
+
+    pub fn finder_review_ready(&self) -> bool {
+        cfg!(target_os = "macos")
+            && self.settings_error.is_none()
+            && self.privacy_job.is_none()
+            && self.results_current()
+            && self.scan.as_ref().is_some_and(|s| !s.restored)
+            && self.dup_job.is_none()
+            && self.finder_handoff.is_none()
+            && self.finder_verify.is_none()
+            && self.finder_approval_job.is_none()
+            && self.snapshot_job.is_none()
+    }
+
+    pub fn results_current(&self) -> bool {
+        self.scan.is_some() && !self.stale && self.scan_job.is_none() && self.scan_error.is_none()
+    }
+
+    pub fn close_preview(&mut self) {
+        self.preview_job = None;
+        self.quick_look_job = None;
+        self.preview = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.preview_window = None;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_quick_look(&mut self, ctx: &Context) {
+        if self.quick_look_job.is_some() || self.stale {
+            return;
+        }
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| self.security.flagged_file(&preview.path))
+        {
+            self.close_preview();
+            self.status = "Review this file’s static evidence in Cybersecurity.".into();
+            return;
+        }
+        let Some(staging) = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.result.as_ref())
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|info| info.quick_look.clone())
+        else {
+            return;
+        };
+        self.quick_look_job = Some(Job::spawn(
+            ctx,
+            "Preparing a private Quick Look copy",
+            move |cancel, _| staging.stage(cancel).map_err(message),
+        ));
+    }
+
+    pub fn category_for(&self, index: &Index, id: Id) -> u16 {
+        self.observed_categories
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| index.get(id).category)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn finder_review_ready_for_scan(&self) -> bool {
+        self.finder_handoff.is_none() && self.finder_verify.is_none() && self.snapshot_job.is_none()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn assistant_keeper_ids(&self) -> Arc<Vec<Id>> {
+        self.duplicate_scope.retained.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn ask_ai(&mut self, ctx: &Context, items: Vec<Id>, question: &str) {
+        use crate::assistant::{MAX_ITEMS, Selection};
+
+        let Some(scan) = self.scan.clone().filter(|_| {
+            !self.stale
+                && !self.last_scan_cancelled
+                && self.scan_error.is_none()
+                && self.scan_job.is_none()
+        }) else {
+            self.status = "Complete a current scan before attaching items to the assistant.".into();
+            return;
+        };
+        if items.is_empty() || items.len() > MAX_ITEMS {
+            self.status = format!("Select between 1 and {MAX_ITEMS} items for the assistant.");
+            return;
+        }
+        if items
+            .iter()
+            .any(|&id| self.security.flagged_file(&scan.index.path(id)))
+        {
+            self.status = "Use Investigate with AI from the Cybersecurity finding.".into();
+            return;
+        }
+        let duplicates = self.assistant_duplicate_counts(&items);
+        self.assistant.attach(
+            ctx,
+            Selection {
+                scan,
+                items,
+                duplicates,
+            },
+            question,
+        );
+    }
+
+    pub fn close_finder_review(&mut self) {
+        if self.finder_approval_job.is_some() {
+            return;
+        }
+        self.finder_review_job = None;
+        self.finder_review = None;
+        self.finder_approval_job = None;
+        self.finder_confirmation.clear();
+        self.finder_rescue = false;
+    }
+
+    pub fn set_duplicate_keeper(&mut self, group: usize, id: Id) {
+        if !self.results_current() || self.finder_approval_job.is_some() {
+            return;
+        }
+        self.close_finder_review();
+        if let Some(report) = &mut self.dup {
+            let report = Arc::make_mut(report);
+            if !report
+                .membership
+                .get(&id)
+                .is_some_and(|&(actual, _)| actual == group)
+            {
+                return;
+            }
+            let (_, position) = report.membership[&id];
+            self.duplicates_view
+                .retain(group, &report.groups[group].files[position]);
+            if self.selected.contains(&id) {
+                self.selected.toggle(id);
+            }
+            let previous = report.groups[group].files[0].id;
+            report.set_keeper(group, id);
+            let retained = Arc::make_mut(&mut self.duplicate_scope.retained);
+            if let Ok(position) = retained.binary_search(&previous) {
+                retained.remove(position);
+            }
+            if let Err(position) = retained.binary_search(&id) {
+                retained.insert(position, id);
+            }
+        }
+    }
+
+    pub fn review_rescue_selection(&mut self, ctx: &Context, ids: Vec<Id>) {
+        if self.finder_review_ready() && self.rescue.approves(self, &ids) {
+            self.close_finder_review();
+            self.review_duplicate_items(ctx, ids, Method::Trash);
+            self.finder_rescue = self.finder_review_job.is_some();
+        }
+    }
+
+    pub(crate) fn review_duplicate_items(&mut self, ctx: &Context, ids: Vec<Id>, method: Method) {
+        let Some(report) = &self.dup else { return };
+        if ids.iter().any(|id| {
+            !report
+                .non_keeper(*id)
+                .is_some_and(|(_, copy)| !copy.protected)
+        }) {
+            self.status = "The selection includes a retained, protected or outdated copy.".into();
+            return;
+        }
+        let selected = selection::Selection::default().merged(ids);
+        if let Some(&anchor) = selected.ids().first() {
+            self.prepare_review(ctx, selected, anchor, method, None);
+        }
+    }
+
+    fn review_one(&mut self, ctx: &Context, id: Id, method: Method) {
+        let mut items = selection::Selection::default();
+        items.one(id);
+        self.prepare_review(ctx, items, id, method, None);
+    }
+
+    pub fn review_basket_selection(&mut self, ctx: &Context, method: Method) {
+        if !self.finder_review_ready() {
+            return;
+        }
+        let Some(scan) = self.scan.as_ref() else {
+            return;
+        };
+        let checked = &self.cleanup_review.checked;
+        let chosen = self
+            .cleanup_review
+            .basket
+            .entries()
+            .iter()
+            .filter(|item| checked.contains(&item.path));
+        let mut bookmarks = std::collections::BTreeMap::new();
+        let mut rescue_ids = Vec::new();
+        for entry in chosen {
+            if method == Method::Permanent && entry.rescue_copy {
+                self.status = "Free-space plan copies require Trash.".into();
+                return;
+            }
+            let Some(id) = scan.index.find_alias(&entry.path) else {
+                self.status = format!(
+                    "Scan the folder containing {} or deselect that item.",
+                    entry.path.display()
+                );
+                return;
+            };
+            if entry.verified_copy
+                && !self.dup.as_ref().is_some_and(|report| {
+                    report
+                        .non_keeper(id)
+                        .is_some_and(|(_, copy)| !copy.protected)
+                })
+            {
+                self.status =
+                    "Verify duplicates and check the keeper before reviewing this copy.".into();
+                return;
+            }
+            if entry.rescue_copy {
+                rescue_ids.push(id);
+            }
+            if bookmarks.insert(id, entry.clone()).is_some() {
+                self.status = "Two selected paths refer to the same scanned item. Choose one spelling to review.".into();
+                return;
+            }
+        }
+        let Some((&anchor, _)) = bookmarks.first_key_value() else {
+            return;
+        };
+        if !rescue_ids.is_empty() && !self.rescue.eligible(self, &rescue_ids) {
+            self.status = "Generate a current free-space plan to recheck these installers.".into();
+            return;
+        }
+        self.prepare_review(
+            ctx,
+            selection::Selection::default(),
+            anchor,
+            method,
+            Some(bookmarks),
+        );
+        self.finder_rescue = !rescue_ids.is_empty() && self.finder_review_job.is_some();
+    }
+
+    pub fn review_selected(&mut self, ctx: &Context, method: Method) {
+        if matches!(self.view, View::Explore | View::Age) && !self.rows_current() {
+            self.status = "Wait for the current results before reviewing removal.".into();
+            return;
+        }
+        let Some(anchor) = self
+            .focus
+            .filter(|id| self.selected.contains(id))
+            .or_else(|| self.selected.ids().first().copied())
+        else {
+            self.status = "Select files or folders before reviewing removal.".into();
+            return;
+        };
+        self.prepare_review(ctx, self.selected.clone(), anchor, method, None);
+    }
+
+    fn prepare_review(
+        &mut self,
+        ctx: &Context,
+        items: selection::Selection,
+        anchor: Id,
+        method: Method,
+        basket: Option<std::collections::BTreeMap<Id, Target>>,
+    ) {
+        if let Some(error) = &self.settings_error {
+            self.status = error.clone();
+            return;
+        }
+        if !self.finder_review_ready() {
+            self.status =
+                "Complete a current scan and finish any previous review before continuing.".into();
+            return;
+        }
+        let Some(scan) = self.scan.clone() else {
+            return;
+        };
+        self.close_finder_review();
+        self.finder_approval_method = method;
+        let settings = self.settings.clone();
+        let retained = self.duplicate_scope.retained.clone();
+        let duplicates = self.dup.clone();
+        self.finder_review_job = Some(Job::spawn(
+            ctx,
+            "Checking the selected paths",
+            move |cancel, _| {
+                history::read_settings().map_err(message)?;
+                if let Some(bookmarks) = basket {
+                    return FinderBatch::prepare_basket(
+                        &scan, &bookmarks, &settings, &retained, method, cancel,
+                    )
+                    .map_err(message);
+                }
+                let mut batch = FinderBatch::prepare(
+                    &scan,
+                    items.ids(),
+                    anchor,
+                    &settings,
+                    &retained,
+                    method,
+                    cancel,
+                )
+                .map_err(message)?;
+                if let Some(report) = duplicates {
+                    batch.require_selected_duplicate_evidence(&report);
+                }
+                Ok(batch)
+            },
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn review_application(&mut self, ctx: &Context, app: Application) {
+        if let Some(error) = &self.settings_error {
+            self.status = error.clone();
+            return;
+        }
+        let Some(scan) = self.scan.clone().filter(|_| self.finder_review_ready()) else {
+            self.status = "Complete a current scan before reviewing this application.".into();
+            return;
+        };
+        let settings = self.settings.clone();
+        let retained = self.duplicate_scope.retained.clone();
+        self.close_finder_review();
+        self.finder_approval_method = Method::Trash;
+        self.finder_review_job = Some(Job::spawn(
+            ctx,
+            "Checking application ownership and signature",
+            move |cancel, _| {
+                history::read_settings().map_err(message)?;
+                FinderBatch::prepare_application(&scan, &app, &settings, &retained, cancel)
+                    .map_err(message)
+            },
+        ));
+    }
+
+    pub fn change_removal_method(&mut self, method: Method) {
+        if !self.finder_rescue
+            && let Some(Ok(batch)) = &mut self.finder_review
+            && batch.application_identifier().is_none()
+        {
+            batch.method = method;
+            self.finder_approval_method = method;
+            self.finder_confirmation.clear();
+        }
+    }
+
+    pub fn approve_finder_review(&mut self, ctx: &Context, _local: bool) {
+        if !self.finder_review_ready()
+            || (self.finder_rescue && self.finder_approval_method != Method::Trash)
+            || (self.finder_approval_method == Method::Permanent
+                && self.finder_confirmation != "DELETE")
+        {
+            return;
+        }
+        let (Some(Ok(mut batch)), Some(scan)) = (self.finder_review.take(), self.scan.clone())
+        else {
+            return;
+        };
+        if !_local && !batch.finder_compatible() {
+            self.finder_review = Some(Ok(batch));
+            return;
+        }
+        if self.finder_rescue {
+            if batch.rescue_ids.is_empty() {
+                batch
+                    .rescue_ids
+                    .extend(batch.items.iter().map(|item| item.entries.start));
+            }
+            let mut ids: Vec<_> = batch.rescue_ids.iter().copied().collect();
+            ids.sort_unstable();
+            if !self.rescue.eligible(self, &ids) {
+                self.finder_review = Some(Err(
+                    "Refresh the free-space plan before reviewing these copies.".into(),
+                ));
+                return;
+            }
+        }
+        if batch.method != self.finder_approval_method {
+            self.finder_review = Some(Err("The approved removal method changed.".into()));
+            return;
+        }
+        let settings = self.settings.clone();
+        let retained = self.duplicate_scope.retained.clone();
+        let duplicates = self.dup.clone();
+        let _confirmation = std::mem::take(&mut self.finder_confirmation);
+        let rescue = self.finder_rescue;
+        self.finder_approval_job = Some(Job::spawn(
+            ctx,
+            "Processing the approved selection",
+            move |cancel, _| {
+                #[cfg(target_os = "macos")]
+                if _local {
+                    return batch
+                        .remove_here(
+                            &scan,
+                            &settings,
+                            &retained,
+                            duplicates.as_deref(),
+                            cancel,
+                            &_confirmation,
+                        )
+                        .map(RemovalApproval::Local)
+                        .map_err(message);
+                }
+                let removal_lock = history::lock_removal().map_err(message)?;
+                history::validate_removal_journal().map_err(message)?;
+                let mut logs = Vec::with_capacity(batch.items.len());
+                for item in &batch.items {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Review cancelled".into());
+                    }
+                    let action = match batch.method {
+                        Method::Trash if item.application_identifier().is_some() => {
+                            "Application bundle · Move to Trash"
+                        }
+                        Method::Trash if batch.rescue_ids.contains(&item.entries.start) => {
+                            "Storage Rescue · Finder Trash"
+                        }
+                        Method::Trash => "Finder · Move to Trash",
+                        Method::Permanent => "Finder · Delete Immediately",
+                    };
+                    let key = history::journal_key();
+                    let outcome = Outcome {
+                        at: open_gdu::model::now(),
+                        path: item.path.clone(),
+                        action: action.into(),
+                        result: "Review approved. Verify the outcome at the original path.".into(),
+                        verified: false,
+                        finder_witness: Some(item.witness()),
+                    };
+                    history::record(&key, &outcome).map_err(message)?;
+                    logs.push((key, outcome));
+                }
+                let checked = batch
+                    .revalidate(&scan, &settings, &retained, cancel)
+                    .and_then(|()| batch.confirm_duplicate_copies(duplicates.as_deref(), cancel));
+                let checked = checked.and_then(|keepers| {
+                    if rescue {
+                        let report = duplicates
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("Duplicate evidence is unavailable"))?;
+                        batch.revalidate_rescue(report)?;
+                    }
+                    batch.revalidate_paths(&settings)?;
+                    FinderBatch::revalidate_duplicate_keepers(&keepers)?;
+                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Review cancelled");
+                    Ok(())
+                });
+                match checked {
+                    Ok(()) => (),
+                    Err(error) => {
+                        for (key, outcome) in &mut logs {
+                            outcome.result = "Finder handoff cancelled during revalidation.".into();
+                            outcome.finder_witness = None;
+                            let _ = history::record(key, outcome);
+                        }
+                        return Err(message(error));
+                    }
+                }
+                Ok(RemovalApproval::Finder(FinderHandoff {
+                    batch,
+                    checked_at: Instant::now(),
+                    logs,
+                    left_app: false,
+                    removal_lock,
+                }))
+            },
+        ));
+    }
+
+    pub fn finder_pending(&self) -> bool {
+        self.finder_handoff.is_some() || self.finder_verify.is_some()
+    }
+
+    pub fn finder_verifying(&self) -> bool {
+        self.finder_verify.is_some()
+    }
+
+    pub fn verify_finder(&mut self, ctx: &Context) {
+        let Some(handoff) = self.finder_handoff.take() else {
+            return;
+        };
+        self.finder_verify = Some(Job::spawn(
+            ctx,
+            "Checking the original paths",
+            move |_, _| {
+                let _removal_lock = handoff.removal_lock;
+                let outcomes = handoff.batch.items.iter().zip(handoff.logs).map(|(item, (key, mut outcome))| {
+                outcome.finder_witness = None;
+                match FinderBatch::original_path_absent(item) {
+                    Ok(true) => {
+                        outcome.verified = true;
+                        outcome.result = "Original path verified absent. Trash destination and free space are unknown.".into();
+                    }
+                    Ok(false) => outcome.result = "Item is still at its original path.".into(),
+                    Err(error) => outcome.result = format!("Could not verify the original path. {error:#}"),
+                }
+                if let Err(error) = history::record(&key, &outcome) {
+                    outcome.result.push_str(&format!(" Journal write failed. {error:#}"));
+                }
+                outcome
+            }).collect();
+                Ok(outcomes)
+            },
+        ));
+    }
+
+    pub fn stage_preview_copies(&mut self, ctx: &Context) {
+        if self.dup_job.is_none()
+            || self.privacy_job.is_some()
+            || self.settings_error.is_some()
+            || self.cleanup_review.staging.is_some()
+            || !self.history_ready(ctx)
+        {
+            return;
+        }
+        let groups = self.duplicates_view.preview_groups().to_vec();
+        let selected: HashSet<_> = self.duplicates_view.selected_ids().into_iter().collect();
+        self.cleanup_review.staging = Some(Job::spawn(
+            ctx,
+            "Adding verified copies to cleanup",
+            move |cancel, _| {
+                let mut entries = Vec::new();
+                for copy in groups.iter().flat_map(|group| group.files.iter().skip(1)) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cleanup validation cancelled".into());
+                    }
+                    if entries.len() == selection::BASKET_LIMIT {
+                        break;
+                    }
+                    if !copy.protected && selected.contains(&copy.id) {
+                        entries.push(Target::verified_copy(copy));
+                    }
+                }
+                Ok(StagedTargets {
+                    skipped: selected.len() - entries.len(),
+                    entries,
+                    issue: None,
+                })
+            },
+        ));
+    }
+
+    pub fn stage_ids(&mut self, ctx: &Context, ids: impl Into<Arc<Vec<Id>>>, reason: &str) {
+        self.collect_targets(ctx, ids.into(), reason, false);
+    }
+
+    pub fn bookmark_ids(&mut self, ctx: &Context, ids: impl Into<Arc<Vec<Id>>>, reason: &str) {
+        self.collect_targets(ctx, ids.into(), reason, true);
+    }
+
+    fn collect_targets(&mut self, ctx: &Context, ids: Arc<Vec<Id>>, reason: &str, manual: bool) {
+        if let Some(error) = &self.settings_error {
+            self.status = error.clone();
+            return;
+        }
+        if !self.history_ready(ctx) {
+            self.status = "Opening your review basket. Try again when it is ready.".into();
+            return;
+        }
+        if !self.results_current()
+            || (!manual && self.dup_job.is_some())
+            || self.cleanup_review.staging.is_some()
+            || self.privacy_job.is_some()
+        {
+            return;
+        }
+        let Some(scan) = self.scan.clone() else {
+            return;
+        };
+        let settings = self.settings.clone();
+        let duplicates = self.dup.clone();
+        let rescue_copy = self.view == View::Rescue;
+        if rescue_copy && !self.rescue.approves(self, &ids) {
+            return;
+        }
+        let reason = reason.to_owned();
+        self.cleanup_review.staging = Some(Job::spawn(
+            ctx,
+            "Checking cleanup candidates",
+            move |cancel, progress| {
+                let saved = history::read_settings().map_err(message)?;
+                let mut batch = StagedTargets {
+                    entries: Vec::new(),
+                    skipped: ids.len().saturating_sub(selection::BASKET_LIMIT),
+                    issue: None,
+                };
+                for (i, &id) in ids.iter().take(selection::BASKET_LIMIT).enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cleanup validation cancelled".into());
+                    }
+                    if i.is_multiple_of(64) {
+                        progress(format!(
+                            "Checking cleanup candidates · {i} / {}",
+                            ids.len().min(selection::BASKET_LIMIT)
+                        ));
+                    }
+                    if manual {
+                        let node = scan.index.get(id);
+                        if !node.unsafe_name {
+                            let mut entry = Target::bookmark(
+                                scan.index.path(id),
+                                node.a.allocated,
+                                node.folder,
+                                reason.clone(),
+                            );
+                            entry.verified_copy = duplicates
+                                .as_ref()
+                                .is_some_and(|r| r.membership.contains_key(&id));
+                            batch.entries.push(entry);
+                        } else {
+                            batch.skipped += 1;
+                            batch.issue = Some("The index contains an ambiguous path.".into());
+                        }
+                        continue;
+                    }
+                    match operations::restriction(&scan, id, &saved).and_then(|()| {
+                        operations::target(
+                            &scan,
+                            id,
+                            &settings,
+                            duplicates.as_deref(),
+                            reason.clone(),
+                        )
+                    }) {
+                        Ok(mut target) => {
+                            target.rescue_copy = rescue_copy;
+                            batch.entries.push(target);
+                        }
+                        Err(error) => {
+                            batch.skipped += 1;
+                            batch.issue = Some(message(error));
+                        }
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cleanup validation cancelled".into());
+                }
+                Ok(batch)
+            },
+        ));
+    }
+
+    pub fn cleanup_job_label(&self) -> Option<&str> {
+        self.cleanup_review
+            .staging
+            .as_ref()
+            .map(|job| job.label.as_str())
+    }
+
+    pub fn cancel_cleanup_validation(&mut self) {
+        if let Some(job) = &self.cleanup_review.staging {
+            job.cancel();
+        }
+    }
+
+    pub fn bookmark_applications(&mut self, ctx: &Context, paths: Vec<(PathBuf, Option<u64>)>) {
+        if self.privacy_job.is_some()
+            || self.settings_error.is_some()
+            || self.cleanup_review.staging.is_some()
+            || !self.history_ready(ctx)
+        {
+            self.status = "Wait for the review basket to finish loading.".into();
+            return;
+        }
+        self.cleanup_review.staging = Some(Job::spawn(
+            ctx,
+            "Checking selected applications",
+            move |cancel, _| {
+                let mut entries = Vec::new();
+                let skipped = paths.len().saturating_sub(selection::BASKET_LIMIT);
+                for (path, measured) in paths.into_iter().take(selection::BASKET_LIMIT) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Application review cancelled".into());
+                    }
+                    let mut target = Target::bookmark(
+                        path,
+                        measured.unwrap_or(0),
+                        true,
+                        "Selected in Applications".into(),
+                    );
+                    target.size_unknown = measured.is_none();
+                    entries.push(target);
+                }
+                Ok(StagedTargets {
+                    entries,
+                    skipped,
+                    issue: None,
+                })
+            },
+        ));
+    }
+
+    pub fn remove_from_basket(&mut self, path: &std::path::Path) {
+        self.cleanup_review.checked.remove(path);
+        self.cleanup_review.dirty |= self.cleanup_review.basket.remove(path);
+    }
+
+    pub fn empty_basket(&mut self) {
+        self.cancel_cleanup_validation();
+        self.cleanup_review.basket.clear();
+        self.cleanup_review.checked.clear();
+        self.cleanup_review.dirty = true;
+    }
+
+    pub fn stored_data_idle(&self) -> bool {
+        self.privacy_job.is_none()
+            && self.scan_job.is_none()
+            && self.cleanup_review.saving.is_none()
+            && self.history_job.is_none()
+            && self.snapshot_job.is_none()
+            && self.comparison_job.is_none()
+            && self.dup_job.is_none()
+            && self.finder_approval_job.is_none()
+            && !self.finder_pending()
+            && self.cleanup_review.staging.is_none()
+    }
+
+    pub fn clear_stored_data(&mut self, ctx: &Context, kind: history::StoredData) {
+        if !self.stored_data_idle() {
+            return;
+        }
+        self.privacy_job = Some(Job::spawn(
+            ctx,
+            "Clearing stored application data",
+            move |_, _| {
+                history::clear_stored_data(kind).map_err(message)?;
+                Ok(kind)
+            },
+        ));
+    }
+
+    pub fn find_preset(&mut self, ctx: &Context, preset: usize, name: &'static str) {
+        if self.cleanup_review.finding.is_some() || self.stale {
+            return;
+        }
+        let Some(scan) = self.scan.clone() else {
+            return;
+        };
+        let settings = self.settings.clone();
+        self.cleanup_review.preview = None;
+        self.cleanup_review.finding = Some(Job::spawn(
+            ctx,
+            "Finding review candidates",
+            move |cancel, _| {
+                let index = &scan.index;
+                let mut picks = Vec::new();
+                for id in index.ids() {
+                    if id % 2048 == 0 && cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled".into());
+                    }
+                    let n = index.get(id);
+                    if n.folder || n.a.notreg || n.a.hlnkc || n.unsafe_name {
+                        continue;
+                    }
+                    let bytes = n.a.allocated;
+                    if picks.len() == 25 && picks.last().is_some_and(|&(_, n)| n >= bytes) {
+                        continue;
+                    }
+                    if !open_gdu::analytics::opportunity(index, id, preset)
+                        || operations::restriction(&scan, id, &settings).is_err()
+                    {
+                        continue;
+                    }
+                    let pos = picks.partition_point(|&(_, n)| n >= bytes);
+                    picks.insert(pos, (id, bytes));
+                    picks.truncate(25);
+                }
+                Ok((picks.into_iter().map(|(id, _)| id).collect(), name.into()))
+            },
+        ));
+    }
+
+    pub fn save_settings(&mut self) {
+        if let Some(error) = &self.settings_error {
+            self.status = error.clone();
+            return;
+        }
+        self.close_finder_review();
+        self.cleanup_review.staging = None;
+        self.cleanup_review.preview = None;
+        match history::save_settings(&self.saved_settings, &self.settings) {
+            Ok(()) => {
+                self.saved_settings.clone_from(&self.settings);
+                self.status = "Preferences saved".into();
+                self.cleanup_review.dirty = true;
+            }
+            Err(error) => {
+                let message = format!(
+                    "Preferences could not be saved. Restart Open-GDU to reload protection settings. {error:#}"
+                );
+                self.settings.clone_from(&self.saved_settings);
+                self.status = message.clone();
+                self.settings_error = Some(message);
+            }
+        }
+    }
+
+    pub fn history_ready(&mut self, ctx: &Context) -> bool {
+        if !self.history_loaded && self.history_job.is_none() {
+            self.history_job = Some(Job::spawn(ctx, "Loading local history", |_, _| {
+                Ok(LocalHistory {
+                    snapshots: history::list(),
+                    outcomes: history::operations().map_err(message),
+                    basket: None,
+                    maintenance_error: None,
+                })
+            }));
+        }
+        self.history_loaded
+    }
+
+    pub fn snapshot(&mut self, ctx: &Context) {
+        if self.stale
+            || self.snapshot_job.is_some()
+            || self.scan_job.is_some()
+            || self.privacy_job.is_some()
+        {
+            return;
+        }
+        let Some(scan) = self.scan.clone() else {
+            return;
+        };
+        let applications = self.inventory.clone();
+        self.snapshot_job = Some(Job::spawn(
+            ctx,
+            "Saving local GDU exports",
+            move |cancel, _| {
+                let apps = applications
+                    .unwrap_or_else(|| inventory::applications(cancel).unwrap_or_default());
+                history::save_with_apps(&scan, &apps, cancel).map_err(message)
+            },
+        ));
+    }
+
+    fn pick_history_baseline(&mut self) {
+        self.snapshot_number = self
+            .scan
+            .as_ref()
+            .and_then(|scan| {
+                let reference = Snapshot::measurement(scan, &[]);
+                open_gdu::growth::latest_baseline(&reference, &self.snapshots)
+            })
+            .unwrap_or(0);
+    }
+
+    pub fn compare(&mut self, ctx: &Context) {
+        if self.comparison_job.is_some() || self.scan_job.is_some() || self.privacy_job.is_some() {
+            return;
+        }
+        let Some(snapshot) = self.snapshots.get(self.snapshot_number).cloned() else {
+            return;
+        };
+        let saved = self
+            .intelligence
+            .history_to
+            .and_then(|i| self.snapshots.get(i))
+            .cloned();
+        let scan = self
+            .scan
+            .clone()
+            .filter(|_| !self.stale && self.scan_error.is_none());
+        if saved.is_none() && scan.is_none() {
+            self.status = "Choose a saved end date or complete a current scan.".into();
+            return;
+        }
+        let apps = self.inventory.clone().unwrap_or_default();
+        self.comparison = None;
+        self.comparison_job = Some(Job::spawn(
+            ctx,
+            "Comparing GDU exports",
+            move |cancel, _| {
+                if let Some(saved) = saved {
+                    history::compare_saved(&snapshot, &saved, cancel).map_err(message)
+                } else {
+                    history::compare_with_apps(
+                        &scan.expect("current scan"),
+                        &snapshot,
+                        &apps,
+                        cancel,
+                    )
+                    .map_err(message)
+                }
+            },
+        ));
+    }
+
+    pub fn scope_folder(&self, index: &Index) -> Option<Id> {
+        self.folder
+            .or_else(|| (index.roots.len() == 1).then(|| index.roots[0]))
+    }
+
+    fn row_filter(&self) -> Option<Filter> {
+        let scan = self.scan.as_ref()?;
+        if !matches!(self.view, View::Explore | View::Age) {
+            return None;
+        }
+        if self.show_snapshot || self.show_preferences {
+            return None;
+        }
+        let mut filter = self.files.filter.clone();
+        filter.query = self.search.clone();
+        filter.parent = self.scope_folder(&scan.index);
+        filter.include_roots = filter.global;
+        filter.chart = false;
+        filter.category = self.category.or(filter.category);
+        Some(filter)
+    }
+
+    fn rows_current(&self) -> bool {
+        self.results_current()
+            && self.files.job.is_none()
+            && self.files.error.is_none()
+            && self
+                .row_filter()
+                .is_some_and(|filter| self.files.requested.as_ref() == Some(&filter))
+    }
+
+    pub(crate) fn update_rows(&mut self, ctx: &Context) {
+        if !self.results_current() {
+            return;
+        }
+        let Some(filter) = self.row_filter() else {
+            return;
+        };
+        if self.files.requested.as_ref() == Some(&filter) {
+            if self.view == View::Age {
+                let index = self.scan.as_ref().expect("current scan").index.clone();
+                self.files.prepare_chart(ctx, index);
+            }
+            return;
+        }
+        if let Some(job) = &self.files.job {
+            job.cancel();
+            return;
+        }
+        if self.files.requested.is_some() {
+            self.clear_selection();
+            self.focus = self.reveal_row;
+        }
+        let index = self.scan.as_ref().expect("current scan").index.clone();
+        let observed = self.observed_categories.clone();
+        let verified = self.duplicate_scope.files.clone();
+        self.selection_anchor = None;
+        self.files.chart_job = None;
+        self.files.chart_error = None;
+        self.files.requested = Some(filter.clone());
+        self.files.error = None;
+        self.files.job = Some(Job::spawn(ctx, "Updating results", move |cancel, _| {
+            open_gdu::analytics::query_with_context(
+                &index,
+                &filter,
+                (!observed.is_empty()).then_some(&*observed),
+                (!verified.is_empty()).then_some(&*verified),
+                cancel,
+            )
+        }));
+    }
+
+    fn collect(&mut self, ctx: &Context) {
+        if let Some(result) = self.history_job.as_mut().and_then(Job::poll) {
+            self.history_job = None;
+            self.history_loaded = true;
+            match result {
+                Ok(saved) => {
+                    if let Some(error) = saved.maintenance_error {
+                        self.status = error;
+                    }
+                    if let Some(basket) = saved.basket
+                        && !self.cleanup_review.dirty
+                        && self.cleanup_review.basket.is_empty()
+                    {
+                        self.cleanup_review.basket = basket;
+                    }
+                    self.snapshots = saved.snapshots;
+                    if let Some(plot) = &mut self.age_plot {
+                        plot.invalidate_history();
+                    }
+                    match saved.outcomes {
+                        Ok(outcomes) => {
+                            self.cleanup_events = outcomes;
+                            self.journal_error = None;
+                        }
+                        Err(error) => {
+                            self.cleanup_events.clear();
+                            self.status = error.clone();
+                            self.journal_error = Some(error);
+                        }
+                    }
+                    self.pick_history_baseline();
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        if let Some(result) = self.directory_map_job.as_mut().and_then(Job::poll) {
+            self.directory_map_job = None;
+            self.directory_map = Some(result);
+        }
+        if let Some(result) = self.selection_merge.as_mut().and_then(Job::poll) {
+            self.selection_merge = None;
+            match result {
+                Ok(selection) => {
+                    self.selected = selection;
+                    if self.view == View::Age
+                        && self.focus.is_none_or(|id| !self.selected.contains(&id))
+                    {
+                        self.focus = self.selected.ids().first().copied();
+                    }
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        if self.selection_revision != self.selected.revision {
+            self.selection_revision = self.selected.revision;
+            self.selection_summary = None;
+            if let Some(index) = self.scan.as_ref().map(|s| s.index.clone()) {
+                if self.selected.len() <= 4096 {
+                    self.selection_totals =
+                        Some(self.selected.totals(&index, &AtomicBool::new(false)));
+                } else {
+                    self.selection_totals = None;
+                    let selected = self.selected.clone();
+                    self.selection_summary = Some(Job::spawn(
+                        ctx,
+                        "Summing the selection",
+                        move |cancel, _| Ok(selected.totals(&index, cancel)),
+                    ));
+                }
+            }
+        }
+        if let Some(result) = self.selection_summary.as_mut().and_then(Job::poll) {
+            self.selection_summary = None;
+            self.selection_totals = result.ok();
+        }
+        if let Some(result) = self.finder_review_job.as_mut().and_then(Job::poll) {
+            self.finder_review_job = None;
+            self.finder_review = Some(result);
+        }
+        if let Some((result, cancelled)) = self
+            .finder_approval_job
+            .as_mut()
+            .and_then(|job| Some((job.poll()?, job.cancel.load(Ordering::Relaxed))))
+        {
+            self.finder_approval_job = None;
+            match result {
+                Ok(RemovalApproval::Finder(handoff)) => {
+                    let result = (|| {
+                        anyhow::ensure!(!cancelled, "Review cancelled");
+                        anyhow::ensure!(
+                            handoff.checked_at.elapsed() <= Duration::from_secs(1),
+                            "Review expired before Finder opened. Review the items again."
+                        );
+                        platform::select_batch_in_finder(
+                            handoff
+                                .batch
+                                .items
+                                .iter()
+                                .map(|item| (item.path.as_path(), item.folder)),
+                        )
+                    })();
+                    if let Err(error) = result {
+                        for (key, mut outcome) in handoff.logs {
+                            outcome.result =
+                                "Finder handoff did not complete. No operation was resumed.".into();
+                            outcome.finder_witness = None;
+                            let _ = history::record(&key, &outcome);
+                        }
+                        self.finder_review = Some(Err(message(error)));
+                    } else {
+                        self.stale = true;
+                        self.status =
+                            "Confirm the reviewed selection in Finder, then return to Open-GDU."
+                                .into();
+                        self.finder_handoff = Some(handoff);
+                        self.show_finder_outcomes = true;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Ok(RemovalApproval::Local(outcome)) => {
+                    self.apply_removal_outcomes(ctx, outcome.outcomes, outcome.changed);
+                }
+                Err(error) => self.finder_review = Some(Err(error)),
+            }
+        }
+        if let Some(handoff) = &mut self.finder_handoff {
+            let focused = ctx.input(|i| i.viewport().focused);
+            handoff.left_app |= focused == Some(false);
+            if handoff.left_app && focused == Some(true) {
+                self.verify_finder(ctx);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            }
+        }
+        if let Some(result) = self.finder_verify.as_mut().and_then(Job::poll) {
+            self.finder_verify = None;
+            match result {
+                Ok(outcomes) => {
+                    let changed = outcomes.iter().any(|item| {
+                        !item
+                            .result
+                            .starts_with("Item is still at its original path.")
+                    });
+                    self.apply_removal_outcomes(ctx, outcomes, changed);
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        if let Some(result) = self.drive_job.as_mut().and_then(Job::poll) {
+            self.drive_job = None;
+            match result {
+                Ok(drives) => self.drives = drives,
+                Err(e) => self.drive_error = Some(e),
+            }
+        }
+        if let Some(result) = self.scan_job.as_mut().and_then(Job::poll) {
+            self.scan_job = None;
+            match result {
+                Ok(scan) => {
+                    self.first_scan = false;
+                    self.intelligence.completed_scan(&scan);
+                    self.drives.clone_from(&scan.drives);
+                    self.roots.clone_from(&scan.roots);
+                    self.system_scope = scan.entire_system;
+                    self.status = if scan.restored {
+                        "Saved results · Rescan before removal".into()
+                    } else if let Some(error) = scan
+                        .warnings
+                        .last()
+                        .filter(|w| w.starts_with("Could not keep this scan"))
+                    {
+                        error.clone()
+                    } else {
+                        format!("Scan finished in {:.2}s", scan.duration.as_secs_f64())
+                    };
+                    if let Some((before, verified_paths)) = self.pending_impact.take()
+                        && let Some(impact) = Impact::measure(&before, &scan, verified_paths)
+                    {
+                        let _ = history::write("last-impact.json", &impact);
+                        self.impact = Some(impact);
+                    }
+                    let mut place = self.place();
+                    if let Some(previous) = self.scan.as_ref().filter(|old| old.roots == scan.roots)
+                    {
+                        place.remap(&previous.index, &scan.index);
+                        for history in self
+                            .navigation
+                            .back
+                            .iter_mut()
+                            .chain(&mut self.navigation.forward)
+                        {
+                            history.remap(&previous.index, &scan.index);
+                        }
+                    } else {
+                        self.navigation = Navigation::default();
+                        place.view = View::Overview;
+                        place.folder = None;
+                        place.focus = None;
+                        place.category = None;
+                        place.search.clear();
+                    }
+                    self.clear_visible_selection();
+                    self.view = self.initial_scan_view.take().unwrap_or(place.view);
+                    self.folder = place.folder;
+                    self.focus = place.focus;
+                    self.reveal_row = place.focus;
+                    self.category = place.category;
+                    self.search = place.search;
+                    self.scan = Some(Arc::new(scan));
+                    self.stale = false;
+                    self.files.requested = None;
+                    self.files.rows = Rows::default();
+                    self.files.chart_job = None;
+                    self.files.chart_error = None;
+                    self.age_plot = None;
+                    self.files.job = None;
+                    self.files.error = None;
+                    self.map_key = None;
+                    self.directory_map = None;
+                    self.directory_map_job = None;
+                    self.app_rows_dirty = true;
+                    self.selection_merge = None;
+                    self.selection_summary = None;
+                    self.selection_totals = Some(selection::Totals::default());
+                    self.dup = None;
+                    self.duplicate_scope = DuplicateScope::default();
+                    self.files.filter.duplicates_only = false;
+                    self.observed_categories = Arc::default();
+                    self.comparison = None;
+                    if self.intelligence.monitoring() {
+                        let scan = self.scan.as_deref().expect("completed scan");
+                        let current = Snapshot::measurement(scan, &[]);
+                        let baseline = open_gdu::growth::series(&current, &self.snapshots)
+                            .into_iter()
+                            .rev()
+                            .find(|(_, sample)| sample.time < current.time)
+                            .map(|(i, _)| i);
+                        if let Some(baseline) = baseline {
+                            self.snapshot_number = baseline;
+                            self.intelligence.history_to = None;
+                            self.compare(ctx);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.initial_scan_view = None;
+                    self.intelligence.interrupted_scan();
+                    if e == "Cancelled" {
+                        #[cfg(target_os = "macos")]
+                        {
+                            self.last_scan_cancelled = true;
+                        }
+                        self.status = "Scan cancelled".into();
+                    } else {
+                        self.stale |= self.scan.is_some();
+                        self.scan_error = Some(e);
+                        self.status.clear();
+                    }
+                }
+            }
+        }
+        if let Some(result) = self.files.chart_job.as_mut().and_then(Job::poll) {
+            self.files.chart_job = None;
+            match result {
+                Ok(data) => self.files.rows.spatial = Some(Arc::new(data)),
+                Err(error) => self.files.chart_error = Some(error),
+            }
+        }
+        if let Some(result) = self.files.job.as_mut().and_then(Job::poll) {
+            self.files.job = None;
+            match result {
+                Ok(mut rows) => {
+                    rows.observed_categories = self.observed_categories.clone();
+                    self.files.rows = rows;
+                }
+                Err(e) if e == "Cancelled" => self.files.requested = None,
+                Err(e) => {
+                    self.files.rows = Rows::default();
+                    self.files.error = Some(e.clone());
+                    self.status = e;
+                }
+            }
+        }
+        if let Some(job) = &mut self.dup_job {
+            self.duplicates_view.poll(&mut job.label);
+        }
+        if let Some(result) = self.dup_job.as_mut().and_then(Job::poll) {
+            self.dup_job = None;
+            match result {
+                Ok((report, scope)) => {
+                    self.duplicates_view.finish_verification(&report);
+                    self.clear_selection();
+                    self.dup = Some(Arc::new(report));
+                    self.duplicate_scope = scope;
+                    self.files.requested = None;
+                }
+                Err(e) => {
+                    self.duplicates_view.reset();
+                    self.status = e;
+                }
+            }
+        }
+        if let Some(result) = self.inventory_job.as_mut().and_then(Job::poll) {
+            self.inventory_job = None;
+            match result {
+                Ok(apps) => {
+                    self.app_sizes = inventory::BundleMeasurements::default();
+                    self.inventory = Some(apps);
+                    self.app_selected = None;
+                    self.app_checked.clear();
+                    self.app_rows_dirty = true;
+                }
+                Err(e) => {
+                    self.inventory_error = Some(e.clone());
+                    self.status = e;
+                }
+            }
+        }
+        if let Some(result) = self.app_size_job.as_mut().and_then(Job::poll) {
+            self.app_size_job = None;
+            match result {
+                Ok(measured) => {
+                    self.status = format!(
+                        "{} application bundle sizes measured with GDU",
+                        measured.sizes.len()
+                    );
+                    self.app_sizes.sizes.extend(measured.sizes);
+                    self.app_sizes.unavailable = measured.unavailable;
+                    self.app_rows_dirty = true;
+                }
+                Err(error) if error == "Cancelled" => {
+                    self.status = "Application size scan cancelled".into()
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        if let Some(result) = self.cleanup_review.finding.as_mut().and_then(Job::poll) {
+            self.cleanup_review.finding = None;
+            match result {
+                Ok((ids, name)) if ids.is_empty() => {
+                    self.status = format!("No eligible files for {name}")
+                }
+                Ok((ids, name)) => {
+                    self.cleanup_review.preview = Some(PresetPreview {
+                        name,
+                        files: ids.into_iter().map(|id| (id, false)).collect(),
+                    });
+                }
+                Err(e) => self.status = e,
+            }
+        }
+
+        if let Some((result, cancelled)) = self
+            .cleanup_review
+            .staging
+            .as_mut()
+            .and_then(|job| Some((job.poll()?, job.cancel.load(Ordering::Relaxed))))
+        {
+            self.cleanup_review.staging = None;
+            match result {
+                Ok(mut staged) if !cancelled && (self.results_current() || self.scan.is_none()) => {
+                    for target in staged.entries {
+                        self.cleanup_review.checked.remove(&target.path);
+                        if !self.cleanup_review.basket.insert(target) {
+                            staged.skipped += 1;
+                        } else {
+                            self.cleanup_review.dirty = true;
+                        }
+                    }
+                    self.status = format!("{} queued", self.cleanup_review.basket.len());
+                    if staged.skipped != 0 {
+                        self.status.push_str(&format!(
+                            " · {} skipped · basket limit {}",
+                            staged.skipped,
+                            selection::BASKET_LIMIT
+                        ));
+                        if let Some(issue) = staged.issue {
+                            self.status.push_str(&format!(" · {issue}"));
+                        }
+                    }
+                }
+                Ok(_) => self.status = "Cleanup validation cancelled".into(),
+                Err(error) => self.status = error,
+            }
+        }
+        if let Some(result) = self.cleanup_review.saving.as_mut().and_then(Job::poll) {
+            self.cleanup_review.saving = None;
+            if let Err(error) = result {
+                self.status = error;
+            }
+        }
+        if self.cleanup_review.dirty
+            && self.cleanup_review.saving.is_none()
+            && self.privacy_job.is_none()
+            && self.settings_error.is_none()
+            && self.history_loaded
+        {
+            self.cleanup_review.dirty = false;
+            let remember = self.settings.retention.remember_cleanup_queue;
+            let entries = self.cleanup_review.basket.entries().to_vec();
+            self.cleanup_review.saving =
+                Some(Job::spawn(ctx, "Saving cleanup basket", move |_, _| {
+                    history::save_basket(&entries, remember).map_err(message)
+                }));
+        }
+        if let Some(result) = self.privacy_job.as_mut().and_then(Job::poll) {
+            self.privacy_job = None;
+            match result {
+                Ok(kind) => {
+                    if kind == history::StoredData::Basket {
+                        self.cleanup_review.basket.clear();
+                        self.cleanup_review.checked.clear();
+                        self.cleanup_review.dirty = false;
+                    } else if kind == history::StoredData::Journal {
+                        self.impact = None;
+                        self.finder_outcomes.clear();
+                    }
+                    self.history_loaded = false;
+                    self.history_ready(ctx);
+                    self.status = format!("{} cleared", kind.name());
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        if let Some(result) = self.snapshot_job.as_mut().and_then(Job::poll) {
+            self.snapshot_job = None;
+            match result {
+                Ok(s) => {
+                    self.snapshots.insert(0, s);
+                    if let Some(plot) = &mut self.age_plot {
+                        plot.invalidate_history();
+                    }
+                    self.intelligence.history_to = None;
+                    self.pick_history_baseline();
+                    self.comparison = None;
+                    self.status = "GDU snapshot saved locally".into();
+                }
+                Err(e) => self.status = e,
+            }
+        }
+        if let Some(result) = self.comparison_job.as_mut().and_then(Job::poll) {
+            self.comparison_job = None;
+            match result {
+                Ok(c) => self.comparison = Some(c),
+                Err(e) => self.status = e,
+            }
+        }
+        if let Some(result) = self.preview_job.as_mut().and_then(Job::poll) {
+            self.preview_job = None;
+            if let Some(preview) = self.preview.as_mut() {
+                preview.result = Some(result.map(|mut info| {
+                    if let Some(scan) = &self.scan {
+                        let item = scan.index.get(preview.id);
+                        let observed = if info.verified_format {
+                            info.kind.category()
+                        } else if matches!(item.category, 21 | 22) {
+                            info.registered_category
+                        } else {
+                            None
+                        };
+                        if let Some(category) = observed.filter(|&category| {
+                            category != item.category
+                                && self.observed_categories.len() < 8192
+                                && (matches!(item.category, 21..=23)
+                                    || (item.rule == open_gdu::model::CategoryRule::Extension
+                                        && !matches!(
+                                            info.kind.format,
+                                            inspection::Format::Text | inspection::Format::Office
+                                        )))
+                        }) {
+                            Arc::make_mut(&mut self.observed_categories)
+                                .insert(preview.id, category);
+                            self.files.requested = None;
+                        }
+                    }
+                    if matches!(info.content, inspection::Content::Image(_))
+                        && let inspection::Content::Image(img) =
+                            std::mem::replace(&mut info.content, inspection::Content::Metadata)
+                    {
+                        preview.texture = Some(ctx.load_texture(
+                            "file-preview",
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [img.width() as usize, img.height() as usize],
+                                img.as_raw(),
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    info
+                }));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self
+                .preview_window
+                .as_ref()
+                .is_some_and(|window| !window.visible())
+            {
+                self.preview_window = None;
+            }
+            if let Some(result) = self.quick_look_job.as_mut().and_then(Job::poll) {
+                self.quick_look_job = None;
+                match result.and_then(|copy| {
+                    crate::preview_window::PreviewWindow::show(copy).map_err(message)
+                }) {
+                    Ok(window) => self.preview_window = Some(window),
+                    Err(error) => {
+                        if let Some(Ok(info)) = self
+                            .preview
+                            .as_mut()
+                            .and_then(|state| state.result.as_mut())
+                        {
+                            info.notice = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_removal_outcomes(&mut self, ctx: &Context, outcomes: Vec<Outcome>, changed: bool) {
+        let count = outcomes.iter().filter(|item| item.verified).count();
+        let removed: HashSet<_> = outcomes
+            .iter()
+            .filter(|item| item.verified)
+            .map(|item| open_gdu::platform::volume_alias(&item.path))
+            .collect();
+        let cleared: Vec<_> = self
+            .cleanup_review
+            .basket
+            .entries()
+            .iter()
+            .filter(|item| {
+                open_gdu::platform::volume_alias(&item.path)
+                    .ancestors()
+                    .any(|p| removed.contains(p))
+            })
+            .map(|item| item.path.clone())
+            .collect();
+        for path in cleared {
+            self.remove_from_basket(&path);
+        }
+        self.finder_outcomes = outcomes;
+        if self
+            .finder_outcomes
+            .iter()
+            .any(|item| item.verified && item.action.starts_with("Application bundle"))
+        {
+            self.load_inventory(ctx);
+        }
+        self.history_job = None;
+        self.history_loaded = false;
+        self.show_finder_outcomes = true;
+        self.stale = changed;
+        if !changed {
+            self.status = "No removals were verified. Review the operation results.".into();
+        }
+        if changed && let Some(scan) = &self.scan {
+            // Explicitly retain the current view through reconciliation.
+            self.initial_scan_view = Some(self.view);
+            self.roots.clone_from(&scan.roots);
+            if count != 0 {
+                self.pending_impact = Some((scan.clone(), count));
+            }
+            self.start_scan(ctx);
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &Context) {
+        if self.setup_pending || self.first_scan {
+            return;
+        }
+        if self.finder_review.is_some()
+            || self.finder_review_job.is_some()
+            || self.finder_approval_job.is_some()
+        {
+            return;
+        }
+        if self.preview.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.close_preview();
+            return;
+        }
+        for (i, key) in [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            #[cfg(target_os = "macos")]
+            Key::Num8,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, key)) {
+                self.change_view(View::ALL[i], ctx);
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.open_scope(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+            self.start_scan(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("global-search")));
+            self.change_view(View::Explore, ctx);
+        }
+        if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::OpenBracket)
+                || i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowLeft)
+        }) {
+            self.navigate(ctx, false);
+            return;
+        }
+        if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::CloseBracket)
+                || i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::ArrowRight)
+        }) {
+            self.navigate(ctx, true);
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if cfg!(target_os = "macos") && self.current_removal_count() != 0 {
+            let request = if ctx
+                .input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Backspace))
+            {
+                Some(Method::Permanent)
+            } else if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, Key::Backspace)
+                    || i.consume_key(Modifiers::NONE, Key::Delete)
+            }) {
+                Some(Method::Trash)
+            } else {
+                None
+            };
+            if let Some(method) = request {
+                self.review_current_page(ctx, method);
+                return;
+            }
+        }
+        if matches!(self.view, View::Explore | View::Age)
+            && self.rows_current()
+            && let Some(scan) = self.scan.clone()
+        {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+                self.select_results(ctx);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
+                self.set_folder(self.folder.and_then(|id| scan.index.get(id).parent));
+                self.search.clear();
+                return;
+            }
+            for (key, down) in [(Key::ArrowDown, true), (Key::ArrowUp, false)] {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    let position = self
+                        .focus
+                        .and_then(|id| self.files.rows.ids.iter().position(|&i| i == id));
+                    let next = position.map_or(0, |n| {
+                        if down {
+                            n.saturating_add(1)
+                        } else {
+                            n.saturating_sub(1)
+                        }
+                    });
+                    if let Some(&id) = self
+                        .files
+                        .rows
+                        .ids
+                        .get(next.min(self.files.rows.ids.len().saturating_sub(1)))
+                    {
+                        let shift = ctx.input(|i| i.modifiers.shift);
+                        let row = next.min(self.files.rows.ids.len().saturating_sub(1));
+                        if shift {
+                            self.select_row(ctx, id, row, false, true);
+                        } else {
+                            self.focus = Some(id);
+                            self.selection_anchor = Some(row);
+                            self.reveal_row = Some(id);
+                        }
+                    }
+                }
+            }
+            if let Some(id) = self.focus {
+                if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    if scan.index.get(id).folder {
+                        self.open_explorer(&scan.index, id);
+                    } else {
+                        self.action(ctx, Action::Preview(id));
+                    }
+                }
+                if !cfg!(target_os = "macos") && ctx.input(|i| i.key_pressed(Key::Delete)) {
+                    self.bookmark_ids(ctx, self.selected.shared_ids(), "Selected for review");
+                }
+                if ctx.input(|i| i.key_pressed(Key::Space)) {
+                    self.action(ctx, Action::Preview(id));
+                }
+            }
+        }
+    }
+}
+
+pub fn message(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+pub fn label(text: impl Into<String>, color: Color32, size: f32) -> RichText {
+    RichText::new(text.into())
+        .size(size)
+        .color(color)
+        .monospace()
+}
+
+fn theme(ctx: &Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut style = (*ctx.global_style()).clone();
+    style.override_font_id = None;
+    style.text_styles = [
+        (TextStyle::Small, FontId::new(11.0, FontFamily::Monospace)),
+        (TextStyle::Body, FontId::new(13.0, FontFamily::Monospace)),
+        (TextStyle::Button, FontId::new(12.0, FontFamily::Monospace)),
+        (TextStyle::Heading, FontId::new(22.0, FontFamily::Monospace)),
+        (
+            TextStyle::Monospace,
+            FontId::new(13.0, FontFamily::Monospace),
+        ),
+    ]
+    .into();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(9.0, 5.0);
+    style.spacing.interact_size.y = 28.0;
+    style.visuals = egui::Visuals::dark();
+    let v = &mut style.visuals;
+    v.override_text_color = Some(SILVER);
+    v.panel_fill = BASE;
+    v.window_fill = PANEL;
+    v.window_stroke = Stroke::new(1.0, EDGE);
+    v.extreme_bg_color = BLACK;
+    v.faint_bg_color = PANEL;
+    v.hyperlink_color = GREEN;
+    v.weak_text_color = Some(MUTED);
+    v.window_corner_radius = 8.into();
+    v.popup_shadow = egui::epaint::Shadow::NONE;
+    v.selection.bg_fill = GREEN.gamma_multiply(0.32);
+    v.selection.stroke = Stroke::new(1.0, WHITE);
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.bg_fill = FIELD;
+        w.weak_bg_fill = FIELD;
+        w.bg_stroke = Stroke::new(1.0, EDGE);
+        w.fg_stroke = Stroke::new(1.0, SILVER);
+        w.corner_radius = 5.into();
+    }
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(17, 33, 27);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(62, 92, 78));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, WHITE);
+    v.widgets.active.weak_bg_fill = GREEN.gamma_multiply(0.23);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
+    v.warn_fg_color = AMBER;
+    v.error_fg_color = RED;
+    ctx.set_global_style(style);
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        #[cfg(all(target_os = "macos", feature = "sidebar-preview"))]
+        crate::sidebar_preview::finish_close(self, ctx);
+        #[cfg(target_os = "macos")]
+        {
+            let start_scan = self.scan_access.tick(ctx, self.scan_available());
+            if self.setup_pending {
+                return;
+            }
+            if start_scan {
+                self.start_scan_now(ctx, true);
+            }
+            let previous = self.security.last_report().map(|report| report.id);
+            self.security
+                .tick(ctx, self.scan_job.is_some() || self.dup_job.is_some());
+            if let Some(id) = self.security.notification_target() {
+                self.menu_bar.reveal(ctx);
+                let place = self.place();
+                self.change_view(View::Cybersecurity, ctx);
+                self.security.open_inbox(Some(id));
+                self.note_navigation(place);
+            }
+            if previous != self.security.last_report().map(|report| report.id)
+                && self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| self.security.flagged_file(&preview.path))
+            {
+                self.close_preview();
+            }
+        }
+        self.collect(ctx);
+        rescue_view::poll(self);
+        self.intelligence
+            .poll(ctx, self.scan_job.is_some() || self.dup_job.is_some());
+        #[cfg(target_os = "macos")]
+        {
+            if self.settings.menu_bar.enabled
+                && self.settings_error.is_none()
+                && self.results_current()
+                && self.dup_job.is_none()
+                && let Some(scan) = self.scan.clone()
+            {
+                self.intelligence.catalog.ensure(
+                    ctx,
+                    &scan,
+                    &self.settings.workspace_rules,
+                    true,
+                    &self.snapshots,
+                );
+            }
+            if let Some(summary) = self.intelligence.catalog.menu_update() {
+                self.menu_bar.summary(summary);
+            }
+            self.menu_bar.rescue(self.rescue.summary());
+            self.menu_bar.security_unread(self.security.unread());
+            let mut settings = self.settings.menu_bar;
+            settings.enabled &= self.settings_error.is_none();
+            use crate::menu_bar::Action as MenuAction;
+            if let Some(action) = self.menu_bar.tick(ctx, settings) {
+                match action {
+                    MenuAction::Quit => {
+                        self.menu_bar.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    MenuAction::Hide => self.menu_bar.hide(ctx),
+                    action => {
+                        self.menu_bar.reveal(ctx);
+                        if action == MenuAction::Workspace {
+                            let place = self.place();
+                            self.change_view(View::Workspace, ctx);
+                            self.note_navigation(place);
+                        } else if action == MenuAction::Rescue {
+                            let place = self.place();
+                            self.change_view(View::Rescue, ctx);
+                            self.note_navigation(place);
+                        } else if action == MenuAction::Security {
+                            let place = self.place();
+                            self.change_view(View::Cybersecurity, ctx);
+                            self.security.open_inbox(None);
+                            self.note_navigation(place);
+                        } else if action == MenuAction::Preferences {
+                            self.show_preferences = true;
+                        }
+                    }
+                }
+            }
+            if self.menu_bar.attached()
+                && settings.keep_running
+                && !self.menu_bar.quitting
+                && ctx.input(|input| input.viewport().close_requested())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.menu_bar.hide(ctx);
+            }
+        }
+        let previous = self.place();
+        self.shortcuts(ctx);
+        self.note_navigation(previous);
+        self.update_rows(ctx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let mut retry_save = self.cleanup_review.dirty;
+        let mut prior_finished = true;
+        if let Some(job) = &self.cleanup_review.saving {
+            match job.wait_until(Instant::now() + Duration::from_secs(3)) {
+                Some(Ok(())) => (),
+                Some(Err(error)) => {
+                    eprintln!("Saving cleanup basket: {error}");
+                    retry_save = true;
+                }
+                None => prior_finished = false,
+            }
+        }
+        if prior_finished
+            && retry_save
+            && self.history_loaded
+            && self.privacy_job.is_none()
+            && self.settings_error.is_none()
+            && let Err(error) = history::save_basket(
+                self.cleanup_review.basket.entries(),
+                self.settings.retention.remember_cleanup_queue,
+            )
+        {
+            eprintln!("Saving cleanup basket: {error}");
+        }
+        if let Err(error) = self.security.finish_inbox_saves() {
+            eprintln!("{error}");
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let previous = self.place();
+        views::render(self, ui);
+        self.note_navigation(previous);
+        self.update_rows(ui.ctx());
+        if self.waiting_for_capture && ui.input(|input| input.key_pressed(egui::Key::F9)) {
+            self.waiting_for_capture = false;
+        }
+        #[cfg(target_os = "macos")]
+        let platform_ready = (self.view != View::Cybersecurity || !self.security.busy())
+            && !self.scan_access.checking();
+        #[cfg(not(target_os = "macos"))]
+        let platform_ready = true;
+        if !self.waiting_for_capture
+            && platform_ready
+            && let Some((_, frames)) = &mut self.capture
+            && self.scan_job.is_none()
+            && self.drive_job.is_none()
+            && self.files.job.is_none()
+            && self.inventory_job.is_none()
+            && self.files.chart_job.is_none()
+            && self.directory_map_job.is_none()
+            && !self.intelligence.catalog.loading()
+            && (!self.show_snapshot || self.history_loaded)
+        {
+            *frames += 1;
+            if *frames == 3 {
+                let (output, _) = self.capture.take().expect("capture requested");
+                let ctx = ui.ctx().clone();
+                let close = self.close_after_capture;
+                ui.ctx().request_screenshot(move |pixels| {
+                    let mut rgba = Vec::with_capacity(pixels.pixels.len() * 4);
+                    for pixel in &pixels.pixels {
+                        rgba.extend_from_slice(&pixel.to_array());
+                    }
+                    if let Err(error) = image::save_buffer(
+                        output,
+                        &rgba,
+                        pixels.width() as u32,
+                        pixels.height() as u32,
+                        image::ColorType::Rgba8,
+                    ) {
+                        eprintln!("Screenshot: {error}");
+                    }
+                    if close {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod navigation_tests {
+    use super::*;
+
+    fn frame(app: &mut App, ctx: &Context, width: f32, event: Option<egui::Event>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 760.0),
+                )),
+                events: event.into_iter().collect(),
+                ..Default::default()
+            },
+            |ui| {
+                app.collect(ctx);
+                rescue_view::poll(app);
+                let place = app.place();
+                app.shortcuts(ctx);
+                app.note_navigation(place);
+                app.update_rows(ctx);
+                let place = app.place();
+                views::render(app, ui);
+                app.note_navigation(place);
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn wait(app: &mut App, ctx: &Context, width: f32, ready: impl Fn(&App) -> bool) {
+        for _ in 0..300 {
+            frame(app, ctx, width, None);
+            if ready(app) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "fixture UI did not reach the expected state: {}, scan error: {:?}",
+            app.status, app.scan_error
+        );
+    }
+
+    #[test]
+    fn choosing_locations_recovers_after_failure_without_replacing_a_good_index() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        for dir in [&first, &second] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("sample.txt"), b"disposable").unwrap();
+        }
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Vec::new(), View::Overview, None);
+        if app.setup_pending {
+            app.finish_setup(&ctx);
+        }
+        assert!(app.scan_locations(&ctx, vec![root.path().join("missing")]));
+        wait(&mut app, &ctx, 840.0, |app| app.scan_error.is_some());
+        assert!(app.scan.is_none());
+        assert!(app.scan_locations(&ctx, vec![first.clone(), second.clone()]));
+        wait(&mut app, &ctx, 840.0, App::results_current);
+        let previous = app.scan.clone().unwrap();
+        assert_eq!(previous.index.nodes.len(), 4);
+        assert!(app.scan_locations(&ctx, vec![root.path().join("missing")]));
+        wait(&mut app, &ctx, 840.0, |app| app.scan_error.is_some());
+        assert!(Arc::ptr_eq(app.scan.as_ref().unwrap(), &previous) && !app.results_current());
+        assert!(app.scan_locations(&ctx, vec![second]));
+        wait(&mut app, &ctx, 840.0, App::results_current);
+        assert_eq!(app.scan.unwrap().index.nodes.len(), 2);
+    }
+
+    #[test]
+    fn all_overview_projections_fit_the_plot_and_show_ranked_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for n in 0..18 {
+            std::fs::write(root.join(format!("rank-{n:02}.txt")), vec![1; 4096 + n]).unwrap();
+        }
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Overview, None);
+        wait(&mut app, &ctx, 1120.0, App::results_current);
+        for (width, height) in [(840.0, 620.0), (1120.0, 760.0), (1710.0, 984.0)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            for projection in Projection::ALL {
+                app.projection = projection;
+                let mut found = false;
+                for _ in 0..60 {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            app.collect(&ctx);
+                            views::render(&mut app, ui);
+                        },
+                    );
+                    output.textures_delta.clear();
+                    let visible: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|item| {
+                            if let egui::Shape::Text(text) = &item.shape
+                                && item
+                                    .clip_rect
+                                    .contains(text.visual_bounding_rect().center())
+                            {
+                                Some((text.galley.job.text.as_str(), text.visual_bounding_rect()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let legend = visible.iter().find(|(t, _)| *t == "Chart values");
+                    let footer = visible.iter().any(|(t, _)| {
+                        [
+                            "Allocated storage",
+                            "Largest ",
+                            "Current allocation",
+                            "Up to three levels",
+                        ]
+                        .iter()
+                        .any(|prefix| t.starts_with(prefix))
+                    });
+                    let empty = visible
+                        .iter()
+                        .any(|(t, _)| *t == "No allocated storage in this scope");
+                    let rows = visible
+                        .iter()
+                        .filter(|(t, r)| t.starts_with("rank-") && r.left() > width * 0.74)
+                        .count();
+                    if (legend.is_some() || empty) && (width < 1000.0 || rows >= 8) {
+                        assert!(
+                            footer,
+                            "clipped footer in {} at {width}: {:?}",
+                            projection.label(),
+                            visible
+                                .iter()
+                                .map(|(t, _)| *t)
+                                .filter(|t| t.len() > 17)
+                                .collect::<Vec<_>>()
+                        );
+                        found = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(found, "{} at {width}", projection.label());
+            }
+        }
+    }
+
+    #[test]
+    fn rescue_navigation_and_rescan_keep_trash_review_explicit() {
+        let fixture = tempfile::Builder::new()
+            .prefix("rescue-ui-")
+            .tempdir()
+            .unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let downloads = root.join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let copy = downloads.join("fixture.dmg");
+        let bytes = vec![b'x'; 8192];
+        std::fs::write(&copy, &bytes).unwrap();
+        std::fs::write(root.join("retained.dmg"), &bytes).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Overview, None);
+        wait(&mut app, &ctx, 940.0, App::results_current);
+        frame(
+            &mut app,
+            &ctx,
+            940.0,
+            Some(press(Key::Num8, Modifiers::COMMAND)),
+        );
+        assert!(app.view == View::Rescue);
+        app.start_duplicates(&ctx);
+        wait(&mut app, &ctx, 940.0, |app| app.dup.is_some());
+        let scan = app.scan.clone().unwrap();
+        let id = scan.index.find(&copy).unwrap();
+        rescue_view::generate_plan(&mut app, &ctx, &scan, scan.index.roots[0]);
+        wait(&mut app, &ctx, 940.0, |app| app.rescue.summary().is_some());
+        app.review_rescue_selection(&ctx, vec![id]);
+        frame(
+            &mut app,
+            &ctx,
+            940.0,
+            Some(press(Key::Backspace, Modifiers::COMMAND)),
+        );
+        assert!(app.finder_review_job.is_none() && app.finder_review.is_none());
+        app.rescue.select_suggested_for_test();
+        app.review_rescue_selection(&ctx, vec![id]);
+        wait(&mut app, &ctx, 940.0, |app| app.finder_review.is_some());
+        let batch = app.finder_review.as_ref().unwrap().as_ref().unwrap();
+        assert!(batch.method == Method::Trash);
+        assert!(app.finder_rescue);
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0].path, copy);
+        app.change_removal_method(Method::Permanent);
+        assert!(app.finder_approval_method == Method::Trash);
+        assert!(copy.is_file());
+        app.close_finder_review();
+        frame(
+            &mut app,
+            &ctx,
+            940.0,
+            Some(press(Key::OpenBracket, Modifiers::COMMAND)),
+        );
+        assert!(app.view == View::Overview);
+        frame(
+            &mut app,
+            &ctx,
+            940.0,
+            Some(press(Key::CloseBracket, Modifiers::COMMAND)),
+        );
+        assert!(app.view == View::Rescue);
+        app.start_scan(&ctx);
+        wait(&mut app, &ctx, 940.0, App::results_current);
+        assert!(app.rescue.summary().is_none() && copy.is_file());
+        assert!(app.finder_review_job.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated disposable APFS volume"]
+    fn mixed_basket_trashes_reviewed_paths_across_folders_and_keeps_retained_copy() {
+        use std::os::unix::fs::MetadataExt;
+
+        let volume = PathBuf::from(std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").unwrap());
+        assert_eq!(volume.file_name().unwrap(), "native-trash-volume");
+        assert_eq!(
+            std::fs::read(volume.join(".open-gdu-test-volume")).unwrap(),
+            b"disposable APFS fixture\n"
+        );
+        assert_ne!(
+            std::fs::metadata(&volume).unwrap().dev(),
+            std::fs::metadata("/").unwrap().dev()
+        );
+        let temp = tempfile::Builder::new()
+            .prefix("rescue-ui-")
+            .tempdir_in(&volume)
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let downloads = root.join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let copy = downloads.join("fixture.dmg");
+        let keeper = root.join("retained.dmg");
+        let manual = root.join("manual.txt");
+        std::fs::write(&manual, b"manually selected fixture").unwrap();
+        let bytes = vec![42u8; 8192];
+        std::fs::write(&copy, &bytes).unwrap();
+        std::fs::write(&keeper, &bytes).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Rescue, None);
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.results_current() && app.history_loaded
+        });
+        app.start_duplicates(&ctx);
+        wait(&mut app, &ctx, 1120.0, |app| app.dup.is_some());
+        let scan = app.scan.clone().unwrap();
+        let id = scan.index.find(&copy).unwrap();
+        rescue_view::generate_plan(&mut app, &ctx, &scan, scan.index.roots[0]);
+        wait(&mut app, &ctx, 1120.0, |app| app.rescue.summary().is_some());
+        app.rescue.select_suggested_for_test();
+        app.stage_ids(&ctx, vec![id], "Free-space target");
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.cleanup_review.basket.get(&copy).is_some()
+        });
+        let entry = app.cleanup_review.basket.get(&copy).unwrap();
+        assert!(entry.verified_copy && entry.rescue_copy);
+        app.change_view(View::Cleanup, &ctx);
+        app.cleanup_page = 1;
+        app.bookmark_ids(
+            &ctx,
+            vec![scan.index.find(&manual).unwrap()],
+            "Selected in Explore",
+        );
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.cleanup_review.basket.get(&manual).is_some()
+        });
+        app.cleanup_review
+            .checked
+            .extend([copy.clone(), manual.clone()]);
+        app.review_basket_selection(&ctx, Method::Trash);
+        wait(&mut app, &ctx, 1120.0, |app| app.finder_review.is_some());
+        assert!(
+            app.finder_review
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .can_remove_here()
+        );
+        app.change_removal_method(Method::Permanent);
+        assert!(app.finder_rescue && app.finder_approval_method == Method::Trash);
+        assert!(copy.exists());
+        app.approve_finder_review(&ctx, true);
+        wait(&mut app, &ctx, 1120.0, |app| {
+            !app.finder_outcomes.is_empty()
+                || app.finder_review.as_ref().is_some_and(Result::is_err)
+        });
+        assert!(
+            app.finder_outcomes
+                .iter()
+                .any(|o| o.path == copy && o.verified && o.action.starts_with("Free-space target")),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.finder_outcomes
+                .iter()
+                .any(|o| o.path == manual && o.verified && o.action == "Move to Trash")
+        );
+        assert!(!manual.exists());
+        assert!(!copy.exists() && app.cleanup_review.basket.get(&copy).is_none());
+        assert_eq!(std::fs::read(keeper).unwrap(), bytes);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn basket_permanent_review_requires_exact_confirmation_across_folders() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let sub = root.join("Other");
+        std::fs::create_dir(&sub).unwrap();
+        let paths = [
+            root.join("first.txt"),
+            root.join("second.txt"),
+            sub.join("third.txt"),
+        ];
+        for file in &paths {
+            std::fs::write(file, b"disposable").unwrap();
+        }
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Cleanup, None);
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.results_current() && app.history_loaded
+        });
+        let index = &app.scan.as_ref().unwrap().index;
+        let ids: Vec<_> = paths.iter().map(|path| index.find(path).unwrap()).collect();
+        app.stage_ids(&ctx, ids, "Selected in Explore");
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.cleanup_review.staging.is_none()
+        });
+        app.cleanup_page = 1;
+        assert!(app.cleanup_review.checked.is_empty());
+        app.cleanup_review.checked.extend(paths.iter().cloned());
+        app.review_basket_selection(&ctx, Method::Permanent);
+        wait(&mut app, &ctx, 1120.0, |app| app.finder_review.is_some());
+        let batch = app.finder_review.as_ref().unwrap().as_ref().unwrap();
+        let reviewed: Vec<_> = batch.items.iter().map(|item| item.path.clone()).collect();
+        assert_eq!(batch.remaining, 0);
+        assert!(paths.iter().all(|path| reviewed.contains(path)));
+        assert!(!batch.finder_compatible());
+        app.finder_confirmation = "DELETE".into();
+        app.approve_finder_review(&ctx, false);
+        assert!(app.finder_approval_job.is_none() && app.finder_review.is_some());
+        for wrong in ["", "delete"] {
+            app.finder_confirmation = wrong.to_owned();
+            app.approve_finder_review(&ctx, true);
+            assert!(app.finder_approval_job.is_none() && paths.iter().all(|p| p.is_file()));
+        }
+        if !cfg!(debug_assertions) {
+            app.finder_confirmation = "DELETE".into();
+            app.approve_finder_review(&ctx, true);
+            wait(&mut app, &ctx, 1120.0, |app| {
+                !app.finder_outcomes.is_empty()
+                    || app.finder_review.as_ref().is_some_and(Result::is_err)
+            });
+            for path in &paths {
+                if reviewed.contains(path) {
+                    assert!(
+                        app.finder_outcomes
+                            .iter()
+                            .any(|op| &op.path == path && op.verified),
+                        "{}",
+                        app.status
+                    );
+                    assert!(!path.exists() && !app.cleanup_review.checked.contains(path));
+                } else {
+                    assert!(path.is_file() && app.cleanup_review.checked.contains(path));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn basket_rejects_replaced_file_and_old_installer_preset_excludes_archives() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for name in ["SDK.DMG", "archive.zip", "chat.jsonl.zst"] {
+            let f = std::fs::File::create(root.join(name)).unwrap();
+            f.set_len(4096).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+                .unwrap();
+        }
+        let path = root.join("SDK.DMG");
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Cleanup, None);
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.results_current() && app.history_loaded
+        });
+        app.find_preset(&ctx, 3, "Old installers");
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.cleanup_review.preview.is_some()
+        });
+        let id = app.scan.as_ref().unwrap().index.find(&path).unwrap();
+        assert_eq!(
+            app.cleanup_review.preview.take().unwrap().files,
+            [(id, false)]
+        );
+        app.stage_ids(&ctx, vec![id], "Old installers");
+        wait(&mut app, &ctx, 1120.0, |app| {
+            app.cleanup_review.staging.is_none()
+        });
+        if cfg!(target_os = "macos") {
+            std::fs::write(&path, b"keep replacement").unwrap();
+            app.cleanup_review.checked.insert(path.clone());
+            app.review_basket_selection(&ctx, Method::Permanent);
+            wait(&mut app, &ctx, 1120.0, |app| app.finder_review.is_some());
+            assert!(app.finder_review.as_ref().unwrap().is_err());
+            assert_eq!(std::fs::read(path).unwrap(), b"keep replacement");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn basket_accepts_folders_for_review_and_restored_scan_requires_rescan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = root.join("Reviewed folder");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("inspect.txt");
+        std::fs::write(&file, b"disposable inspection fixture").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root.clone()], View::Explore, None);
+        wait(&mut app, &ctx, 1120., |app| {
+            app.results_current() && app.history_loaded
+        });
+        assert!(app.files.filter.global);
+        let index = &app.scan.as_ref().unwrap().index;
+        let id = index.find(&folder).unwrap();
+        let root_id = index.find(&root).unwrap();
+        app.bookmark_ids(&ctx, vec![id, root_id], "Selected in Explore");
+        wait(&mut app, &ctx, 1120., |app| {
+            app.cleanup_review.staging.is_none()
+        });
+        assert!(app.cleanup_review.basket.get(&folder).is_some());
+        assert!(app.cleanup_review.basket.get(&root).is_some());
+        app.change_view(View::Cleanup, &ctx);
+        app.cleanup_page = 1;
+        app.action(&ctx, Action::Preview(id));
+        wait(&mut app, &ctx, 1120., |app| {
+            app.preview.as_ref().is_some_and(|p| p.result.is_some())
+        });
+        assert!(
+            app.preview
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .is_ok()
+        );
+        app.cleanup_review.checked.insert(root.clone());
+        app.review_basket_selection(&ctx, Method::Permanent);
+        wait(&mut app, &ctx, 1120., |app| app.finder_review.is_some());
+        assert!(app.finder_review.as_ref().unwrap().is_err());
+        let saved = gdu::last_scan::restore(&AtomicBool::new(false)).unwrap();
+        assert_eq!(saved.index.find(&folder), Some(id));
+        assert_eq!(
+            saved.index.nodes.len(),
+            app.scan.as_ref().unwrap().index.nodes.len()
+        );
+        assert!(saved.restored && saved.no_delete);
+        app.scan = Some(Arc::new(saved));
+        assert!(!app.finder_review_ready());
+        assert_eq!(
+            std::fs::read(file).unwrap(),
+            b"disposable inspection fixture"
+        );
+    }
+
+    #[test]
+    fn navigation_and_rescan_never_promote_focused_items_to_removal() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = root.join("Project");
+        let file = folder.join("note.txt");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, "fixture").unwrap();
+        for (width, back, forward, modifiers) in [
+            (
+                840.0,
+                Key::OpenBracket,
+                Key::CloseBracket,
+                Modifiers::COMMAND,
+            ),
+            (
+                1260.0,
+                Key::ArrowLeft,
+                Key::ArrowRight,
+                Modifiers::COMMAND | Modifiers::ALT,
+            ),
+        ] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, vec![root.clone()], View::Overview, None);
+            wait(&mut app, &ctx, width, App::results_current);
+            let scan = app.scan.clone().unwrap();
+            let id = scan.index.find(&file).unwrap();
+            let overview = app.place();
+            app.action(&ctx, Action::Explore(id));
+            app.note_navigation(overview);
+            wait(&mut app, &ctx, width, App::rows_current);
+            assert_eq!(app.focus, Some(id));
+            assert_eq!(app.current_removal_count(), 0);
+            frame(
+                &mut app,
+                &ctx,
+                width,
+                Some(press(Key::Backspace, Modifiers::COMMAND)),
+            );
+            assert!(app.finder_review_job.is_none());
+            let row = app
+                .files
+                .rows
+                .ids
+                .iter()
+                .position(|&row| row == id)
+                .unwrap();
+            app.select_row(&ctx, id, row, false, false);
+            assert_eq!(app.current_removal_count(), 1);
+            let bookmark =
+                operations::target(&scan, id, &scan.settings, None, "fixture".into()).unwrap();
+            assert!(app.cleanup_review.basket.insert(bookmark));
+
+            frame(&mut app, &ctx, width, Some(press(back, modifiers)));
+            assert!(matches!(app.view, View::Overview));
+            assert!(app.selected.is_empty());
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("global-search")));
+            frame(&mut app, &ctx, width, None);
+            assert!(ctx.egui_wants_keyboard_input());
+            frame(&mut app, &ctx, width, Some(press(forward, modifiers)));
+            assert!(matches!(app.view, View::Explore));
+            assert_eq!(app.current_removal_count(), 0);
+            assert!(app.cleanup_review.basket.get(&file).is_some());
+            app.start_scan(&ctx);
+            app.select(id, false);
+            assert!(!app.results_current() && app.selected.is_empty());
+            wait(&mut app, &ctx, width, App::rows_current);
+            let now = app.scan.as_ref().unwrap();
+            assert!(matches!(app.view, View::Explore));
+            assert_eq!(
+                app.folder.map(|id| now.index.path(id)),
+                Some(folder.clone())
+            );
+            assert!(app.selected.is_empty());
+            assert!(app.cleanup_review.basket.get(&file).is_some() && file.is_file());
+        }
+    }
+
+    #[test]
+    fn file_views_reuse_the_rows_and_selection_until_the_query_changes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "disposable").unwrap();
+        std::fs::write(root.join("other.txt"), "disposable").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Explore, None);
+        wait(&mut app, &ctx, 940.0, App::rows_current);
+        let rows = app.files.rows.ids.clone();
+        let id = rows[0];
+        app.select_row(&ctx, id, 0, false, false);
+        app.change_view(View::Age, &ctx);
+        wait(&mut app, &ctx, 940.0, |app| {
+            app.files.rows.spatial.is_some()
+        });
+        assert!(Arc::ptr_eq(&rows, &app.files.rows.ids));
+        assert_eq!(app.selected.ids(), &[id]);
+        assert_eq!(
+            app.files
+                .rows
+                .spatial
+                .as_ref()
+                .unwrap()
+                .summary()
+                .unwrap()
+                .count as usize,
+            rows.len()
+        );
+        app.change_view(View::Explore, &ctx);
+        assert_eq!(app.current_removal_count(), 1);
+        app.search = "missing name".into();
+        wait(&mut app, &ctx, 940.0, |app| {
+            app.rows_current() && app.files.rows.ids.is_empty()
+        });
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn cleanup_preview_requires_a_choice_and_merges_reasons_for_the_same_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let dir = root.join("Downloads");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("old.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(4096).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+            .unwrap();
+        drop(file);
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Cleanup, None);
+        wait(&mut app, &ctx, 940.0, |app| {
+            app.results_current() && app.history_loaded
+        });
+        app.find_preset(&ctx, 0, "Old downloads");
+        wait(&mut app, &ctx, 940.0, |app| {
+            app.cleanup_review.preview.is_some()
+        });
+        let preview = app.cleanup_review.preview.take().unwrap();
+        let id = app.scan.as_ref().unwrap().index.find(&path).unwrap();
+        assert_eq!(preview.files, vec![(id, false)]);
+        assert!(app.cleanup_review.basket.get(&path).is_none());
+        app.stage_ids(&ctx, vec![id], &preview.name);
+        wait(&mut app, &ctx, 940.0, |app| {
+            app.cleanup_review.staging.is_none()
+        });
+        let bytes = app.cleanup_review.basket.bytes();
+        app.stage_ids(&ctx, vec![id], "Selected in Explore");
+        wait(&mut app, &ctx, 940.0, |app| {
+            app.cleanup_review.staging.is_none()
+        });
+        let entry = app.cleanup_review.basket.get(&path).unwrap();
+        assert!(
+            entry.reasons().contains("Old downloads")
+                && entry.reasons().contains("Selected in Explore")
+        );
+        assert_eq!(bytes, app.cleanup_review.basket.bytes());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn history_and_preferences_render_without_querying_hidden_file_rows() {
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(
+            &ctx,
+            vec![fixture.path().canonicalize().unwrap()],
+            View::Age,
+            None,
+        );
+        wait(&mut app, &ctx, 840.0, App::rows_current);
+        app.show_snapshot = true;
+        assert!(app.row_filter().is_none());
+        app.show_snapshot = false;
+        app.show_preferences = true;
+        for _ in 0..2 {
+            frame(&mut app, &ctx, 840.0, None);
+        }
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(840.0, 620.0),
+                )),
+                ..Default::default()
+            },
+            |ui| views::render(&mut app, ui),
+        );
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Sequential scan for rotating drives"))));
+        assert!(app.files.job.is_none());
+        app.show_preferences = false;
+        assert!(app.row_filter().unwrap().include_roots);
+    }
+
+    #[test]
+    fn page_shortcuts_render_at_compact_and_full_width() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::write(root.join("fixture.txt"), "disposable fixture").unwrap();
+        let keys = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+        ];
+        for width in [840.0, 1460.0] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, vec![root.clone()], View::Overview, None);
+            wait(&mut app, &ctx, width, App::results_current);
+            for (view, key) in View::ALL.into_iter().zip(keys) {
+                frame(&mut app, &ctx, width, Some(press(key, Modifiers::COMMAND)));
+                assert!(app.view == view, "{width}: {}", view.name());
+                assert_eq!(app.current_removal_count(), 0);
+            }
+        }
+    }
+}

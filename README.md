@@ -1,0 +1,34 @@
+# Open-GDU
+
+Open-GDU shows what is taking up space on your Mac and helps you decide what to remove. Scan a folder, a drive or your accessible system with GDU. The storage map shows the largest items and lets you open them in Explore.
+
+[Install Open-GDU on your Mac ↓](#run-on-macos)
+
+![Open-GDU storage map of a sample workspace, with folder sizes and the largest files](docs/screenshots/dashboard.png)
+
+- **Find large or forgotten files.** Browse by folder, search the scan, or compare file size and modification date on a timeline.
+- **Review before removing.** Inspect files in the cleanup basket, keep one copy of each byte-verified duplicate, and move eligible items to Trash. Permanent deletion requires explicit confirmation.
+- **Track growth.** Save scans and compare them to see which folders, apps or developer tools have grown.
+
+Scanning works locally. The optional AI assistant asks before sharing scan evidence. [Privacy and AI](docs/AI.md)
+
+![Explore showing file sizes over the past year in the same sample workspace](docs/screenshots/space-age.png)
+
+## Run on macOS
+
+**Open-GDU 0.10.1 · macOS 13 or later · Apple Silicon and Intel**
+
+Quit Open-GDU if it’s running. Press **Command–Space**, type **Terminal**, and press **Return**. Paste these two lines together. The first downloads the release ZIP into a fresh folder. The second builds and installs the app.
+
+```sh
+cd "$(mktemp -d)" && curl -fLO https://github.com/datasound-projects/open-gdu/releases/download/v0.10.1/Open-GDU.zip
+unzip -q Open-GDU.zip && bash open-gdu-0.10.1/install.sh
+```
+
+If you prefer Finder, [download the same ZIP](https://github.com/datasound-projects/open-gdu/releases/download/v0.10.1/Open-GDU.zip) and double-click it in Downloads. Then run `bash ~/Downloads/open-gdu-0.10.1/install.sh` in Terminal.
+
+Keep Terminal open and stay online during the first build. The installer sets up Rust and Go as needed. If macOS asks for **Command Line Tools**, click **Install**, wait for it to finish, then run the installer again. When Terminal says **Installed**, open **open-gdu** in **Applications**. If your account can’t write to the system Applications folder, a new installation goes into your home Applications folder.
+
+To clean up, scan a location, add items to **Cleanup → Review basket**, and select the ones you want to remove. **Move to Trash…** and **Delete permanently…** each open a review. Permanent deletion requires typing `DELETE`. Protected items stay blocked.
+
+[Contributing and local packaging](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

@@ -1,0 +1,43 @@
+## Open-GDU 0.10.1 source release
+
+Install the tagged source ZIP on macOS 13 or later using the [two-command installation guide](../README.md#run-on-macos). Cleanup can review generated Mac apps and internal hard links in recognized Cargo build folders. Both removal methods recheck the selected paths before acting.
+
+## Open-GDU 0.10.0 source release
+
+Explore supports multi-selection in Applications and Developer & AI. Cleanup has dedicated tabs for suggestions, verified duplicates, space targets, the review basket and operation history. The basket can review and process eligible items from multiple folders together.
+
+First launch brings disk permissions and optional ChatGPT sign-in together. Returning users can choose an entire-system scan, selected locations, or one or more folders. Live progress shows GDU’s current stage, location and discovered entry count. The loading message respects Reduce Motion.
+
+The assistant stays available in the upper-right corner during scanning and navigation. Existing connections restore from macOS Keychain, subject to the provider’s session lifetime. Overview charts adapt to the available window, and eligible files in Cleanup can move to Trash or go through a separate permanent-deletion confirmation.
+
+Space & Age groups nearby files into screen-sized cells. Timeline uses dots at every zoom level. The initial calendar fit avoids common package timestamp defaults, which remain available under Full history.
+
+The sidebar shows the application version. Hover over it for the bundled GDU engine version.
+
+Security Inbox uses the time each system setting was checked to order observations and verify remediation, even when a scan returns after a user decision. Opening an event during startup marks it read after history loads. Pending alerts respect the current event state and notification threshold. Normal quit waits briefly for ordered inbox writes.
+
+Investigate Now collects local evidence and opens Security Inbox. Intelligent Monitoring groups repeated observations and updates existing entries. Users can review an incident, choose retention, request native notifications, or approve a case-specific AI investigation.
+
+Space & Age now maps the files in the current results across the available timestamp range. Use Timeline or Density to pan, zoom and make exact selections. Browse the evidence behind groups in Clusters, and use History to inspect earlier saved observations from a comparable scan scope.
+
+Interrupted scans stop their bundled helper and leave temporary work eligible for recovery on the next launch. Saved scans become visible only after their exports and metadata are complete. The app rejects results when a previously verified root moves or disconnects. macOS packaging verifies the source version and uses an atomic bundle swap when replacing existing output.
+
+Trash review uses neutral controls until the actual destructive confirmation. Access, coverage, findings and removal results use the same status colours. An active storage scan can be cancelled from Cybersecurity. Large date-grouped searches reuse calendar keys for sorting and group headers.
+
+Open-GDU now checks protected-location access for itself and its bundled GDU helper. A system scan starts directly when access checks pass. If either process is denied access, the scan dialog offers macOS Full Disk Access settings, an individual folder picker or a scan with current access. Open-GDU can resume a requested scan after you grant access and return.
+
+Scans use faster GDU export parsing, a smaller index and a shorter list of possible cleanup rules. On the million-file APFS fixture, median end-to-end scan time fell from 9.83 s to 5.48 s. Every run matched upstream GDU item and byte totals.
+
+Set a recovery target in Storage Rescue, review GDU-derived opportunities and simulate what selected duplicate installer copies could recover. Rescue preserves a verified retained copy, reports shortfalls and hands eligible selections to Finder for Trash.
+
+Browse AI coding tools, models, datasets, development projects and infrastructure in a searchable GDU-derived catalog. On macOS, the optional menu bar monitor shows free space, recent capacity change and the last scan’s workspace breakdown.
+
+Delete reviews now use explicit selections and recheck saved protection rules. Back, Forward and same-scope rescans preserve navigation context. The cleanup basket has a cancellable validation worker and a virtualized list.
+
+Preferences now includes local retention and data clearing controls. The assistant redacts common credential patterns before request review. Packaging rejects binaries containing local build paths.
+
+Removal history now honors its byte limit while preserving recovery records. Docker storage inspection cancels an unanswered request promptly. The macOS verifier checks ZIP members before extraction.
+
+The public 0.10.0 release contains the MIT-licensed source. Both architectures target macOS 13 Ventura or later. To build the app or create a local drag-to-Applications disk image, follow the [build instructions](../README.md#run-on-macos) and [packaging guide](../CONTRIBUTING.md#build-a-local-mac-installer).
+
+[Validation and limits](VALIDATION.md) · [Storage Rescue](RESCUE.md)

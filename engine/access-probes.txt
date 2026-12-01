@@ -1,0 +1,3 @@
+file Library/Safari/History.db
+file Library/Messages/chat.db
+dir Library/Mail
