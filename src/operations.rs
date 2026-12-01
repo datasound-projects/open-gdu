@@ -394,6 +394,47 @@ struct FolderCheck<'a> {
 }
 
 #[cfg(target_os = "macos")]
+fn cargo_output(index: &Index, id: Id, path: &Path) -> bool {
+    let node = index.get(id);
+    let Some(tag) = node.cleanup.and_then(|m| index.matches.get(m as usize)) else {
+        return false;
+    };
+    let regular = |id| {
+        let n = index.get(id);
+        !n.folder && !n.a.notreg && !n.a.read_error && !n.unsafe_name
+    };
+    node.a.name == "target"
+        && tag.path == path
+        && tag.category == "build-artifact"
+        && tag.confidence == "safe"
+        && node.parent.is_some_and(|p| {
+            index
+                .children(p)
+                .any(|i| index.get(i).a.name == "Cargo.toml" && regular(i))
+        })
+        && index
+            .children(id)
+            .any(|i| index.get(i).a.name == "CACHEDIR.TAG" && regular(i))
+}
+
+#[cfg(target_os = "macos")]
+fn cargo_bundle_member(path: &Path, target: &Path) -> bool {
+    let Some(bundle) = path
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("app")))
+    else {
+        return false;
+    };
+    let Some(output) = bundle.parent().and_then(|p| p.strip_prefix(target).ok()) else {
+        return false;
+    };
+    matches!(
+        output.to_str(),
+        Some("debug/bundle/macos" | "release/bundle/macos")
+    ) && crate::inventory::review::content_allowed(path, bundle)
+}
+
+#[cfg(target_os = "macos")]
 fn verify_folder(
     index: &Index,
     root: Id,
@@ -404,23 +445,63 @@ fn verify_folder(
     use std::os::unix::fs::MetadataExt;
     let mut digest = blake3::Hasher::new();
     let mut shared = false;
+    let root_path = index.path(root);
+    let cargo = cargo_output(index, root, &root_path);
+    let mut links = std::collections::HashMap::new();
+    if cargo {
+        let live_root = check
+            .relocation
+            .map_or(root_path.as_path(), |(_, staged)| staged);
+        let in_use = objc2::rc::autoreleasepool(|_| {
+            objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .runningApplications()
+                .iter()
+                .filter_map(|app| app.bundleURL()?.path())
+                .any(|path| {
+                    let path = PathBuf::from(path.to_string());
+                    platform::protection_contains(&root_path, &path)
+                        || (live_root != root_path
+                            && platform::protection_contains(live_root, &path))
+                })
+        });
+        ensure!(
+            !in_use,
+            "Quit the app running from this build folder before reviewing it."
+        );
+    }
     for id in root..index.get(root).end {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let node = index.get(id);
         let path = index.path(id);
         if id != root {
             ensure!(
-                !node.a.read_error
-                    && !node.a.notreg
-                    && !node.a.hlnkc
-                    && !node.unsafe_name
-                    && bundle.map_or_else(
-                        || !matches!(node.category, 0 | 1 | 10 | 12 | 18 | 24 | 26)
-                            && !platform::protected(&path),
-                        |bundle| crate::inventory::review::content_allowed(&path, bundle)
-                    )
-                    && !platform::cloud_location(&path),
-                "The scan recorded a protected, linked or inaccessible descendant: {}",
+                !node.a.read_error,
+                "The scanner could not read {}. Check its permissions and rescan.",
+                path.display()
+            );
+            ensure!(
+                !node.a.notreg && !node.unsafe_name,
+                "A link or unsupported entry prevents removal of this folder: {}",
+                path.display()
+            );
+            ensure!(
+                cargo || !node.a.hlnkc,
+                "This folder contains a protected hard-linked file: {}",
+                path.display()
+            );
+            let allowed = match bundle {
+                Some(bundle) => crate::inventory::review::content_allowed(&path, bundle),
+                None => {
+                    (!matches!(node.category, 0 | 1 | 10 | 12 | 18 | 24 | 26)
+                        && !platform::protected(&path))
+                        || (cargo
+                            && !matches!(node.category, 1 | 10 | 12 | 18 | 24 | 26)
+                            && cargo_bundle_member(&path, &root_path))
+                }
+            };
+            ensure!(
+                allowed && !platform::cloud_location(&path),
+                "This folder contains a protected item: {}. Review its other contents separately.",
                 path.display()
             );
         }
@@ -456,10 +537,32 @@ fn verify_folder(
             );
         } else {
             ensure!(
-                fp.links == 1 && matches_scan_file(index, id, &fp),
-                "A descendant is linked or changed since scanning: {}",
+                matches_scan_file(index, id, &fp),
+                "A file changed since scanning: {}. Rescan before reviewing it.",
                 path.display()
             );
+            if fp.links > 1 || node.a.hlnkc {
+                ensure!(
+                    cargo && node.a.hlnkc && fp.links > 1 && node.a.inode == fp.identity.inode,
+                    "This linked file could not be verified: {}",
+                    path.display()
+                );
+                let (total, seen, _) = links
+                    .entry(fp.identity.inode)
+                    .or_insert((fp.links, 0u64, id));
+                ensure!(
+                    *total == fp.links,
+                    "A link changed during review: {}",
+                    path.display()
+                );
+                *seen += 1;
+            } else {
+                ensure!(
+                    fp.links == 1,
+                    "A file disappeared during review: {}",
+                    path.display()
+                );
+            }
             shared |= node.a.shared != 0
                 || platform::clone_references(&file).is_some_and(|count| count > 1);
         }
@@ -480,6 +583,12 @@ fn verify_folder(
         if let Some(fingerprints) = &mut check.fingerprints {
             fingerprints.push(fp);
         }
+    }
+    if let Some((_, _, id)) = links.values().find(|(total, seen, _)| total != seen) {
+        anyhow::bail!(
+            "{} has a hard link outside the selection. Review the folder’s other contents separately.",
+            index.path(*id).display()
+        );
     }
     Ok((digest.finalize(), shared))
 }

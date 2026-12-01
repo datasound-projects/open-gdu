@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1
+
+- Install from the release source ZIP with two Terminal commands on Apple Silicon or Intel. The installer prepares the build tools and installs the verified app in Applications.
+
+- Cleanup can review a Cargo `target` folder containing a packaged macOS build and hard links whose names are all inside that folder. Trash and permanent deletion still require confirmation.
+
 ## 0.10.0 (local release candidate)
 
 - Browse images, containers, volumes and build cache from the active local Docker context in Developer & AI. Infrastructure recognizes additional Mac runtime stores and lists virtual disk images separately.

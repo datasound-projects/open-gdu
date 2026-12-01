@@ -370,6 +370,9 @@ impl Staging {
             "The reviewed folder is incomplete"
         );
         let first = item.entries.start;
+        // Unlinking one reviewed name changes the inode's ctime and link count
+        // for its remaining names. Keep the exact post-unlink fingerprint.
+        let mut after_unlink = std::collections::HashMap::new();
         for id in item.entries.clone().rev() {
             ensure!(
                 !cancel.load(Ordering::Relaxed),
@@ -380,6 +383,7 @@ impl Staging {
             let (handle, meta) = platform::open_metadata(&path)?;
             let current = platform::live_fingerprint(&meta);
             let expected = &members[(id - first) as usize];
+            let expected = after_unlink.get(&expected.identity).unwrap_or(expected);
             platform::check_mutable_flags(&meta)?;
             ensure!(
                 meta.is_dir() == directory
@@ -412,6 +416,18 @@ impl Staging {
                 remove_entry(&parent, &name, directory)?;
             }
             *removed += 1;
+            if !directory && current.links > 1 {
+                let next = platform::live_fingerprint(&handle.metadata()?);
+                let mut expected = current;
+                expected.links -= 1;
+                expected.changed = next.changed;
+                ensure!(
+                    next == expected,
+                    "A linked build output changed during deletion: {}",
+                    path.display()
+                );
+                after_unlink.insert(next.identity.clone(), next);
+            }
         }
         Ok(())
     }
@@ -456,6 +472,89 @@ mod tests {
         .unwrap();
         let id = scan.index.find(&root.join(name)).unwrap();
         (scan, id)
+    }
+
+    fn cargo_build_fixture(root: &Path) -> PathBuf {
+        let target = root.join("target");
+        let binary = target.join("debug/bundle/macos/Sample.app/Contents/MacOS/sample");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(root.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(&binary, b"synthetic build output").unwrap();
+        fs::hard_link(&binary, target.join("debug/sample")).unwrap();
+        fs::hard_link(&binary, target.join("debug/sample-copy")).unwrap();
+        target
+    }
+
+    #[test]
+    fn cleanup_basket_reviews_and_removes_a_cargo_build_with_internal_links() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let target = cargo_build_fixture(&root);
+        let (scan, id) = scanned(&root, "target");
+        let cancel = AtomicBool::new(false);
+        let basket = std::collections::BTreeMap::from([(
+            id,
+            Target::bookmark(
+                target.clone(),
+                scan.index.get(id).a.allocated,
+                true,
+                "Cleanup suggestion".into(),
+            ),
+        )]);
+        for method in [Method::Trash, Method::Permanent] {
+            let plan =
+                FinderBatch::prepare_basket(&scan, &basket, &scan.settings, &[], method, &cancel)
+                    .unwrap();
+            plan.revalidate(&scan, &scan.settings, &[], &cancel)
+                .unwrap();
+            if method == Method::Permanent && !cfg!(debug_assertions) {
+                let result = plan
+                    .remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                    .unwrap();
+                assert!(result.outcomes[0].verified, "{}", result.outcomes[0].result);
+                assert!(!target.exists());
+            }
+        }
+        assert!(root.join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn cargo_cleanup_rejects_external_links_user_protection_and_unrelated_bundles() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let target = cargo_build_fixture(&root);
+        let cancel = AtomicBool::new(false);
+        let blocked = |settings: &Settings| {
+            let (scan, id) = scanned(&root, "target");
+            FinderReview::prepare(&scan, id, settings, None, &cancel)
+                .unwrap_err()
+                .to_string()
+        };
+        let settings = Settings::default();
+        fs::hard_link(target.join("debug/sample"), root.join("keep")).unwrap();
+        assert!(blocked(&settings).contains("outside the selection"));
+        assert_eq!(
+            fs::read(root.join("keep")).unwrap(),
+            b"synthetic build output"
+        );
+        fs::remove_file(root.join("keep")).unwrap();
+        assert!(
+            blocked(&Settings {
+                protected: vec![target.join("debug/sample")],
+                ..Settings::default()
+            })
+            .contains("protected")
+        );
+        std::os::unix::fs::symlink(root.join("Cargo.toml"), target.join("link")).unwrap();
+        assert!(blocked(&settings).contains("link"));
+        fs::remove_file(target.join("link")).unwrap();
+        fs::create_dir(target.join("Unrelated.app")).unwrap();
+        assert!(blocked(&settings).contains("Unrelated.app"));
     }
 
     #[test]
@@ -661,9 +760,8 @@ mod tests {
         );
         let root = tempfile::tempdir_in(&volume).unwrap();
         let root = root.path().canonicalize().unwrap();
-        fs::create_dir(root.join("approved")).unwrap();
-        fs::write(root.join("approved/fixture.txt"), b"synthetic contents").unwrap();
-        let (scan, id) = scanned(&root, "approved");
+        let target = cargo_build_fixture(&root);
+        let (scan, id) = scanned(&root, "target");
         let cancel = AtomicBool::new(false);
         let plan = FinderBatch::prepare(
             &scan,
@@ -682,8 +780,8 @@ mod tests {
             assert!(!outcome.outcomes[0].verified);
             assert!(outcome.outcomes[0].result.contains("restored"));
             assert_eq!(
-                fs::read(root.join("approved/fixture.txt")).unwrap(),
-                b"synthetic contents"
+                fs::read(target.join("debug/sample")).unwrap(),
+                b"synthetic build output"
             );
             return;
         }
@@ -692,6 +790,7 @@ mod tests {
             "{}",
             outcome.outcomes[0].result
         );
-        assert!(!root.join("approved").exists());
+        assert!(!target.exists());
+        assert!(root.join("Cargo.toml").exists());
     }
 }

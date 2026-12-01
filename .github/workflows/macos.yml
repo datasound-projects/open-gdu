@@ -60,6 +60,17 @@ jobs:
           python3 scripts/package.py "$PACKAGE" --binary target/release/open-gdu
           scripts/verify-macos.sh "dist/open-gdu-$PACKAGE.zip" "$EXPECTED_ARCH"
           python3 scripts/test-macos-packaging.py "dist/open-gdu-$PACKAGE.zip" "$EXPECTED_ARCH"
+      - name: Install from source and scan disposable files
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          apps="$RUNNER_TEMP/Install test/Applications"
+          bash install.sh "$apps"
+          codesign --verify --deep --strict "$apps/open-gdu.app"
+          mkdir "$RUNNER_TEMP/scan fixture"
+          echo sample > "$RUNNER_TEMP/scan fixture/example"
+          OPEN_GDU_DATA="$RUNNER_TEMP/scan profile" "$apps/open-gdu.app/Contents/MacOS/open-gdu" --benchmark "$RUNNER_TEMP/scan fixture" > "$RUNNER_TEMP/install-check.csv"
+          python3 -c 'import csv, sys; row, = csv.DictReader(open(sys.argv[1])); assert int(row["items"]) == 2 and int(row["read_errors"]) == 0' "$RUNNER_TEMP/install-check.csv"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: open-gdu-${{ matrix.package }}

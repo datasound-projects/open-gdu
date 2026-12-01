@@ -1,3 +1,7 @@
+## Open-GDU 0.10.1 source release
+
+Install the tagged source ZIP on macOS 13 or later using the [two-command installation guide](../README.md#run-on-macos). Cleanup can review generated Mac apps and internal hard links in recognized Cargo build folders. Both removal methods recheck the selected paths before acting.
+
 ## Open-GDU 0.10.0 source release
 
 Explore supports multi-selection in Applications and Developer & AI. Cleanup has dedicated tabs for suggestions, verified duplicates, space targets, the review basket and operation history. The basket can review and process eligible items from multiple folders together.

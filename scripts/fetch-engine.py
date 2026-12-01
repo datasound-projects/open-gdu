@@ -27,33 +27,36 @@ parser.add_argument("--os", default=platform.system().lower(), choices=["darwin"
 parser.add_argument("--arch", default={"x86_64": "amd64", "x64": "amd64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine().lower()), choices=["arm64", "amd64"])
 parser.add_argument("--dest", type=Path, default=repo / "tools")
 parser.add_argument("--go", default="go")
-parser.add_argument("--no-classifier", action="store_true")
+parts = parser.add_mutually_exclusive_group()
+parts.add_argument("--no-classifier", action="store_true")
+parts.add_argument("--classifier-only", action="store_true", help="Build just the helper shipped in the app.")
 args = parser.parse_args()
-asset, digest = ASSETS[(args.os, args.arch)]
-url = f"https://github.com/dundee/gdu/releases/download/{VERSION}/{asset}"
-with urllib.request.urlopen(url, timeout=120) as response:
-    archive = response.read(80 << 20)
-if sha256(archive).hexdigest() != digest:
-    raise SystemExit(f"GDU checksum mismatch for {asset}")
-
-member = asset.removesuffix(".zip").removesuffix(".tgz")
-if asset.endswith(".zip"):
-    with zipfile.ZipFile(BytesIO(archive)) as release:
-        binary = release.read(next(n for n in release.namelist() if PurePosixPath(n).name == member))
-else:
-    with tarfile.open(fileobj=BytesIO(archive), mode="r:gz") as release:
-        entry = next(f for f in release if f.isfile() and PurePosixPath(f.name).name in {member, member.removesuffix("_static")})
-        with release.extractfile(entry) as file:
-            binary = file.read()
-
-suffix = ".exe" if args.os == "windows" else ""
 args.dest.mkdir(parents=True, exist_ok=True)
-output = args.dest / f"gdu{suffix}"
-temporary = output.with_suffix(".new")
-temporary.write_bytes(binary)
-temporary.chmod(0o755)
-temporary.replace(output)
-print(f"Verified {asset} → {output}")
+suffix = ".exe" if args.os == "windows" else ""
+if not args.classifier_only:
+    asset, digest = ASSETS[(args.os, args.arch)]
+    url = f"https://github.com/dundee/gdu/releases/download/{VERSION}/{asset}"
+    with urllib.request.urlopen(url, timeout=120) as response:
+        archive = response.read(80 << 20)
+    if sha256(archive).hexdigest() != digest:
+        raise SystemExit(f"GDU checksum mismatch for {asset}")
+
+    member = asset.removesuffix(".zip").removesuffix(".tgz")
+    if asset.endswith(".zip"):
+        with zipfile.ZipFile(BytesIO(archive)) as release:
+            binary = release.read(next(n for n in release.namelist() if PurePosixPath(n).name == member))
+    else:
+        with tarfile.open(fileobj=BytesIO(archive), mode="r:gz") as release:
+            entry = next(f for f in release if f.isfile() and PurePosixPath(f.name).name in {member, member.removesuffix("_static")})
+            with release.extractfile(entry) as file:
+                binary = file.read()
+
+    output = args.dest / f"gdu{suffix}"
+    temporary = output.with_suffix(".new")
+    temporary.write_bytes(binary)
+    temporary.chmod(0o755)
+    temporary.replace(output)
+    print(f"Verified {asset} → {output}")
 if not args.no_classifier:
     subprocess.run([args.go, "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o",
                     str((args.dest / f"gdu-classify{suffix}").resolve()), "."],

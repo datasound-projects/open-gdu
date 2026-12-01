@@ -7,7 +7,6 @@ import plistlib
 import shutil
 import subprocess
 import sys
-import tomllib
 import zipfile
 from argparse import ArgumentParser
 from pathlib import Path
@@ -30,11 +29,22 @@ def staged_version(path):
         raise SystemExit(f"Cannot verify the staged {path.name} version: {error}") from error
 
 
+def existing_app(path, identifier):
+    if path.is_symlink() or path.exists():
+        info = path / "Contents/Info.plist"
+        if path.is_symlink() or not info.is_file() or plistlib.loads(info.read_bytes()).get("CFBundleIdentifier") != identifier:
+            raise SystemExit(f"Refusing to replace an unrelated bundle at {path}")
+        return True
+    return False
+
+
 parser = ArgumentParser(description=__doc__)
 parser.add_argument("target", choices=["macos-arm64", "macos-amd64", "windows-x64", "windows-arm64", "linux-x64", "linux-arm64"])
 parser.add_argument("--binary", required=True, type=Path)
 parser.add_argument("--tools", type=Path, default=Path("tools"))
-parser.add_argument("--output-dir", type=Path, help="Write the archive and app bundle here.")
+destination = parser.add_mutually_exclusive_group()
+destination.add_argument("--output-dir", type=Path, help="Write the archive and app bundle here.")
+destination.add_argument("--install-dir", type=Path, help="Install only the locally built Mac app here.")
 parser.add_argument("--runtime-file", type=Path, action="append", default=[],
                     help="Copy a platform runtime DLL or its license into the package. Repeat for multiple files.")
 parser.add_argument("--signing-identity", help="Developer ID Application identity in the release keychain.")
@@ -42,10 +52,16 @@ parser.add_argument("--preview-bundle", action="store_true", help="Make a separa
 parser.add_argument("--notary-profile", help="Keychain profile created with xcrun notarytool store-credentials.")
 args = parser.parse_args()
 repo = Path(__file__).resolve().parents[1]
-dist = args.output_dir or repo / "dist"
-version = tomllib.loads((repo / "Cargo.toml").read_text())["package"]["version"].split("-", 1)[0]
+dist = args.install_dir or args.output_dir or repo / "dist"
+# Cargo can read the manifest with the Python shipped by Apple's Command Line Tools.
+manifest = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], cwd=repo,
+))
+version = next(p["version"] for p in manifest["packages"] if p["manifest_path"] == str(repo / "Cargo.toml")).split("-", 1)[0]
 mac = args.target.startswith("macos")
 notarize = args.signing_identity is not None or args.notary_profile is not None
+if args.install_dir and (not mac or notarize or args.preview_bundle):
+    parser.error("Direct installation is for a local macOS build.")
 if args.preview_bundle and (not mac or not args.output_dir or notarize):
     parser.error("A preview bundle requires a local macOS output directory and ad hoc signing.")
 if notarize and not (mac and args.signing_identity and args.signing_identity != "-" and args.notary_profile):
@@ -53,7 +69,7 @@ if notarize and not (mac and args.signing_identity and args.signing_identity != 
 suffix = ".exe" if args.target.startswith("windows") else ""
 name = f"open-gdu-{args.target}"
 dist.mkdir(parents=True, exist_ok=True)
-with TemporaryDirectory(prefix="open-gdu-package-", dir=dist if args.preview_bundle else None) as scratch:
+with TemporaryDirectory(prefix=".open-gdu-package-", dir=dist if args.preview_bundle or args.install_dir else None) as scratch:
     folder = Path(scratch) / ("open-gdu.app" if mac else name)
     resources = folder / "Contents" / "Resources" if mac else folder
     executable = folder / "Contents" / "MacOS" if mac else folder
@@ -104,6 +120,14 @@ with TemporaryDirectory(prefix="open-gdu-package-", dir=dist if args.preview_bun
             plistlib.dump(info, file)
         subprocess.run([*signing, str(folder)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(folder)], check=True)
+        if args.install_dir:
+            local = dist / "open-gdu.app"
+            if existing_app(local, info["CFBundleIdentifier"]):
+                exchange_bundles(folder, local)
+            else:
+                folder.rename(local)
+            print(f"Installed {local}")
+            raise SystemExit(0)
         if args.preview_bundle:
             preview = dist / "Open-GDU Preview.app"
             if preview.exists() or preview.is_symlink():
@@ -133,17 +157,11 @@ with TemporaryDirectory(prefix="open-gdu-package-", dir=dist if args.preview_bun
         keep_staging = False
         try:
             staged = staging / "open-gdu.app"
-            old_info = local / "Contents/Info.plist"
-            if local.exists() or local.is_symlink():
-                if local.is_symlink() or not old_info.is_file():
-                    raise SystemExit(f"Refusing to replace an unrelated bundle at {local}")
-                if plistlib.loads(old_info.read_bytes()).get("CFBundleIdentifier") != info["CFBundleIdentifier"]:
-                    raise SystemExit(f"Refusing to replace an unrelated bundle at {local}")
+            replacing = existing_app(local, info["CFBundleIdentifier"])
             zipped = staging / archive.name
             archive_flags = [] if notarize else ["--norsrc"]
             subprocess.run(["ditto", "-c", "-k", *archive_flags, "--keepParent", str(folder), str(zipped)], check=True)
             subprocess.run(["ditto", "-x", "-k", str(zipped), str(staging)], check=True)
-            replacing = local.exists()
             if replacing:
                 exchange_bundles(staged, local)
             else:
