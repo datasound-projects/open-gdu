@@ -3610,6 +3610,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         app.review_basket_selection(ui.ctx(), method);
     }
     let mut inspect = None;
+    let mut scan_location = None;
     let review = &mut app.cleanup_review;
     ScrollArea::vertical()
         .id_salt("cleanup-basket")
@@ -3651,40 +3652,50 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                     let (status, color) = match indexed {
                         None => ("Outside this scan", AMBER),
                         #[cfg(target_os = "macos")]
-                        Some((index, id))
-                            if index.get(id).folder
-                                && open_gdu::inventory::review::standalone_location(
-                                    path,
-                                    dirs::home_dir().as_deref(),
-                                ) =>
-                        {
-                            ("Application · Trash review", SILVER)
-                        }
-                        Some(_) if platform::volume_alias(path).starts_with("/System") => {
-                            ("Protected by macOS", AMBER)
-                        }
-                        Some(_) if let Some(kind) = platform::selected_data_kind(path) => {
-                            (kind, AMBER)
-                        }
-                        Some(_) if platform::protected(path) || platform::cloud_location(path) => {
+                        Some(_) if open_gdu::operations::basket_protected_location(path) => {
                             ("Protected location", AMBER)
                         }
-                        Some((index, id)) if index.get(id).parent.is_none() => {
-                            ("Protected scan root", AMBER)
+                        Some(_) if platform::cloud_location(path) => ("Synced location", AMBER),
+                        Some((index, id))
+                            if index.get(id).folder
+                                && path
+                                    .extension()
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("app")) =>
+                        {
+                            ("Application bundle", SILVER)
+                        }
+                        Some(_) if let Some(kind) = platform::selected_data_kind(path) => {
+                            (kind, SILVER)
+                        }
+                        Some((index, id)) if index.get(id).a.notreg => {
+                            ("Link or special entry · checked during review", SILVER)
                         }
                         Some((index, id)) if index.get(id).folder => ("Folder", SILVER),
                         Some(_) => ("File", SILVER),
                     };
-                    line(
-                        ui,
-                        format!("{status}   ·   {}", entry.reasons()),
-                        color,
-                        11.0,
-                    );
+                    ui.horizontal(|ui| {
+                        line(ui, format!("{status}   ·   {}", entry.reasons()), color, 11.0);
+                        if indexed.is_none() && ui.small_button("Scan location…").on_hover_text("Choose this location in the scan picker. Your basket stays saved.").clicked() {
+                            scan_location = Some(path.clone());
+                        }
+                    });
                     ui.separator();
                 });
             }
         });
+    if let Some(path) = scan_location {
+        let directory = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            Some(path.as_path())
+        } else {
+            path.parent()
+        };
+        if let Some(dir) = directory {
+            app.open_scope(ui.ctx());
+            if app.show_scope {
+                app.scope_draft = vec![dir.to_owned()];
+            }
+        }
+    }
     if let Some(id) = inspect {
         app.action(ui.ctx(), Action::Preview(id));
     }
@@ -4235,6 +4246,9 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
                 }
                 if batch.items.iter().any(|item| platform::selected_data_kind(&item.path) == Some("Model data")) {
                     ui.label(label("Other models may share these files. Removing them can stop those models from loading until their data is restored or downloaded again.", AMBER, 12.0));
+                }
+                if batch.items.iter().any(|item| platform::cloud_location(&item.path)) {
+                    ui.label(label("Deleting synced data can remove it from your other devices.", AMBER, 12.0));
                 }
                 if !batch.skipped.is_empty() {
                     ui.collapsing(label(format!("{} selected paths will stay in place", batch.skipped.len()), AMBER, 13.0), |ui| {

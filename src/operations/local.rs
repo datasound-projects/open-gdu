@@ -20,27 +20,45 @@ pub struct LocalRemoval {
     pub changed: bool,
 }
 
-pub(super) const PERMANENT_ENTRY_LIMIT: usize = 24_000;
-
 struct VerifiedStage {
     root: Fingerprint,
     members: Vec<Fingerprint>,
 }
 
+// Two names in different checked folders can refer to the same inode. Only
+// changes observed on the still-open handle from our own rename/unlink qualify.
+pub(super) type LinkChanges = std::collections::HashMap<Identity, (Fingerprint, Fingerprint)>;
+
+#[derive(Default)]
+struct RemovalProgress {
+    removed: usize,
+    links: LinkChanges,
+}
+
+impl RemovalProgress {
+    fn record_link(&mut self, before: &Fingerprint, handle: &File, unlinked: bool) -> Result<()> {
+        let after = platform::live_fingerprint(&handle.metadata()?);
+        let mut expected = before.clone();
+        expected.links -= u64::from(unlinked);
+        expected.changed = after.changed;
+        ensure!(after == expected, "A shared file changed during removal");
+        self.links
+            .entry(before.identity.clone())
+            .and_modify(|pair| pair.1 = after.clone())
+            .or_insert_with(|| (before.clone(), after));
+        Ok(())
+    }
+}
+
 impl FinderBatch {
     pub fn can_remove_here(&self) -> bool {
         !cfg!(debug_assertions)
-            && (self.method == Method::Trash
-                || (self.application_identifier().is_none()
-                    && self
-                        .items
-                        .iter()
-                        .all(|item| item.entries.len() <= PERMANENT_ENTRY_LIMIT)))
+            && (self.method == Method::Trash || self.application_identifier().is_none())
     }
 
     /// Consume the exact review approved in the modal. Nothing is resumed from the journal.
     pub fn remove_here(
-        self,
+        mut self,
         scan: &Scan,
         settings: &Settings,
         retained: &[Id],
@@ -66,7 +84,9 @@ impl FinderBatch {
             outcomes: Vec::with_capacity(self.items.len()),
             changed: false,
         };
-        for item in &self.items {
+        let mut progress = RemovalProgress::default();
+        for item in &mut self.items {
+            progress.removed = 0;
             let rescue_copy = self.rescue_ids.contains(&item.entries.start);
             let action = match self.method {
                 Method::Trash if item.application.is_some() => "Application bundle · Move to Trash",
@@ -89,6 +109,13 @@ impl FinderBatch {
                     "Cancelled before moving this item"
                 );
                 Self::revalidate_duplicate_keepers(&keepers)?;
+                if let Some((original, current)) = progress.links.get(&item.fingerprint.identity) {
+                    ensure!(
+                        &item.fingerprint == original,
+                        "The selected link no longer matches the review"
+                    );
+                    item.fingerprint = current.clone();
+                }
                 item.revalidate(settings)?;
                 let mut staged = Staging::new(item)?;
                 outcome.result = format!(
@@ -109,22 +136,36 @@ impl FinderBatch {
                         "Installer allocation changed during review"
                     );
                 }
+                let linked = if !item.folder && item.fingerprint.links > 1 {
+                    let (file, meta) = platform::open_removal_entry(&item.path)?;
+                    ensure!(
+                        platform::live_fingerprint(&meta) == item.fingerprint,
+                        "Shared file changed before staging"
+                    );
+                    Some(file)
+                } else {
+                    None
+                };
                 staged.take(item)?;
                 results.changed = true;
-                let mut removed = 0;
                 let moved = staged
-                    .check(item, scan, self.method, cancel)
+                    .check(item, scan, self.method, cancel, &progress.links)
                     .and_then(|checked| {
                         item.revalidate_saved_policy(&crate::history::read_settings()?)?;
                         Self::revalidate_duplicate_keepers(&keepers)?;
                         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled before removal");
-                        staged.finish(item, scan, self.method, checked, cancel, &mut removed)
+                        staged.finish(item, scan, self.method, checked, cancel, &mut progress)
                     });
                 match moved {
-                    Ok(destination) => Ok(destination),
+                    Ok(destination) => {
+                        if let Some(handle) = linked {
+                            progress.record_link(&item.fingerprint, &handle, self.method == Method::Permanent)?;
+                        }
+                        Ok(destination)
+                    },
                     Err(error) => match staged.restore() {
-                        Ok(()) if removed != 0 => Err(error.context(format!(
-                            "Removal stopped after deleting {removed} reviewed entries. Remaining contents were restored"
+                        Ok(()) if progress.removed != 0 => Err(error.context(format!(
+                            "Removal stopped after deleting {} reviewed entries. Remaining contents were restored", progress.removed
                         ))),
                         Ok(()) => Err(error.context("Removal stopped. The item was restored")),
                         Err(restore) => Err(error.context(format!(
@@ -185,10 +226,10 @@ impl Staging {
         let stats = unsafe { stats.assume_init() };
         let kind = unsafe { CStr::from_ptr(stats.f_fstypename.as_ptr()) };
         ensure!(
-            kind == c"apfs"
+            (kind == c"apfs" || kind == c"hfs")
                 && stats.f_flags & libc::MNT_LOCAL as u32 != 0
                 && stats.f_flags & libc::MNT_RDONLY as u32 == 0,
-            "In-app removal requires a writable local APFS volume. Use Finder for this item."
+            "In-app removal requires a writable local APFS or Mac OS Extended volume. Use Finder for this item."
         );
         let name = item.path.file_name().context("Missing item name")?;
         let leaf = CString::new(name.as_bytes())?;
@@ -252,7 +293,10 @@ impl Staging {
             (wrapper.dev(), wrapper.ino()) == (held.dev(), held.ino()),
             "The private removal directory moved"
         );
-        let live = platform::open_metadata(&self.payload)?.1;
+        let live = platform::open_removal_entry(&self.payload)?.1;
+        if item.kind == ReviewKind::Basket {
+            basket::check_flags(&live)?;
+        }
         platform::check_mutable_flags(&live)?;
         let mut fingerprint = platform::live_fingerprint(&live);
         fingerprint.changed = item.fingerprint.changed; // A rename updates ctime.
@@ -269,9 +313,15 @@ impl Staging {
         scan: &Scan,
         method: Method,
         cancel: &AtomicBool,
+        links: &LinkChanges,
     ) -> Result<VerifiedStage> {
         let root = platform::live_fingerprint(&self.payload_metadata(item)?);
         let mut members = Vec::new();
+        if method == Method::Permanent && item.folder {
+            members
+                .try_reserve_exact(item.entries.len())
+                .context("Insufficient memory to review every selected entry")?;
+        }
         if let Some(expected) = item.subtree {
             let start = scan.started_at.duration_since(std::time::UNIX_EPOCH)?;
             let (digest, _) = verify_folder(
@@ -284,6 +334,7 @@ impl Staging {
                         i64::try_from(start.as_secs())?,
                         i64::from(start.subsec_nanos()),
                     ),
+                    link_changes: Some(links),
                     relocation: Some((&item.path, &self.payload)),
                     fingerprints: (method == Method::Permanent).then_some(&mut members),
                 },
@@ -304,7 +355,7 @@ impl Staging {
         method: Method,
         checked: VerifiedStage,
         cancel: &AtomicBool,
-        removed: &mut usize,
+        progress: &mut RemovalProgress,
     ) -> Result<PathBuf> {
         ensure!(
             platform::live_fingerprint(&self.payload_metadata(item)?) == checked.root,
@@ -333,7 +384,8 @@ impl Staging {
                     ))
                 })?;
                 let identity =
-                    platform::live_fingerprint(&platform::open_metadata(&destination)?.1).identity;
+                    platform::live_fingerprint(&platform::open_removal_entry(&destination)?.1)
+                        .identity;
                 ensure!(
                     identity == item.fingerprint.identity,
                     "The Trash destination could not be verified: {}",
@@ -343,10 +395,10 @@ impl Staging {
             }
             Method::Permanent => {
                 if item.folder {
-                    self.remove_entries(item, &scan.index, &checked.members, cancel, removed)?;
+                    self.remove_entries(item, &scan.index, &checked.members, cancel, progress)?;
                 } else {
                     remove_entry(&self.directory, &self.leaf, false)?;
-                    *removed += 1;
+                    progress.removed += 1;
                 }
                 Ok(PathBuf::new())
             }
@@ -363,7 +415,7 @@ impl Staging {
         index: &Index,
         members: &[Fingerprint],
         cancel: &AtomicBool,
-        removed: &mut usize,
+        progress: &mut RemovalProgress,
     ) -> Result<()> {
         ensure!(
             members.len() == item.entries.len(),
@@ -372,7 +424,6 @@ impl Staging {
         let first = item.entries.start;
         // Unlinking one reviewed name changes the inode's ctime and link count
         // for its remaining names. Keep the exact post-unlink fingerprint.
-        let mut after_unlink = std::collections::HashMap::new();
         for id in item.entries.clone().rev() {
             ensure!(
                 !cancel.load(Ordering::Relaxed),
@@ -380,10 +431,16 @@ impl Staging {
             );
             let path = self.payload.join(index.path(id).strip_prefix(&item.path)?);
             let directory = index.get(id).folder;
-            let (handle, meta) = platform::open_metadata(&path)?;
+            let (handle, meta) = platform::open_removal_entry(&path)?;
             let current = platform::live_fingerprint(&meta);
             let expected = &members[(id - first) as usize];
-            let expected = after_unlink.get(&expected.identity).unwrap_or(expected);
+            let expected = progress
+                .links
+                .get(&expected.identity)
+                .map_or(expected, |pair| &pair.1);
+            if item.kind == ReviewKind::Basket {
+                basket::check_flags(&meta)?;
+            }
             platform::check_mutable_flags(&meta)?;
             ensure!(
                 meta.is_dir() == directory
@@ -415,18 +472,9 @@ impl Staging {
                     CString::new(path.file_name().context("Missing entry name")?.as_bytes())?;
                 remove_entry(&parent, &name, directory)?;
             }
-            *removed += 1;
+            progress.removed += 1;
             if !directory && current.links > 1 {
-                let next = platform::live_fingerprint(&handle.metadata()?);
-                let mut expected = current;
-                expected.links -= 1;
-                expected.changed = next.changed;
-                ensure!(
-                    next == expected,
-                    "A linked build output changed during deletion: {}",
-                    path.display()
-                );
-                after_unlink.insert(next.identity.clone(), next);
+                progress.record_link(&current, &handle, true)?;
             }
         }
         Ok(())
@@ -573,7 +621,7 @@ mod tests {
         staged.take(&review).unwrap();
         assert!(
             staged
-                .check(&review, &scan, Method::Trash, &cancel)
+                .check(&review, &scan, Method::Trash, &cancel, &LinkChanges::new())
                 .is_err()
         );
         staged.restore().unwrap();
@@ -702,12 +750,12 @@ mod tests {
         let mut staged = Staging::new(&review).unwrap();
         staged.take(&review).unwrap();
         staged
-            .check(&review, &scan, Method::Trash, &cancel)
+            .check(&review, &scan, Method::Trash, &cancel, &LinkChanges::new())
             .unwrap();
         fs::write(staged.payload.join("unexpected.txt"), b"preserve").unwrap();
         assert!(
             staged
-                .check(&review, &scan, Method::Trash, &cancel)
+                .check(&review, &scan, Method::Trash, &cancel, &LinkChanges::new())
                 .is_err()
         );
         staged.restore().unwrap();
@@ -748,6 +796,46 @@ mod tests {
             assert!(!root.join("approved").exists());
         }
         assert_eq!(fs::read(root.join("sibling.txt")).unwrap(), b"preserve");
+    }
+
+    #[test]
+    #[ignore = "creates and deletes 24,002 disposable files"]
+    fn checked_basket_can_remove_a_large_scanned_folder() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().canonicalize().unwrap();
+        let photos = parent.join("Photos");
+        fs::create_dir(&photos).unwrap();
+        fs::write(parent.join("keep.txt"), b"keep").unwrap();
+        for n in 0..24_002 {
+            File::create(photos.join(n.to_string())).unwrap();
+        }
+        let (scan, id) = scanned(&photos, "");
+        let bookmark = Target::bookmark(
+            photos.clone(),
+            scan.index.get(id).a.allocated,
+            true,
+            "Selected in Explore".into(),
+        );
+        let cancel = AtomicBool::new(false);
+        let batch = FinderBatch::review_checked_basket(
+            &scan,
+            vec![bookmark],
+            &scan.settings,
+            &[],
+            Method::Permanent,
+            &cancel,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(batch.items[0].entries.len(), 24_003);
+        if !cfg!(debug_assertions) {
+            let result = batch
+                .remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                .unwrap();
+            assert!(result.outcomes[0].verified, "{}", result.outcomes[0].result);
+            assert!(!photos.exists());
+        }
+        assert_eq!(fs::read(parent.join("keep.txt")).unwrap(), b"keep");
     }
 
     #[test]
@@ -813,11 +901,36 @@ mod tests {
         let package_file = package.join("data.txt");
         fs::write(&package_file, b"fixture dependency").unwrap();
         fs::write(package.join(".ssh/keep"), b"protected fixture").unwrap();
+        let app = home.join("Applications/Paint.app");
+        let assets = app.join("Contents/Frameworks/Paint.framework/Versions/A");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("Paint"), b"synthetic unsigned bundle").unwrap();
+        std::os::unix::fs::symlink("A", assets.parent().unwrap().join("Current")).unwrap();
+        let data = home.join("Library/Application Support/Editor/workspace");
+        fs::create_dir_all(data.join(".git")).unwrap();
+        let photo = data.join("image.jpg");
+        fs::write(&photo, b"synthetic image").unwrap();
+        let alias = home.join("other-image.jpg");
+        fs::hard_link(&photo, &alias).unwrap();
+        let outside = home.join("keep-image.jpg");
+        fs::hard_link(&photo, &outside).unwrap();
+        let shortcut = home.join("shortcut");
+        std::os::unix::fs::symlink(&outside, &shortcut).unwrap();
+        std::os::unix::fs::symlink(&outside, data.join("linked-image")).unwrap();
+        std::os::unix::fs::symlink("missing-file", data.join("dangling")).unwrap();
+        let disk_image = home.join("Downloads/sample.dmg");
+        fs::create_dir(disk_image.parent().unwrap()).unwrap();
+        fs::write(&disk_image, b"synthetic disk image").unwrap();
+        let synced = home.join("Library/CloudStorage/Fixture/note.txt");
+        fs::create_dir_all(synced.parent().unwrap()).unwrap();
+        fs::write(&synced, b"synthetic local file").unwrap();
         let cancel = AtomicBool::new(false);
         let (live, _) = scanned(&home, ".ollama/models/blobs");
         crate::gdu::last_scan::save(&live, &cancel).unwrap();
         let scan = crate::gdu::last_scan::restore(&cancel).unwrap();
-        let method = if std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").is_some() {
+        let method = if std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").is_some()
+            && std::env::var_os("OPEN_GDU_FIXTURE_PERMANENT").is_none()
+        {
             Method::Trash
         } else {
             Method::Permanent
@@ -833,15 +946,30 @@ mod tests {
         };
         assert!(review_path(&package_file).is_ok());
         assert!(review_path(&package).is_err());
-        let bookmarks = [&folder, &file, &key].map(|p| {
-            let node = scan.index.get(scan.index.find(p).unwrap());
-            Target::bookmark(
-                p.clone(),
-                node.a.allocated,
-                node.folder,
-                "Selected in Developer & AI".into(),
-            )
-        });
+        let selected = [
+            &folder,
+            &file,
+            &app,
+            &data,
+            &shortcut,
+            &alias,
+            &disk_image,
+            &synced,
+        ];
+        let bookmarks: Vec<_> = selected
+            .iter()
+            .copied()
+            .chain([&key])
+            .map(|p| {
+                let node = scan.index.get(scan.index.find(p).unwrap());
+                Target::bookmark(
+                    p.clone(),
+                    node.a.allocated,
+                    node.folder,
+                    "Selected in Developer & AI".into(),
+                )
+            })
+            .collect();
         let prepare = |settings: &Settings| {
             FinderBatch::review_checked_basket(
                 &scan,
@@ -854,16 +982,24 @@ mod tests {
             )
             .unwrap()
         };
-        let mut settings = scan.settings.clone();
+        let mut baseline = scan.settings.clone();
+        baseline.protected.push(key.clone());
+        let mut settings = baseline.clone();
         settings.protected.push(inside.clone());
-        assert_eq!(prepare(&settings).items.len(), 1);
-        let plan = prepare(&scan.settings);
-        assert_eq!(plan.items.len(), 2, "{:?}", plan.skipped);
+        let with_protection = prepare(&settings);
+        assert_eq!(
+            with_protection.items.len(),
+            selected.len() - 1,
+            "{:?}",
+            with_protection.skipped
+        );
+        let plan = prepare(&baseline);
+        assert_eq!(plan.items.len(), selected.len(), "{:?}", plan.skipped);
         assert_eq!(plan.skipped.len(), 1);
         assert_eq!(plan.skipped[0].0, key);
         if !cfg!(debug_assertions) {
             let result = plan
-                .remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                .remove_here(&scan, &baseline, &[], None, &cancel, "DELETE")
                 .unwrap();
             assert!(
                 result.outcomes.iter().all(|o| o.verified),
@@ -874,7 +1010,8 @@ mod tests {
                     .map(|o| &o.result)
                     .collect::<Vec<_>>()
             );
-            assert!(!folder.exists() && !file.exists());
+            assert!(selected.iter().all(|p| p.symlink_metadata().is_err()));
+            assert_eq!(fs::read(&outside).unwrap(), b"synthetic image");
         }
         assert!(keep.is_file() && key.is_file());
     }

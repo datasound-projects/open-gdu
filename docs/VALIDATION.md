@@ -1,5 +1,9 @@
 # Validation and known limits
 
+## v0.10.4 checked basket
+
+On disposable APFS and Mac OS Extended volumes, a restored scan supplied the same mixed selection for both native Trash and permanent deletion. The test included an unsigned third-party app with framework links, model data, a disk image, a downloaded sync-folder file, project data, and hard links shared across selected and unselected paths. Each checked path disappeared from its original location, and the unselected files and protected item kept their contents. Denying Trash access restored the test folder. A separate APFS test permanently removed a selected scan root containing 24,002 files and checked that a sibling file survived.
+
 ## v0.10.0 local cleanup release candidate
 
 Both release builds passed 163 isolated Rust test executions on this Apple Silicon Mac. The Intel build ran under Rosetta. The pinned GDU adapter passed eight Go tests.

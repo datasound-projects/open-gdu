@@ -16,19 +16,19 @@ Scanning works locally. The optional AI assistant asks before sharing scan evide
 
 ## Run on macOS
 
-**Open-GDU 0.10.3 · macOS 13 or later · Apple Silicon and Intel**
+**Open-GDU 0.10.4 · macOS 13 or later · Apple Silicon and Intel**
 
 Quit Open-GDU if it’s running. Press **Command–Space**, type **Terminal**, and press **Return**. Paste these two lines together. The first downloads the release ZIP into a fresh folder. The second builds and installs the app.
 
 ```sh
-cd "$(mktemp -d)" && curl -fLO https://github.com/datasound-projects/open-gdu/releases/download/v0.10.3/Open-GDU.zip
-unzip -q Open-GDU.zip && bash open-gdu-0.10.3/install.sh
+cd "$(mktemp -d)" && curl -fLO https://github.com/datasound-projects/open-gdu/releases/download/v0.10.4/Open-GDU.zip
+unzip -q Open-GDU.zip && bash open-gdu-0.10.4/install.sh
 ```
 
-If you prefer Finder, [download the same ZIP](https://github.com/datasound-projects/open-gdu/releases/download/v0.10.3/Open-GDU.zip) and double-click it in Downloads. Then run `bash ~/Downloads/open-gdu-0.10.3/install.sh` in Terminal.
+If you prefer Finder, [download the same ZIP](https://github.com/datasound-projects/open-gdu/releases/download/v0.10.4/Open-GDU.zip) and double-click it in Downloads. Then run `bash ~/Downloads/open-gdu-0.10.4/install.sh` in Terminal.
 
 Keep Terminal open and stay online during the first build. The installer sets up Rust and Go as needed. If macOS asks for **Command Line Tools**, click **Install**, wait for it to finish, then run the installer again. When Terminal says **Installed**, open **open-gdu** in **Applications**. If your account can’t write to the system Applications folder, a new installation goes into your home Applications folder.
 
-To clean up, open your last scan or scan a location. Add items to **Cleanup → Review basket** and select the ones you want to remove. **Move to Trash…** and **Delete permanently…** each open a review. Permanent deletion requires typing `DELETE`. Protected items stay blocked.
+To clean up, open your last scan or scan a location. Add items to **Cleanup → Review basket** and select the ones you want to remove. **Move to Trash…** and **Delete permanently…** each open a review. Permanent deletion requires typing `DELETE`. The same actions work for ordinary files of any type, folders and third-party apps on writable local APFS or Mac OS Extended volumes. Quit an app before selecting its bundle. Removing a shortcut removes the link itself. The review explains skipped items, including macOS components and paths you protected in Preferences.
 
 [Contributing and local packaging](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

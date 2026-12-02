@@ -257,6 +257,45 @@ pub fn open_metadata(path: &Path) -> Result<(File, Metadata)> {
     Ok((handle, meta))
 }
 
+/// Open a cleanup entry without following a symbolic link, including a dangling one.
+/// Every ancestor is opened by the existing no-follow metadata path.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_removal_entry(path: &Path) -> Result<(File, Metadata)> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::ffi::OsStrExt,
+        },
+    };
+    match open_metadata(path) {
+        Ok(entry) => Ok(entry),
+        Err(error) => {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+                return Err(error);
+            }
+            let (parent, _) = open_metadata(path.parent().context("Missing link parent")?)?;
+            let name = CString::new(path.file_name().context("Missing link name")?.as_bytes())?;
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    // Darwin opens the link itself with O_SYMLINK. O_NOFOLLOW
+                    // would reject it even with O_SYMLINK set.
+                    libc::O_SYMLINK | libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let handle = unsafe { File::from_raw_fd(fd) };
+            let meta = handle.metadata()?;
+            ensure!(meta.is_symlink(), "The symbolic link changed during review");
+            Ok((handle, meta))
+        }
+    }
+}
+
 pub fn inspected_dates(
     path: &Path,
     folder: bool,
@@ -330,7 +369,7 @@ pub fn check_mutable_flags(meta: &Metadata) -> Result<()> {
 #[cfg(target_os = "macos")]
 pub fn check_finder_permissions(path: &Path, parent: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    check_mutable_flags(&open_metadata(path)?.1)?;
+    check_mutable_flags(&open_removal_entry(path)?.1)?;
     check_mutable_flags(&open_metadata(parent)?.1)?;
     let parent = CString::new(parent.as_os_str().as_bytes())?;
     const REQUIRED: libc::c_int = libc::W_OK | libc::X_OK;
