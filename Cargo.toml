@@ -1,6 +1,6 @@
 [package]
 name = "open-gdu"
-version = "0.10.1"
+version = "0.10.3"
 edition = "2024"
 rust-version = "1.95"
 description = "Native visual storage workspace powered by GDU"

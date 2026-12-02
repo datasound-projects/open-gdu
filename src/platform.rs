@@ -455,6 +455,45 @@ pub fn protection_contains(root: &Path, path: &Path) -> bool {
     false
 }
 
+/// Managed data that a user can explicitly review inside their home folder.
+/// Ordinary suggestions, duplicate discovery and assistant access keep the stricter policy.
+pub fn selected_data_kind(path: &Path) -> Option<&'static str> {
+    let home = dirs::home_dir()?;
+    let relative = volume_alias(path).strip_prefix(volume_alias(&home)).ok()?;
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    for store in [
+        ".ollama/models",
+        ".lmstudio/models",
+        ".cache-lm-studio/models",
+        ".cache/huggingface/hub",
+        ".cache/modelscope/hub",
+        "Library/Caches/huggingface/hub",
+    ] {
+        if let Ok(member) = relative.strip_prefix(store) {
+            return (!protected(member) && !cloud_location(path)).then_some("Model data");
+        }
+    }
+    // A project dependency directory may be selected in its own right. An
+    // enclosing protected location or a protected descendant still takes precedence.
+    for folder in relative.ancestors() {
+        if matches!(
+            folder.file_name().and_then(|n| n.to_str()),
+            Some("node_modules" | "vendor" | ".venv" | "venv")
+        ) && !protected(&home.join(folder.parent()?))
+            && !protected(relative.strip_prefix(folder).ok()?)
+            && !cloud_location(path)
+        {
+            return Some("Project dependencies");
+        }
+    }
+    None
+}
+
 pub fn protected(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     let normalized = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());

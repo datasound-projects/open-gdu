@@ -120,6 +120,8 @@ pub fn restore(cancel: &AtomicBool) -> Result<Scan> {
         header.format == protocol()
             && !header.roots.is_empty()
             && header.roots.len() == header.lengths.len()
+            && header.roots.len() == header.capacity.len()
+            && header.roots.len() == header.mounts.len()
             && header
                 .lengths
                 .iter()
@@ -147,6 +149,11 @@ pub fn restore(cancel: &AtomicBool) -> Result<Scan> {
         "Saved item count does not match the GDU export"
     );
     index.finish_checked(&header.settings, header.matches, cancel)?;
+    // The existing cache stores a digest of the complete GDU policy, including
+    // its deletion restrictions. Unverified caches remain available for browsing.
+    let no_delete = !cfg!(target_os = "macos")
+        || !read_policy()
+            .is_ok_and(|current| !current.blocked && current.revision == header.revision);
     Ok(Scan {
         restored: true,
         entire_system: header.entire_system,
@@ -165,11 +172,31 @@ pub fn restore(cancel: &AtomicBool) -> Result<Scan> {
         capacity: header.capacity,
         skipped_mounts: header.skipped_mounts,
         effective_exclusions: header.effective_exclusions,
-        no_delete: true,
+        no_delete,
         policy: Policy {
-            blocked: true,
+            blocked: no_delete,
             revision: header.revision,
         },
         _scratch: scratch,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_gdu_policy_preserves_browsing_and_blocks_saved_removal() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let file = root.join("fixture.txt");
+        fs::write(&file, b"preserve").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut original = scan(vec![root], Settings::default(), &cancel, |_| {}).unwrap();
+        original.policy.revision = "previous configuration".to_owned();
+        save(&original, &cancel).unwrap();
+        let restored = restore(&cancel).unwrap();
+        assert!(restored.no_delete && restored.index.find(&file).is_some());
+        assert!(verify_review_policy(&restored).is_err());
+    }
 }

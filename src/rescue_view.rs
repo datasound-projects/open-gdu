@@ -75,6 +75,21 @@ impl State {
         ids.iter().all(|id| self.selected.contains(id)) && self.eligible(app, ids)
     }
 
+    pub fn reviewable_ids(&self, app: &App) -> HashSet<Id> {
+        self.plan
+            .as_ref()
+            .filter(|_| {
+                self.source
+                    .as_ref()
+                    .is_some_and(|source| source.current(app))
+            })
+            .into_iter()
+            .flat_map(|plan| plan.items.iter())
+            .filter(|item| item.upper > 0)
+            .map(|item| item.id)
+            .collect()
+    }
+
     pub fn eligible(&self, app: &App, ids: &[Id]) -> bool {
         !ids.is_empty()
             && self

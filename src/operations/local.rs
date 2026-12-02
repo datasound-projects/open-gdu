@@ -20,7 +20,7 @@ pub struct LocalRemoval {
     pub changed: bool,
 }
 
-const PERMANENT_ENTRY_LIMIT: usize = 24_000;
+pub(super) const PERMANENT_ENTRY_LIMIT: usize = 24_000;
 
 struct VerifiedStage {
     root: Fingerprint,
@@ -277,7 +277,7 @@ impl Staging {
             let (digest, _) = verify_folder(
                 &scan.index,
                 item.entries.start,
-                item.signed_bundle.then_some(item.path.as_path()),
+                item.kind,
                 FolderCheck {
                     volume: item.fingerprint.identity.volume,
                     cutoff: (
@@ -626,12 +626,20 @@ mod tests {
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
         let (scan, id) = scanned(&root, "item.txt");
         let cancel = AtomicBool::new(false);
+        crate::gdu::last_scan::save(&scan, &cancel).unwrap();
+        let restored = crate::gdu::last_scan::restore(&cancel).unwrap();
+        let identity = platform::capture_directory(&root).unwrap().identity;
+        assert!(restored.matches_review_root(&root, &identity));
         fs::rename(&path, root.join("saved.txt")).unwrap();
         fs::write(&path, b"replaced").unwrap();
         File::open(&path).unwrap().set_modified(mtime).unwrap();
         assert!(FinderReview::prepare(&scan, id, &scan.settings, None, &cancel).is_err());
         fs::rename(&root, fixture.join("saved-root")).unwrap();
         fs::create_dir(&root).unwrap();
+        assert!(
+            !restored
+                .matches_review_root(&root, &platform::capture_directory(&root).unwrap().identity)
+        );
         assert_ne!(
             scan.root_identity(&root),
             Some(&platform::capture_directory(&root).unwrap().identity)
@@ -743,6 +751,135 @@ mod tests {
     }
 
     #[test]
+    fn checked_model_store_from_a_saved_scan() {
+        // Start a child with its own HOME so the real Ollama store is never touched.
+        let fixture = if let Some(volume) = std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME") {
+            let volume = PathBuf::from(volume);
+            assert_eq!(
+                fs::read(volume.join(".open-gdu-test-volume")).unwrap(),
+                b"disposable APFS fixture\n"
+            );
+            assert_ne!(
+                fs::metadata(&volume).unwrap().dev(),
+                fs::metadata("/").unwrap().dev()
+            );
+            tempfile::tempdir_in(volume).unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        let dir = fixture.path().canonicalize().unwrap();
+        let home = dir.join("fixture-home");
+        fs::create_dir(&home).unwrap();
+        let state = dir.join("app-data");
+        fs::create_dir(&state).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "operations::local::tests::model_store_fixture_child",
+                "--nocapture",
+            ])
+            .env("HOME", &home)
+            .env("OPEN_GDU_DATA", &state)
+            .env("OPEN_GDU_MODEL_TEST_HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn model_store_fixture_child() {
+        let Some(home) = std::env::var_os("OPEN_GDU_MODEL_TEST_HOME").map(PathBuf::from) else {
+            return;
+        };
+        assert_eq!(home.file_name().unwrap(), "fixture-home");
+        assert_eq!(dirs::home_dir().as_deref(), Some(home.as_path()));
+        let store = home.join(".ollama");
+        fs::create_dir(&store).unwrap();
+        let folder = store.join("models/blobs");
+        fs::create_dir_all(&folder).unwrap();
+        let inside = folder.join("sha256-123");
+        let file = store.join("models/selected.gguf");
+        let keep = store.join("models/keep.gguf");
+        let key = store.join("id_ed25519");
+        for path in [&inside, &file, &keep, &key] {
+            fs::write(path, b"synthetic data").unwrap();
+        }
+        let package = home.join("project/node_modules/package");
+        fs::create_dir_all(package.join(".ssh")).unwrap();
+        let package_file = package.join("data.txt");
+        fs::write(&package_file, b"fixture dependency").unwrap();
+        fs::write(package.join(".ssh/keep"), b"protected fixture").unwrap();
+        let cancel = AtomicBool::new(false);
+        let (live, _) = scanned(&home, ".ollama/models/blobs");
+        crate::gdu::last_scan::save(&live, &cancel).unwrap();
+        let scan = crate::gdu::last_scan::restore(&cancel).unwrap();
+        let method = if std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").is_some() {
+            Method::Trash
+        } else {
+            Method::Permanent
+        };
+        let review_path = |path: &Path| {
+            FinderReview::prepare(
+                &scan,
+                scan.index.find(path).unwrap(),
+                &scan.settings,
+                None,
+                &cancel,
+            )
+        };
+        assert!(review_path(&package_file).is_ok());
+        assert!(review_path(&package).is_err());
+        let bookmarks = [&folder, &file, &key].map(|p| {
+            let node = scan.index.get(scan.index.find(p).unwrap());
+            Target::bookmark(
+                p.clone(),
+                node.a.allocated,
+                node.folder,
+                "Selected in Developer & AI".into(),
+            )
+        });
+        let prepare = |settings: &Settings| {
+            FinderBatch::review_checked_basket(
+                &scan,
+                bookmarks.to_vec(),
+                settings,
+                &[],
+                method,
+                &cancel,
+                |_, _| Ok(()),
+            )
+            .unwrap()
+        };
+        let mut settings = scan.settings.clone();
+        settings.protected.push(inside.clone());
+        assert_eq!(prepare(&settings).items.len(), 1);
+        let plan = prepare(&scan.settings);
+        assert_eq!(plan.items.len(), 2, "{:?}", plan.skipped);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].0, key);
+        if !cfg!(debug_assertions) {
+            let result = plan
+                .remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                .unwrap();
+            assert!(
+                result.outcomes.iter().all(|o| o.verified),
+                "{:?}",
+                result
+                    .outcomes
+                    .iter()
+                    .map(|o| &o.result)
+                    .collect::<Vec<_>>()
+            );
+            assert!(!folder.exists() && !file.exists());
+        }
+        assert!(keep.is_file() && key.is_file());
+    }
+
+    #[test]
     #[ignore = "requires a separate disposable APFS volume and a write-restricted sandbox"]
     fn native_trash_moves_a_reviewed_disposable_folder() {
         let volume = PathBuf::from(std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").unwrap());
@@ -763,6 +900,9 @@ mod tests {
         let target = cargo_build_fixture(&root);
         let (scan, id) = scanned(&root, "target");
         let cancel = AtomicBool::new(false);
+        crate::gdu::last_scan::save(&scan, &cancel).unwrap();
+        let scan = crate::gdu::last_scan::restore(&cancel).unwrap();
+        assert!(scan.restored && !scan.no_delete);
         let plan = FinderBatch::prepare(
             &scan,
             &[id],

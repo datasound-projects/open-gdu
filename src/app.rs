@@ -664,6 +664,7 @@ impl App {
             && self.capture.is_none()
             && history::data_dir().is_ok_and(|dir| dir.join(gdu::last_scan::FILE_NAME).is_file())
         {
+            self.initial_scan_view = Some(self.view);
             self.scan_job = Some(Job::reporting(
                 ctx,
                 "Opening last scan",
@@ -1391,7 +1392,7 @@ impl App {
             && self.settings_error.is_none()
             && self.privacy_job.is_none()
             && self.results_current()
-            && self.scan.as_ref().is_some_and(|s| !s.restored)
+            && self.scan.as_ref().is_some_and(|s| !s.no_delete)
             && self.dup_job.is_none()
             && self.finder_handoff.is_none()
             && self.finder_verify.is_none()
@@ -1559,78 +1560,68 @@ impl App {
         }
         let selected = selection::Selection::default().merged(ids);
         if let Some(&anchor) = selected.ids().first() {
-            self.prepare_review(ctx, selected, anchor, method, None);
+            self.prepare_review(ctx, selected, anchor, method);
         }
     }
 
     fn review_one(&mut self, ctx: &Context, id: Id, method: Method) {
         let mut items = selection::Selection::default();
         items.one(id);
-        self.prepare_review(ctx, items, id, method, None);
+        self.prepare_review(ctx, items, id, method);
     }
 
     pub fn review_basket_selection(&mut self, ctx: &Context, method: Method) {
-        if !self.finder_review_ready() {
+        if self.cleanup_review.staging.is_some() || !self.finder_review_ready() {
             return;
         }
-        let Some(scan) = self.scan.as_ref() else {
+        let Some(scan) = self.scan.clone() else {
             return;
         };
-        let checked = &self.cleanup_review.checked;
-        let chosen = self
+        let chosen: Vec<_> = self
             .cleanup_review
             .basket
             .entries()
             .iter()
-            .filter(|item| checked.contains(&item.path));
-        let mut bookmarks = std::collections::BTreeMap::new();
-        let mut rescue_ids = Vec::new();
-        for entry in chosen {
-            if method == Method::Permanent && entry.rescue_copy {
-                self.status = "Free-space plan copies require Trash.".into();
-                return;
-            }
-            let Some(id) = scan.index.find_alias(&entry.path) else {
-                self.status = format!(
-                    "Scan the folder containing {} or deselect that item.",
-                    entry.path.display()
-                );
-                return;
-            };
-            if entry.verified_copy
-                && !self.dup.as_ref().is_some_and(|report| {
-                    report
-                        .non_keeper(id)
-                        .is_some_and(|(_, copy)| !copy.protected)
-                })
-            {
-                self.status =
-                    "Verify duplicates and check the keeper before reviewing this copy.".into();
-                return;
-            }
-            if entry.rescue_copy {
-                rescue_ids.push(id);
-            }
-            if bookmarks.insert(id, entry.clone()).is_some() {
-                self.status = "Two selected paths refer to the same scanned item. Choose one spelling to review.".into();
-                return;
-            }
-        }
-        let Some((&anchor, _)) = bookmarks.first_key_value() else {
-            return;
-        };
-        if !rescue_ids.is_empty() && !self.rescue.eligible(self, &rescue_ids) {
-            self.status = "Generate a current free-space plan to recheck these installers.".into();
+            .filter(|item| self.cleanup_review.checked.contains(&item.path))
+            .cloned()
+            .collect();
+        if chosen.is_empty() {
             return;
         }
-        self.prepare_review(
+        let unchecked_ancestors: HashSet<PathBuf> = self
+            .cleanup_review
+            .basket
+            .entries()
+            .iter()
+            .filter(|item| !self.cleanup_review.checked.contains(&item.path))
+            .flat_map(|item| {
+                platform::volume_alias(&item.path)
+                    .ancestors()
+                    .map(PathBuf::from)
+            })
+            .collect();
+        let rescue = self.rescue.reviewable_ids(self);
+        let duplicates = self.dup.clone();
+        let retained = self.duplicate_scope.retained.clone();
+        let settings = self.settings.clone();
+        self.close_finder_review();
+        self.finder_approval_method = method;
+        self.finder_review_job = Some(Job::spawn(
             ctx,
-            selection::Selection::default(),
-            anchor,
-            method,
-            Some(bookmarks),
-        );
-        self.finder_rescue = !rescue_ids.is_empty() && self.finder_review_job.is_some();
+            "Checking selected items",
+            move |cancel, _| {
+                FinderBatch::review_checked_basket(&scan, chosen, &settings, &retained, method, cancel, |id, item| {
+                anyhow::ensure!(!unchecked_ancestors.contains(platform::volume_alias(&item.path)),
+                    "This folder contains an unchecked basket item. Review the folder’s other contents separately");
+                anyhow::ensure!(!item.rescue_copy || (method == Method::Trash && rescue.contains(&id)),
+                    "Free-space plan copies need a current plan and Trash review");
+                anyhow::ensure!(!item.verified_copy || duplicates.as_ref().is_some_and(|report|
+                    report.non_keeper(id).is_some_and(|(_, copy)| !copy.protected)),
+                    "Verify duplicates and choose a keeper before removing this copy");
+                Ok(())
+            }).map_err(message)
+            },
+        ));
     }
 
     pub fn review_selected(&mut self, ctx: &Context, method: Method) {
@@ -1646,7 +1637,7 @@ impl App {
             self.status = "Select files or folders before reviewing removal.".into();
             return;
         };
-        self.prepare_review(ctx, self.selected.clone(), anchor, method, None);
+        self.prepare_review(ctx, self.selected.clone(), anchor, method);
     }
 
     fn prepare_review(
@@ -1655,7 +1646,6 @@ impl App {
         items: selection::Selection,
         anchor: Id,
         method: Method,
-        basket: Option<std::collections::BTreeMap<Id, Target>>,
     ) {
         if let Some(error) = &self.settings_error {
             self.status = error.clone();
@@ -1679,12 +1669,6 @@ impl App {
             "Checking the selected paths",
             move |cancel, _| {
                 history::read_settings().map_err(message)?;
-                if let Some(bookmarks) = basket {
-                    return FinderBatch::prepare_basket(
-                        &scan, &bookmarks, &settings, &retained, method, cancel,
-                    )
-                    .map_err(message);
-                }
                 let mut batch = FinderBatch::prepare(
                     &scan,
                     items.ids(),
@@ -1732,6 +1716,7 @@ impl App {
         if !self.finder_rescue
             && let Some(Ok(batch)) = &mut self.finder_review
             && batch.application_identifier().is_none()
+            && batch.skipped.is_empty()
         {
             batch.method = method;
             self.finder_approval_method = method;
@@ -2429,6 +2414,9 @@ impl App {
         }
         if let Some(result) = self.finder_review_job.as_mut().and_then(Job::poll) {
             self.finder_review_job = None;
+            if let Ok(batch) = &result {
+                self.finder_rescue |= !batch.rescue_ids.is_empty();
+            }
             self.finder_review = Some(result);
         }
         if let Some((result, cancelled)) = self
@@ -2517,7 +2505,7 @@ impl App {
                     self.roots.clone_from(&scan.roots);
                     self.system_scope = scan.entire_system;
                     self.status = if scan.restored {
-                        "Saved results · Rescan before removal".into()
+                        "Last scan restored".into()
                     } else if let Some(error) = scan
                         .warnings
                         .last()
@@ -2906,18 +2894,20 @@ impl App {
         self.history_job = None;
         self.history_loaded = false;
         self.show_finder_outcomes = true;
-        self.stale = changed;
+        // Reviewed paths are checked live. Keep the dated index for the next
+        // selection; refresh totals only when the user explicitly scans again.
+        self.stale = false;
         if !changed {
             self.status = "No removals were verified. Review the operation results.".into();
         }
         if changed && let Some(scan) = &self.scan {
-            // Explicitly retain the current view through reconciliation.
-            self.initial_scan_view = Some(self.view);
-            self.roots.clone_from(&scan.roots);
-            if count != 0 {
-                self.pending_impact = Some((scan.clone(), count));
-            }
-            self.start_scan(ctx);
+            let (_, verified) = self.pending_impact.get_or_insert_with(|| (scan.clone(), 0));
+            *verified += count;
+            self.status =
+                format!("{count} removals verified · Storage totals are from the last scan");
+            self.clear_visible_selection();
+            self.cleanup_review.preview = None;
+            self.cleanup_review.finding = None;
         }
     }
 
@@ -3646,7 +3636,7 @@ pub(crate) mod navigation_tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn basket_permanent_review_requires_exact_confirmation_across_folders() {
+    fn saved_basket_removes_only_checked_eligible_items_with_exact_confirmation() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
         let sub = root.join("Other");
@@ -3655,6 +3645,8 @@ pub(crate) mod navigation_tests {
             root.join("first.txt"),
             root.join("second.txt"),
             sub.join("third.txt"),
+            sub.join("changed.txt"),
+            sub.join("unchecked.txt"),
         ];
         for file in &paths {
             std::fs::write(file, b"disposable").unwrap();
@@ -3664,7 +3656,9 @@ pub(crate) mod navigation_tests {
         wait(&mut app, &ctx, 1120.0, |app| {
             app.results_current() && app.history_loaded
         });
-        let index = &app.scan.as_ref().unwrap().index;
+        let restored = Arc::new(gdu::last_scan::restore(&AtomicBool::new(false)).unwrap());
+        app.scan = Some(restored.clone());
+        let index = &restored.index;
         let ids: Vec<_> = paths.iter().map(|path| index.find(path).unwrap()).collect();
         app.stage_ids(&ctx, ids, "Selected in Explore");
         wait(&mut app, &ctx, 1120.0, |app| {
@@ -3672,13 +3666,19 @@ pub(crate) mod navigation_tests {
         });
         app.cleanup_page = 1;
         assert!(app.cleanup_review.checked.is_empty());
-        app.cleanup_review.checked.extend(paths.iter().cloned());
+        std::fs::write(&paths[3], b"changed after staging").unwrap();
+        app.cleanup_review
+            .checked
+            .extend(paths[..4].iter().cloned());
         app.review_basket_selection(&ctx, Method::Permanent);
         wait(&mut app, &ctx, 1120.0, |app| app.finder_review.is_some());
         let batch = app.finder_review.as_ref().unwrap().as_ref().unwrap();
         let reviewed: Vec<_> = batch.items.iter().map(|item| item.path.clone()).collect();
         assert_eq!(batch.remaining, 0);
-        assert!(paths.iter().all(|path| reviewed.contains(path)));
+        assert_eq!(reviewed.len(), 3);
+        assert!(paths[..3].iter().all(|path| reviewed.contains(path)));
+        assert_eq!(batch.skipped.len(), 1);
+        assert_eq!(batch.skipped[0].0, paths[3]);
         assert!(!batch.finder_compatible());
         app.finder_confirmation = "DELETE".into();
         app.approve_finder_review(&ctx, false);
@@ -3706,9 +3706,11 @@ pub(crate) mod navigation_tests {
                     );
                     assert!(!path.exists() && !app.cleanup_review.checked.contains(path));
                 } else {
-                    assert!(path.is_file() && app.cleanup_review.checked.contains(path));
+                    assert!(path.is_file() && app.cleanup_review.basket.get(path).is_some());
                 }
             }
+            assert!(app.scan_job.is_none() && Arc::ptr_eq(app.scan.as_ref().unwrap(), &restored));
+            assert!(app.finder_review_ready());
         }
     }
 
@@ -3753,7 +3755,7 @@ pub(crate) mod navigation_tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn basket_accepts_folders_for_review_and_restored_scan_requires_rescan() {
+    fn saved_basket_skips_protected_scan_root_and_reviews_checked_folder() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
         let folder = root.join("Reviewed folder");
@@ -3800,9 +3802,30 @@ pub(crate) mod navigation_tests {
             saved.index.nodes.len(),
             app.scan.as_ref().unwrap().index.nodes.len()
         );
-        assert!(saved.restored && saved.no_delete);
+        assert!(saved.restored && !saved.no_delete);
         app.scan = Some(Arc::new(saved));
-        assert!(!app.finder_review_ready());
+        app.close_finder_review();
+        assert!(app.finder_review_ready());
+        app.cleanup_review.checked.insert(folder.clone());
+        app.review_basket_selection(&ctx, Method::Trash);
+        wait(&mut app, &ctx, 1120., |app| app.finder_review.is_some());
+        let batch = app.finder_review.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0].path, folder);
+        assert_eq!(batch.skipped[0].0, root);
+        app.close_finder_review();
+        app.bookmark_ids(
+            &ctx,
+            vec![app.scan.as_ref().unwrap().index.find(&file).unwrap()],
+            "Selected in Explore",
+        );
+        wait(&mut app, &ctx, 1120., |app| {
+            app.cleanup_review.staging.is_none()
+        });
+        assert!(!app.cleanup_review.checked.contains(&file));
+        app.review_basket_selection(&ctx, Method::Permanent);
+        wait(&mut app, &ctx, 1120., |app| app.finder_review.is_some());
+        assert!(app.finder_review.as_ref().unwrap().is_err());
         assert_eq!(
             std::fs::read(file).unwrap(),
             b"disposable inspection fixture"

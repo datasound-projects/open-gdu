@@ -679,6 +679,8 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
                     && !open_gdu::platform::protected(&index.path(row.id));
                 if row.kind.private() {
                     ui.label(label("May contain history, configuration or credentials. Contents stay unread in this view.", MUTED, 11.0));
+                } else if open_gdu::platform::selected_data_kind(&index.path(row.id)) == Some("Model data") {
+                    ui.label(label("Select model data and add it to Cleanup to review it for removal. Other models may share these files.", MUTED, 11.0));
                 } else if matches!(module, Module::Models | Module::Infrastructure) {
                     ui.label(label("Usage and reclaimable space are unknown. Preserve shared files and use the owning tool for cleanup.", MUTED, 11.0));
                 }

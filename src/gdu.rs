@@ -174,6 +174,28 @@ impl Scan {
             .and_then(|index| self.root_identities.get(index)?.as_ref())
     }
 
+    #[cfg(unix)]
+    pub(crate) fn matches_review_root(&self, root: &Path, identity: &platform::Identity) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.restored {
+            // Device numbers can change across mounts. Verify the saved volume
+            // UUID and root birth time/inode against the current open directory.
+            return self
+                .roots
+                .iter()
+                .position(|p| p == root)
+                .and_then(|i| self.capacity.get(i)?.as_ref())
+                .is_some_and(|saved| {
+                    crate::growth::volume(root).is_some_and(|live| {
+                        saved.same_root(&live)
+                            && live.device == identity.volume
+                            && live.inode == identity.inode
+                    })
+                });
+        }
+        self.root_identity(root) == Some(identity)
+    }
+
     pub(crate) fn configuration_revision(&self) -> &str {
         &self.policy.revision
     }
