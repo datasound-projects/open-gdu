@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.3
+
+- Cleanup can move explicitly selected model data to Trash or permanently delete it after confirmation, including the Ollama `models/blobs` folder. The review explains the effect on models that share those files.
+- User-owned project dependencies can also enter review. Configured exclusions, protected descendants, and checks for changed files still apply.
+
+## 0.10.2
+
+- Review checked items from a saved scan. Open-GDU verifies the original location and current removal rules, shows which items can proceed, and keeps protected or changed items in the basket.
+- Cleanup shows the selected size, item paths and review outcomes. Completing an action keeps the saved scan open.
+
 ## 0.10.1
 
 - Install from the release source ZIP with two Terminal commands on Apple Silicon or Intel. The installer prepares the build tools and installs the verified app in Applications.

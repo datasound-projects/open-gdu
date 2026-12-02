@@ -24,7 +24,7 @@ The initial pass classifies every GDU entry from names, extensions, location con
 
 Presets preview matches. Choose the files to add. Each path contributes its allocation once even when several sources identify it. Review basket and Past actions can open before a scan. Acting on a saved path requires a current scan that includes it.
 
-Select individual entries or **Select all** in **Cleanup → Review basket**. Choose **Move to Trash…** or **Delete permanently…**. Each review lists the paths in one folder and how many selected paths remain for later review. Permanent deletion has a red confirmation dialog and requires typing **DELETE**. **Remove from basket** keeps the files on disk. Free-space installer copies and standalone application bundles use Trash.
+Select individual entries or **Select all** in **Cleanup → Review basket**. Choose **Move to Trash…** or **Delete permanently…**. The basket reviews checked paths across folders and identifies any paths that must stay in place. A restored scan can be used after the original volume, selected items and current policy are verified. Permanent deletion has a red confirmation dialog and requires typing **DELETE**. **Remove from basket** keeps the files on disk. Free-space installer copies and standalone application bundles use Trash.
 
 ## Removal review
 
@@ -32,7 +32,7 @@ Click a row to focus it. Use checkboxes or Command-click to toggle items and Shi
 
 Use **Move to Trash…** for eligible selections in Files or Size over time, or open the item menu in Overview. Duplicates, eligible developer resources, standalone applications, cleanup suggestions and the free-space plan also open removal review from the relevant item or selection. On Overview, select a file tile or a largest-item row. Double-click a largest-item row to open it in Explore. Path charts retain folder drill-down. Category and date aggregates open filtered views. **Back** and **Forward** also work with **Command–[** and **Command–]**.
 
-Cleanup’s review basket checks all selected paths together. Direct Finder review covers the focused item or up to 256 selected paths with the same parent. Pick a row in **Selection** to choose the parent group. The review lists affected descendants and blocks protected locations, links, retained duplicate copies, changes since the scan began, permission failures and unreviewed children. Folder review requires exact directory entry counts. A new scan clears selections from the old index.
+Cleanup’s review basket checks all selected paths together. Direct Finder review covers the focused item or up to 256 selected paths with the same parent. Pick a row in **Selection** to choose the parent group. The review lists affected descendants and blocks protected locations, links, retained duplicate copies, changes since the scan began, permission failures and unreviewed children. Folder review requires exact directory entry counts. For user-selected model data, including `~/.ollama/models/blobs`, review the shared-model warning. Removing the folder affects every model that uses its contents. A new scan clears selections from the old index.
 
 In a release build on writable local APFS, click **Move to Trash** to remove reviewed items from their original locations. To remove reviewed files or folders irreversibly, choose **Permanent deletion…**, type **DELETE**, and click **Delete permanently**. In-app permanent removal supports up to 24,000 reviewed entries per folder. Verified standalone applications and eligible installer copies from the free-space plan use Trash.
 

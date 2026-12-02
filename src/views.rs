@@ -911,7 +911,7 @@ pub(crate) fn scan_failure(ui: &mut Ui, error: &str, previous: bool) -> bool {
     ui.label(label(scan_failure_hint(error), SILVER, 11.5));
     if previous {
         ui.label(label(
-            "Showing the previous scan. Rescan before reviewing removal.",
+            "Showing results from the previous completed scan.",
             MUTED,
             11.0,
         ));
@@ -3200,6 +3200,41 @@ fn application_details(
     });
 }
 
+/// Keep sizes and actions aligned even when filenames are wider than the pane.
+fn cleanup_item_heading(
+    ui: &mut Ui,
+    selected: &mut bool,
+    name: &str,
+    amount: &str,
+    inspect: bool,
+) -> bool {
+    let mut opened = false;
+    visual::trailing(ui, |ui| {
+        if inspect {
+            opened = ui.small_button("Inspect").clicked();
+        }
+        ui.label(label(amount, SILVER, 12.0));
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let check = ui.checkbox(selected, "");
+            check.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, *selected, name)
+            });
+            if ui
+                .add(
+                    egui::Label::new(label(name, WHITE, 13.0).strong())
+                        .truncate()
+                        .sense(Sense::click()),
+                )
+                .on_hover_text(name)
+                .clicked()
+            {
+                *selected = !*selected;
+            }
+        });
+    });
+    opened
+}
+
 fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
     let index = &scan.index;
     full_card(ui, |ui| {
@@ -3248,11 +3283,17 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
                 .show(ui, |ui| {
                     for (id, selected) in &mut preview.files {
                         let node = index.get(*id);
-                        ui.checkbox(
-                            selected,
-                            format!("{}  ·  {}", index.label(*id), size(node.a.allocated)),
-                        )
-                        .on_hover_text(index.path(*id).display().to_string());
+                        ui.push_id(*id, |ui| {
+                            cleanup_item_heading(
+                                ui,
+                                selected,
+                                index.label(*id),
+                                &size(node.a.allocated),
+                                false,
+                            );
+                            let path = display_path(index, *id);
+                            line(ui, &path, MUTED, 11.0).on_hover_text(path);
+                        });
                     }
                 });
             ui.horizontal_wrapped(|ui| {
@@ -3329,30 +3370,30 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
             let node = index.get(id);
             let matched = &index.matches[node.cleanup.unwrap() as usize];
             ui.push_id(id, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let mut picked = app.selected.contains(&id);
-                    if ui
-                        .checkbox(&mut picked, "")
-                        .on_hover_text(format!("Select {}", index.label(id)))
-                        .changed()
-                    {
-                        app.selected.toggle(id);
-                    }
-                    ui.label(label(index.label(id), WHITE, 13.).strong());
-                    ui.label(label(size(node.a.allocated), SILVER, 12.));
-                    if ui.small_button("Inspect").clicked() {
-                        action = Some(Action::Preview(id));
-                    }
-                    if app.cleanup_review.basket.get(&index.path(id)).is_some() {
-                        ui.label(label("In basket", GREEN, 11.));
-                    }
-                });
+                let mut picked = app.selected.contains(&id);
+                if cleanup_item_heading(
+                    ui,
+                    &mut picked,
+                    index.label(id),
+                    &size(node.a.allocated),
+                    true,
+                ) {
+                    action = Some(Action::Preview(id));
+                }
+                if picked != app.selected.contains(&id) {
+                    app.selected.toggle(id);
+                }
                 line(ui, display_path(index, id), MUTED, 11.)
                     .on_hover_text(index.path(id).display().to_string());
                 let title = if matched.confidence == "safe" {
                     "Rebuildable"
                 } else {
                     "Check before removal"
+                };
+                let title = if app.cleanup_review.basket.get(&index.path(id)).is_some() {
+                    format!("In basket · {title}")
+                } else {
+                    title.into()
                 };
                 ui.collapsing(title, |ui| {
                     ui.label(&matched.category);
@@ -3435,11 +3476,15 @@ fn past_actions(app: &App, ui: &mut Ui) {
                     ));
                     ui.label(format!("{} · {}", date(Some(entry.at)), entry.action));
                 });
-                ui.label(label(
-                    format!("{} · {}", entry.path.display(), entry.result),
-                    MUTED,
-                    11.0,
-                ));
+                let path = entry.path.to_string_lossy().escape_debug().to_string();
+                let name = entry
+                    .path
+                    .file_name()
+                    .unwrap_or(entry.path.as_os_str())
+                    .to_string_lossy();
+                line(ui, name.escape_debug().to_string(), WHITE, 13.0);
+                line(ui, &path, MUTED, 11.0).on_hover_text(&path);
+                ui.label(label(&entry.result, SILVER, 12.0));
                 ui.separator();
             });
         }
@@ -3471,15 +3516,17 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     }
     let mut method: Option<Method> = None;
     full_card(ui, |ui| {
-        section(
-            ui,
-            "Review selected items",
-            "Inspect an item, then choose which paths to remove.",
-        );
-        if scan.is_some_and(|s| s.restored) {
+        section(ui, "Selected for cleanup", "");
+        if scan.is_some_and(|s| s.no_delete) {
             ui.label(label(
-                "Rescan to enable removal from these saved results.",
+                "Removal is unavailable because the scan’s GDU policy could not be verified.",
                 AMBER,
+                12.,
+            ));
+        } else if scan.is_none() {
+            ui.label(label(
+                "Open a saved scan or scan the folder containing these items.",
+                MUTED,
                 12.,
             ));
         }
@@ -3506,17 +3553,27 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                 }
             }
             let count = app.cleanup_review.checked.len();
-            let ready = count != 0 && app.finder_review_ready();
-            let trash_only = app.cleanup_review.checked.iter().any(|path| {
-                path.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-                    || app
-                        .cleanup_review
-                        .basket
-                        .get(path)
-                        .is_some_and(|item| item.rescue_copy)
-            });
-            ui.label(format!("{count} of {total} selected"));
+            let bytes = if count == total {
+                app.cleanup_review.basket.bytes()
+            } else {
+                app.cleanup_review
+                    .checked
+                    .iter()
+                    .filter_map(|p| app.cleanup_review.basket.get(p))
+                    .fold(0u64, |sum, entry| sum.saturating_add(entry.bytes))
+            };
+            ui.label(label(
+                format!("{count} of {total} selected · {} recorded", size(bytes)),
+                SILVER,
+                12.0,
+            ))
+            .on_hover_text("Recorded item sizes can include shared storage and nested selections.");
+        });
+        ui.horizontal_wrapped(|ui| {
+            let count = app.cleanup_review.checked.len();
+            let total = app.cleanup_review.basket.len();
+            let ready =
+                count != 0 && app.cleanup_job_label().is_none() && app.finder_review_ready();
             if cfg!(target_os = "macos") {
                 if ui
                     .add_enabled(ready, Button::new("Move to Trash…"))
@@ -3525,15 +3582,10 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                     method = Some(Method::Trash);
                 }
                 if ui
-                    .add_enabled(
-                        ready && !trash_only,
-                        visual::destructive("Delete permanently…"),
+                    .add_enabled(ready, visual::destructive("Delete permanently…"))
+                    .on_hover_text(
+                        "Review the selected paths before confirming permanent deletion.",
                     )
-                    .on_disabled_hover_text(if trash_only {
-                        "Applications and free-space plan items require Trash review."
-                    } else {
-                        "Select files from a current scan."
-                    })
                     .clicked()
                 {
                     method = Some(Method::Permanent);
@@ -3553,14 +3605,6 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                 }
             }
         });
-        ui.label(label(
-            format!(
-                "{} in recorded item sizes",
-                size(app.cleanup_review.basket.bytes())
-            ),
-            MUTED,
-            11.0,
-        ));
     });
     if let Some(method) = method {
         app.review_basket_selection(ui.ctx(), method);
@@ -3574,63 +3618,70 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                 .min(ui.clip_rect().height())
                 .max(128.0),
         )
-        .show_rows(ui, 64.0, review.basket.len(), |ui, visible| {
+        .show_rows(ui, 73.0, review.basket.len(), |ui, visible| {
             for row in visible {
                 let entry = &review.basket.entries()[row];
                 let path = &entry.path;
-                let indexed = scan.and_then(|s| s.index.find_alias(path));
+                let indexed = scan.and_then(|s| s.index.find_alias(path).map(|id| (&s.index, id)));
                 ui.push_id(path, |ui| {
-                    let mut selected = review.checked.contains(path);
-                    ui.horizontal(|ui| {
-                        let name = path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy()
-                            .escape_debug()
-                            .to_string();
-                        if let Some(id) = indexed
-                            && ui.small_button("Inspect").clicked()
-                        {
-                            inspect = Some(id);
-                        }
-
-                        let check = ui.checkbox(&mut selected, "");
-                        check.widget_info(|| {
-                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, selected, &name)
-                        });
-                        let response = line(
-                            ui,
-                            format!(
-                                "{name} · {}",
-                                if entry.size_unknown {
-                                    "Unmeasured".into()
-                                } else {
-                                    size(entry.bytes)
-                                }
-                            ),
-                            WHITE,
-                            13.0,
-                        )
-                        .interact(Sense::click());
-                        if response.clicked() {
-                            selected = !selected;
-                        }
-                        if check.changed() || response.clicked() {
-                            if selected {
-                                review.checked.insert(path.clone());
-                            } else {
-                                review.checked.remove(path);
-                            }
-                        }
-                    });
-                    let display = path.to_string_lossy().escape_debug().to_string();
-                    line(ui, &display, SILVER, 11.5).on_hover_text(&display);
-                    let reason = if indexed.is_some() {
-                        entry.reasons()
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .escape_debug()
+                        .to_string();
+                    let amount = if entry.size_unknown {
+                        "Unmeasured".into()
                     } else {
-                        "Scan the containing folder to inspect this item".into()
+                        size(entry.bytes)
                     };
-                    line(ui, reason, MUTED, 10.5);
+                    let mut selected = review.checked.contains(path);
+                    if cleanup_item_heading(ui, &mut selected, &name, &amount, indexed.is_some()) {
+                        inspect = indexed.map(|(_, id)| id);
+                    }
+                    if selected != review.checked.contains(path) {
+                        if selected {
+                            review.checked.insert(path.clone());
+                        } else {
+                            review.checked.remove(path);
+                        }
+                    }
+                    let display = path.to_string_lossy().escape_debug().to_string();
+                    line(ui, &display, SILVER, 11.0).on_hover_text(&display);
+                    let (status, color) = match indexed {
+                        None => ("Outside this scan", AMBER),
+                        #[cfg(target_os = "macos")]
+                        Some((index, id))
+                            if index.get(id).folder
+                                && open_gdu::inventory::review::standalone_location(
+                                    path,
+                                    dirs::home_dir().as_deref(),
+                                ) =>
+                        {
+                            ("Application · Trash review", SILVER)
+                        }
+                        Some(_) if platform::volume_alias(path).starts_with("/System") => {
+                            ("Protected by macOS", AMBER)
+                        }
+                        Some(_) if let Some(kind) = platform::selected_data_kind(path) => {
+                            (kind, AMBER)
+                        }
+                        Some(_) if platform::protected(path) || platform::cloud_location(path) => {
+                            ("Protected location", AMBER)
+                        }
+                        Some((index, id)) if index.get(id).parent.is_none() => {
+                            ("Protected scan root", AMBER)
+                        }
+                        Some((index, id)) if index.get(id).folder => ("Folder", SILVER),
+                        Some(_) => ("File", SILVER),
+                    };
+                    line(
+                        ui,
+                        format!("{status}   ·   {}", entry.reasons()),
+                        color,
+                        11.0,
+                    );
+                    ui.separator();
                 });
             }
         });
@@ -4182,6 +4233,21 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
                     }
                     ui.label(label("This plan covers the application bundle. Related caches, containers, preferences and user data are preserved.", MUTED, 11.0));
                 }
+                if batch.items.iter().any(|item| platform::selected_data_kind(&item.path) == Some("Model data")) {
+                    ui.label(label("Other models may share these files. Removing them can stop those models from loading until their data is restored or downloaded again.", AMBER, 12.0));
+                }
+                if !batch.skipped.is_empty() {
+                    ui.collapsing(label(format!("{} selected paths will stay in place", batch.skipped.len()), AMBER, 13.0), |ui| {
+                        ScrollArea::vertical().id_salt("skipped-removal-paths").max_height(105.0).show(ui, |ui| {
+                            for (path, reason) in &batch.skipped {
+                                let path = path.to_string_lossy().escape_debug().to_string();
+                                line(ui, &path, WHITE, 12.0).on_hover_text(&path);
+                                line(ui, reason, SILVER, 11.0).on_hover_text(reason);
+                            }
+                        });
+                    });
+                    ui.label(label("Only the paths listed below will be removed.", WHITE, 12.0));
+                }
                 let affected = batch.items.iter().map(|item| item.entries.len()).sum::<usize>();
                 let bytes = batch.items.iter().fold(0u64, |bytes, item| bytes.saturating_add(item.allocated));
                 ui.label(label(format!("{} · {} · Up to {} allocated",
@@ -4258,7 +4324,7 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
                 {
                     approve = Some(false);
                 }
-                if !app.finder_rescue && batch.application_identifier().is_none() {
+                if !app.finder_rescue && batch.application_identifier().is_none() && batch.skipped.is_empty() {
                     let (caption, method) = if permanent {
                         ("Use Trash", Method::Trash)
                     } else {

@@ -1,3 +1,7 @@
+## Open-GDU 0.10.3 source release
+
+Use the [two-command macOS installer](../README.md#run-on-macos). Cleanup can review checked files and folders from a saved scan, including local model data in Ollama, LM Studio, Hugging Face and ModelScope stores. The confirmation lists eligible paths and explains exclusions. Permanent deletion requires typing `DELETE`.
+
 ## Open-GDU 0.10.1 source release
 
 Install the tagged source ZIP on macOS 13 or later using the [two-command installation guide](../README.md#run-on-macos). Cleanup can review generated Mac apps and internal hard links in recognized Cargo build folders. Both removal methods recheck the selected paths before acting.
