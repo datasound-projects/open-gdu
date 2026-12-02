@@ -2,7 +2,7 @@
 
 Open **Cleanup → Verified duplicates**, then choose **Verify duplicates**. The engine uses the current GDU index, including all of its selected volumes. Expand a group to inspect its copies. Search paths, filter by extension or minimum size, and sort by size, copy count, modification date or potential recovery.
 
-Select copies to review across groups. The retained copy is unavailable for removal. Use a copy’s menu to change which one to retain. Choose **Add to cleanup** to review copies from different folders together in the basket. Groups already verified can be inspected and queued while verification continues. Once verification finishes, **Move to Trash…** also provides a direct same-folder review. Open-GDU rechecks identities and compares contents with the retained copy. Eligible files can move directly to Trash on local APFS. Finder selection is also available. Open-GDU records each outcome and refreshes the scan after changes.
+Select copies to review across groups. The retained copy is unavailable for removal. Use a copy’s menu to change which one to retain. Choose **Add to cleanup** to review copies from different folders together in the basket. Groups already verified can be inspected and queued while verification continues. Once verification finishes, **Move to Trash…** also provides a direct same-folder review. Open-GDU rechecks identities and compares contents with the retained copy. Eligible files can move directly to Trash on writable local APFS or Mac OS Extended volumes. Finder selection is also available. Open-GDU records each outcome and keeps the dated scan available until you choose to refresh storage totals.
 
 ## Verification and coverage
 

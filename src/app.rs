@@ -1613,8 +1613,8 @@ impl App {
                 FinderBatch::review_checked_basket(&scan, chosen, &settings, &retained, method, cancel, |id, item| {
                 anyhow::ensure!(!unchecked_ancestors.contains(platform::volume_alias(&item.path)),
                     "This folder contains an unchecked basket item. Review the folder’s other contents separately");
-                anyhow::ensure!(!item.rescue_copy || (method == Method::Trash && rescue.contains(&id)),
-                    "Free-space plan copies need a current plan and Trash review");
+                anyhow::ensure!(!item.rescue_copy || rescue.contains(&id),
+                    "Reopen the free-space plan to verify this installer copy");
                 anyhow::ensure!(!item.verified_copy || duplicates.as_ref().is_some_and(|report|
                     report.non_keeper(id).is_some_and(|(_, copy)| !copy.protected)),
                     "Verify duplicates and choose a keeper before removing this copy");
@@ -1740,7 +1740,7 @@ impl App {
             self.finder_review = Some(Ok(batch));
             return;
         }
-        if self.finder_rescue {
+        if self.finder_rescue || !batch.rescue_ids.is_empty() {
             if batch.rescue_ids.is_empty() {
                 batch
                     .rescue_ids
@@ -1763,7 +1763,7 @@ impl App {
         let retained = self.duplicate_scope.retained.clone();
         let duplicates = self.dup.clone();
         let _confirmation = std::mem::take(&mut self.finder_confirmation);
-        let rescue = self.finder_rescue;
+        let rescue = self.finder_rescue || !batch.rescue_ids.is_empty();
         self.finder_approval_job = Some(Job::spawn(
             ctx,
             "Processing the approved selection",
@@ -2414,9 +2414,6 @@ impl App {
         }
         if let Some(result) = self.finder_review_job.as_mut().and_then(Job::poll) {
             self.finder_review_job = None;
-            if let Ok(batch) = &result {
-                self.finder_rescue |= !batch.rescue_ids.is_empty();
-            }
             self.finder_review = Some(result);
         }
         if let Some((result, cancelled)) = self
@@ -2883,12 +2880,22 @@ impl App {
         for path in cleared {
             self.remove_from_basket(&path);
         }
-        self.finder_outcomes = outcomes;
-        if self
-            .finder_outcomes
+        let removed_app = removed.iter().any(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        }) || self
+            .inventory
             .iter()
-            .any(|item| item.verified && item.action.starts_with("Application bundle"))
-        {
+            .flatten()
+            .filter_map(|app| app.location.as_deref())
+            .any(|path| {
+                platform::volume_alias(path)
+                    .ancestors()
+                    .any(|ancestor| removed.contains(ancestor))
+            });
+        self.finder_outcomes = outcomes;
+        if removed_app {
+            self.inventory_job = None;
             self.load_inventory(ctx);
         }
         self.history_job = None;
@@ -3762,6 +3769,7 @@ pub(crate) mod navigation_tests {
         std::fs::create_dir(&folder).unwrap();
         let file = folder.join("inspect.txt");
         std::fs::write(&file, b"disposable inspection fixture").unwrap();
+        std::fs::create_dir(root.join("ProtectedDriver.kext")).unwrap();
         let ctx = Context::default();
         let mut app = App::new(&ctx, vec![root.clone()], View::Explore, None);
         wait(&mut app, &ctx, 1120., |app| {

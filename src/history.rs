@@ -213,11 +213,7 @@ pub(crate) fn open_state_file(path: &Path, append: bool) -> Result<File> {
 pub fn write<T: Serialize>(name: &str, value: &T) -> Result<()> {
     let dir = data_dir()?;
     fs::create_dir_all(&dir)?;
-    write_to(&dir.join(name), value)
-}
-
-fn write_to(path: &Path, value: &impl Serialize) -> Result<()> {
-    write_limited(path, value, u64::MAX)
+    write_limited(&dir.join(name), value, u64::MAX)
 }
 
 fn write_limited(path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<()> {

@@ -1,3 +1,7 @@
+## Open-GDU 0.10.4 source release
+
+Install the [tagged source ZIP](../README.md#run-on-macos) on macOS 13 or later. Open **Cleanup → Review basket**, check the paths you want to remove and choose **Move to Trash…** or **Delete permanently…**. Both actions support folders, third-party applications and files of any extension on writable local APFS and Mac OS Extended volumes. The review checks the saved scan against the current files and lists individual exclusions. Permanent deletion requires typing **DELETE**.
+
 ## Open-GDU 0.10.3 source release
 
 Use the [two-command macOS installer](../README.md#run-on-macos). Cleanup can review checked files and folders from a saved scan, including local model data in Ollama, LM Studio, Hugging Face and ModelScope stores. The confirmation lists eligible paths and explains exclusions. Permanent deletion requires typing `DELETE`.

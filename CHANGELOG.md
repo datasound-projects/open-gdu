@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.4
+
+- The checked Cleanup basket supports Trash and permanent deletion for ordinary files, folders and third-party apps from a verified saved scan. File extensions and Developer & AI classifications no longer determine eligibility.
+- Review symbolic links as individual entries and preserve other names for a hard-linked file. Large folders and eligible named scan roots use the same review. macOS components, running apps, configured protections and retained duplicate copies remain protected.
+- The basket identifies synced locations, apps and links and offers a scan-location picker for items outside the current index.
+
 ## 0.10.3
 
 - Cleanup can move explicitly selected model data to Trash or permanently delete it after confirmation, including the Ollama `models/blobs` folder. The review explains the effect on models that share those files.
