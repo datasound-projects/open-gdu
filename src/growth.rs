@@ -17,6 +17,11 @@ pub struct Volume {
     pub mount: PathBuf,
     pub total: u64,
     pub available: u64,
+    /// Blocks physically free, including space reserved from ordinary writers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<u64>,
+    #[serde(skip)]
+    pub important: Option<u64>,
 }
 
 impl Volume {
@@ -73,8 +78,10 @@ pub fn volume(path: &Path) -> Option<Volume> {
     }
     let stat = unsafe { stat.assume_init() };
     let total = stat.f_blocks.checked_mul(u64::from(stat.f_bsize))?;
+    let free = stat.f_bfree.checked_mul(u64::from(stat.f_bsize))?;
     let available = stat.f_bavail.checked_mul(u64::from(stat.f_bsize))?;
-    if stat.f_flags & libc::MNT_LOCAL as u32 == 0 || total == 0 || available > total {
+    if stat.f_flags & libc::MNT_LOCAL as u32 == 0 || total == 0 || free > total || available > free
+    {
         return None;
     }
     let mount = stat.f_mntonname.map(|ch| ch as u8);
@@ -89,7 +96,33 @@ pub fn volume(path: &Path) -> Option<Volume> {
         mount,
         total,
         available,
+        free: Some(free),
+        important: None,
     })
+}
+
+/// Foundation separately estimates what macOS could supply for an important write.
+/// Keep this policy query off scanning, identity checks and historical comparisons.
+#[cfg(target_os = "macos")]
+pub fn live_volume(path: &Path) -> Option<Volume> {
+    use objc2_foundation::{NSNumber, NSURL, NSURLVolumeAvailableCapacityForImportantUsageKey};
+    let mut v = volume(path)?;
+    v.important = objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::from_directory_path(&v.mount)?;
+        let mut value = None;
+        // The documented type for this key is NSNumber. A missing key is valid.
+        unsafe {
+            url.getResourceValue_forKey_error(
+                &mut value,
+                NSURLVolumeAvailableCapacityForImportantUsageKey,
+            )
+        }
+        .ok()?;
+        u64::try_from(value?.downcast_ref::<NSNumber>()?.longLongValue())
+            .ok()
+            .filter(|n| *n <= v.total)
+    });
+    Some(v)
 }
 
 #[cfg(target_os = "macos")]
@@ -308,6 +341,8 @@ mod tests {
                 mount: PathBuf::new(),
                 total: 100 << 30,
                 available,
+                free: Some(available),
+                important: None,
             })],
             ..Snapshot::default()
         }

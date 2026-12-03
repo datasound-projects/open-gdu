@@ -298,34 +298,41 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
         state.clear();
     }
     state.root = Some(root);
-    let capacity = scan
-        .index
-        .roots
-        .iter()
-        .position(|&id| id == root)
-        .and_then(|i| scan.capacity.get(i)?.as_ref());
+    let position = scan.index.roots.iter().position(|&id| id == root);
+    #[cfg(target_os = "macos")]
+    let live = app
+        .capacity
+        .as_ref()
+        .and_then(|monitor| monitor.scan_volume(scan, position?));
+    #[cfg(target_os = "macos")]
+    let capacity = live.as_deref();
+    #[cfg(not(target_os = "macos"))]
+    let capacity = position.and_then(|i| scan.capacity.get(i)?.as_ref());
+    use open_gdu::model::disk_gb;
     if let Some(volume) = capacity {
         let low = app.settings.menu_bar.low_space(volume.available);
         ui.horizontal_wrapped(|ui| {
             ui.label(label(
                 format!(
                     "{} available{}",
-                    size(volume.available),
+                    disk_gb(volume.available),
                     if low { " · Low space" } else { "" }
                 ),
                 if low { AMBER } else { GREEN },
                 16.0,
             ));
             ui.label(format!(
-                "{} occupied of {}",
-                size(volume.total.saturating_sub(volume.available)),
-                size(volume.total)
+                "of {}{}",
+                disk_gb(volume.total),
+                if cfg!(target_os = "macos") {
+                    " · Live"
+                } else {
+                    " · At scan"
+                }
             ));
         })
         .response
-        .on_hover_text(
-            "Capacity is the scan-time volume observation. APFS volumes can share capacity.",
-        );
+        .on_hover_text("Volume capacity can be shared by multiple APFS volumes.");
     } else {
         ui.label("Volume capacity unavailable for this scan scope.");
     }
@@ -563,10 +570,10 @@ fn render_plan(app: &mut App, ui: &mut Ui, scan: &Scan, capacity: Option<(u64, u
             if let Some((available, total)) = capacity {
                 let best = total.saturating_sub(available).min(totals.2);
                 ui.label(format!(
-                    "Available at scan: {} · After reclamation: {} to {}",
-                    size(available),
-                    size(available),
-                    size(available.saturating_add(best))
+                    "Available {} · After reclamation {} to {}",
+                    open_gdu::model::disk_gb(available),
+                    open_gdu::model::disk_gb(available),
+                    open_gdu::model::disk_gb(available.saturating_add(best))
                 ));
             }
             ui.label(

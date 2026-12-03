@@ -1,5 +1,5 @@
 //! Coalesced macOS subtree notifications. Events invalidate an observation;
-//! only a new GDU scan can reconcile storage.
+//! capacity readers can sample the volume without walking the subtree.
 use anyhow::{Context, Result, ensure};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
@@ -13,6 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::SyncSender,
     },
 };
 
@@ -56,6 +57,7 @@ unsafe extern "C" {
 struct Signals {
     changes: AtomicU64,
     root_changed: AtomicBool,
+    wake: Option<SyncSender<()>>,
 }
 
 unsafe extern "C" fn retain(info: *const c_void) -> *const c_void {
@@ -84,9 +86,12 @@ unsafe extern "C" fn events(
     const ROOT_OR_MOUNT_CHANGED: u32 = 0x20 | 0x40 | 0x80;
     if flags.iter().any(|&flag| flag != HISTORY_DONE) {
         state.changes.fetch_add(1, Ordering::Release);
-    }
-    if flags.iter().any(|&flag| flag & ROOT_OR_MOUNT_CHANGED != 0) {
-        state.root_changed.store(true, Ordering::Release);
+        if flags.iter().any(|&flag| flag & ROOT_OR_MOUNT_CHANGED != 0) {
+            state.root_changed.store(true, Ordering::Release);
+        }
+        if let Some(wake) = &state.wake {
+            let _ = wake.try_send(());
+        }
     }
 }
 
@@ -99,13 +104,24 @@ pub struct Watch {
 
 impl Watch {
     pub fn start(roots: &[PathBuf], excluded: &[PathBuf]) -> Result<Self> {
+        Self::listen(roots, excluded, None)
+    }
+
+    pub fn listen(
+        roots: &[PathBuf],
+        excluded: &[PathBuf],
+        wake: Option<SyncSender<()>>,
+    ) -> Result<Self> {
         ensure!(
             !roots.is_empty() && roots.len() <= 64,
             "Watching requires 1–64 local roots"
         );
         let paths = strings(roots)?;
         let exclusions = strings(excluded)?;
-        let state = Arc::new(Signals::default());
+        let state = Arc::new(Signals {
+            wake,
+            ..Signals::default()
+        });
         let mut context = StreamContext {
             version: 0,
             info: Arc::as_ptr(&state).cast_mut().cast(),

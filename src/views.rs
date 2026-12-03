@@ -982,27 +982,34 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
     let root_position = root
         .and_then(|id| index.roots.iter().position(|&root| root == id))
         .unwrap_or(0);
-    let drive = scan
+    #[cfg(target_os = "macos")]
+    let live = app
         .capacity
-        .get(root_position)
-        .and_then(|sample| sample.as_ref())
-        .map(|v| {
-            let mount = if v.mount.as_os_str().is_empty() {
-                scan.roots[root_position].as_path()
-            } else {
-                v.mount.as_path()
-            };
-            (mount, v.total, v.available, "Scan end")
-        })
-        .or_else(|| {
-            let path = scan.roots.get(root_position)?;
-            scan.drives
-                .iter()
-                .filter(|d| platform::beneath(path, &d.mount))
-                .max_by_key(|d| d.mount.components().count())
-                .map(|d| (d.mount.as_path(), d.total, d.free, "Scan start"))
-        });
-    let low_space = drive.is_some_and(|(_, _, free, _)| app.settings.menu_bar.low_space(free));
+        .as_ref()
+        .and_then(|monitor| monitor.scan_volume(scan, root_position));
+    #[cfg(target_os = "macos")]
+    let drive = live
+        .as_ref()
+        .and_then(|v| Some((v.mount.as_path(), v.total, v.available, v.free?, "Live")));
+    #[cfg(not(target_os = "macos"))]
+    let drive = scan.roots.get(root_position).and_then(|path| {
+        scan.drives
+            .iter()
+            .filter(|d| platform::beneath(path, &d.mount))
+            .max_by_key(|d| d.mount.components().count())
+            .map(|d| {
+                (
+                    d.mount.as_path(),
+                    d.total,
+                    d.free,
+                    d.total.saturating_sub(d.used),
+                    "Scan start",
+                )
+            })
+    });
+    let low_space =
+        drive.is_some_and(|(_, _, available, _, _)| app.settings.menu_bar.low_space(available));
+    use open_gdu::model::disk_gb;
     title(ui, "Storage overview");
 
     let scanned = |ui: &mut Ui| {
@@ -1022,52 +1029,80 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
     let used = |ui: &mut Ui| {
         metric(
             ui,
-            "VOLUME USED",
+            "VOLUME OCCUPIED",
             drive.map_or_else(
                 || "—".into(),
-                |(_, total, free, _)| size(total.saturating_sub(free)),
+                |(_, total, _, free, _)| disk_gb(total - free),
             ),
             drive.map_or_else(
                 || "Capacity unavailable".into(),
-                |(_, total, free, _)| {
+                |(_, total, _, free, _)| {
                     format!(
                         "{} of {}",
-                        storage_share(total.saturating_sub(free), total),
-                        size(total)
+                        storage_share(total - free, total),
+                        disk_gb(total)
                     )
                 },
             ),
             if low_space { AMBER } else { WHITE },
-            drive
-                .map(|(_, total, free, _)| total.saturating_sub(free) as f32 / total.max(1) as f32),
+            drive.map(|(_, total, _, free, _)| (total - free) as f32 / total.max(1) as f32),
         )
     };
     let free = |ui: &mut Ui| {
-        metric(
-            ui,
-            if low_space {
-                "VOLUME AVAILABLE · LOW SPACE"
-            } else {
-                "VOLUME AVAILABLE"
-            },
-            drive.map_or_else(|| "—".into(), |(_, _, free, _)| size(free)),
-            drive.map_or_else(
-                || "Capacity unavailable".into(),
-                |(mount, _, _, when)| {
-                    let name = match mount.to_str() {
-                        Some("/System/Volumes/Data") => "macOS Data",
-                        Some("/") if cfg!(target_os = "macos") => "macOS System",
-                        _ => mount
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Scan volume"),
-                    };
-                    format!("{name} · {when}")
+        ui.scope(|ui| {
+            metric(
+                ui,
+                if low_space {
+                    "AVAILABLE NOW · LOW SPACE"
+                } else {
+                    "AVAILABLE NOW"
                 },
-            ),
-            if low_space { AMBER } else { WHITE },
-            None,
-        )
+                drive.map_or_else(|| "—".into(), |(_, _, available, _, _)| disk_gb(available)),
+                drive.map_or_else(
+                    || "Capacity unavailable".into(),
+                    |(mount, _, available, free, when)| {
+                        let name = match mount.to_str() {
+                            Some("/System/Volumes/Data" | "/") if cfg!(target_os = "macos") => {
+                                "Startup disk"
+                            }
+                            _ => mount
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Volume"),
+                        };
+                        if free != available {
+                            format!("{name} · {when} · {} physically free", disk_gb(free))
+                        } else {
+                            format!("{name} · {when}")
+                        }
+                    },
+                ),
+                if low_space { AMBER } else { WHITE },
+                None,
+            )
+        })
+        .response
+        .on_hover_ui(|ui| {
+            if let Some((_, total, available, free, _)) = drive {
+                ui.label(format!(
+                    "{} total · {} physically free",
+                    disk_gb(total),
+                    disk_gb(free)
+                ));
+                ui.label(format!(
+                    "{} available for ordinary writes",
+                    disk_gb(available)
+                ));
+                #[cfg(target_os = "macos")]
+                if let Some(estimate) = live.as_ref().and_then(|v| v.important) {
+                    ui.label(format!(
+                        "{} estimated for important writes",
+                        disk_gb(estimate)
+                    ));
+                    ui.label("This estimate can include reclaimable space. APFS quotas and reserves apply to this volume.");
+                }
+            }
+        });
     };
     let width = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
@@ -4494,7 +4529,7 @@ fn scope_dialog(app: &mut App, ctx: &Context) {
                 for drive in &app.drives {
                     #[cfg(target_os = "macos")]
                     if drive.mount == Path::new("/System/Volumes/Data") { continue; }
-                    let name = format!("{} · {} available", drive.mount.display(), size(drive.free));
+                    let name = format!("{} · {} available", drive.mount.display(), open_gdu::model::disk_gb(drive.free));
                     location_choice(ui, &mut app.scope_draft, &drive.mount, &name);
                 }
                 ui.collapsing("Other folders", |ui| {
@@ -4874,7 +4909,7 @@ fn coverage(app: &mut App, ctx: &Context, scan: &Scan) {
         if !scan.drives.is_empty() { ui.collapsing("Volume capacity and scan selection", |ui| {
             for d in &scan.drives {
                 let label_text = if scan.roots.iter().any(|p| platform::beneath(p, &d.mount)) { "Contains a selected root" } else { "No directly selected root" };
-                ui.label(label(format!("{} · {} free of {} · {label_text}", d.mount.display(), size(d.free), size(d.total)), MUTED, 11.0));
+                ui.label(label(format!("{} · {} free of {} · {label_text}", d.mount.display(), open_gdu::model::disk_gb(d.free), open_gdu::model::disk_gb(d.total)), MUTED, 11.0));
             }
         }); }
         ui.separator();

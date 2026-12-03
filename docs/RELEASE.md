@@ -1,3 +1,11 @@
+## Open-GDU 0.10.6 source release
+
+**Overview → Available now** shows the bytes available for ordinary writes on the selected volume. **Volume occupied** uses the volume’s total minus physically free blocks. Both cards use decimal GB. **Scanned allocation** uses GiB and retains the date and scope of the GDU scan.
+
+Moving a file to Trash normally keeps its blocks on the same volume. Emptying Trash can release them. APFS clones, snapshots and open files can retain blocks after a deletion. Open-GDU reads the resulting capacity from macOS after each completed removal.
+
+APFS volumes can share a container. The selected volume’s public capacity counters honor quotas and reservations. Adding System, Data and sibling capacities would count shared storage multiple times. The details on **Available now** also show Foundation’s estimate for important writes. macOS can reclaim space under that policy. System Settings refreshes its own estimates on a separate schedule. Apple documents allocation policies, shared space and snapshot retention. [Volume capacity](https://developer.apple.com/documentation/foundation/checking-volume-storage-capacity) · [APFS volumes](https://support.apple.com/guide/disk-utility/dskua9e6a110/mac) · [Local snapshots](https://support.apple.com/en-us/102154)
+
 ## Open-GDU 0.10.5 source release
 
 Use **Preferences → Permissions and AI connection → Recheck access** at any time. macOS controls Full Disk Access. Open-GDU remembers the last conclusive check and checks again when you return from System Settings. Multi-location scans report inaccessible roots in **Scan coverage** and retain results from readable roots. The assistant restores its saved connection silently when Keychain allows access. A locally rebuilt app can require renewed approval in System Settings or a new browser sign-in.

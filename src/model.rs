@@ -902,6 +902,16 @@ pub fn signed_size(delta: i128) -> String {
     )
 }
 
+/// macOS displays volume capacity in hundredths of a decimal GB.
+pub fn hundredths_gb(bytes: u64) -> u64 {
+    bytes / 10_000_000 + u64::from(bytes % 10_000_000 >= 5_000_000)
+}
+
+pub fn disk_gb(bytes: u64) -> String {
+    let n = hundredths_gb(bytes);
+    format!("{}.{:02} GB", n / 100, n % 100)
+}
+
 pub fn size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];

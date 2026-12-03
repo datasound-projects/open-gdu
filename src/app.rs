@@ -365,6 +365,8 @@ pub enum LargestSort {
 }
 
 pub struct App {
+    #[cfg(target_os = "macos")]
+    pub capacity: Option<crate::live_capacity::Monitor>,
     pub view: View,
     navigation: Navigation,
     removal_target: Option<(View, Id)>,
@@ -508,6 +510,8 @@ impl App {
             waiting_for_capture: false,
             close_after_capture: true,
             scan: None,
+            #[cfg(target_os = "macos")]
+            capacity: None,
             roots,
             system_scope: false,
             initial_scan_view: start.then_some(view),
@@ -2865,6 +2869,12 @@ impl App {
             .filter(|item| item.verified)
             .map(|item| open_gdu::platform::volume_alias(&item.path))
             .collect();
+        #[cfg(target_os = "macos")]
+        if (changed || count > 0)
+            && let Some(capacity) = &self.capacity
+        {
+            capacity.refresh();
+        }
         let cleared: Vec<_> = self
             .cleanup_review
             .basket
@@ -2910,8 +2920,7 @@ impl App {
         if changed && let Some(scan) = &self.scan {
             let (_, verified) = self.pending_impact.get_or_insert_with(|| (scan.clone(), 0));
             *verified += count;
-            self.status =
-                format!("{count} removals verified · Storage totals are from the last scan");
+            self.status = format!("{count} removals verified · File sizes are from the last scan");
             self.clear_visible_selection();
             self.cleanup_review.preview = None;
             self.cleanup_review.finding = None;
@@ -3133,6 +3142,9 @@ impl eframe::App for App {
             if self.setup_pending {
                 return;
             }
+            self.capacity
+                .get_or_insert_with(|| crate::live_capacity::Monitor::new(ctx))
+                .focus(ctx.input(|i| i.viewport().focused == Some(true)));
             if start_scan {
                 self.start_scan_now(ctx, true);
             }
@@ -4060,3 +4072,7 @@ pub(crate) mod navigation_tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "live_capacity_tests.rs"]
+mod live_capacity_tests;

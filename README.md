@@ -14,18 +14,20 @@ Scanning works locally. The optional AI assistant asks before sharing scan evide
 
 ![Explore showing file sizes over the past year in the same sample workspace](docs/screenshots/space-age.png)
 
+Overview shows live volume capacity in decimal GB. File sizes and charts describe the most recent scan. Hover over **Available now** to see how much space macOS can use or reclaim.
+
 ## Run on macOS
 
-**Open-GDU 0.10.5 · macOS 13 or later · Apple Silicon and Intel**
+**Open-GDU 0.10.6 · macOS 13 or later · Apple Silicon and Intel**
 
 Quit Open-GDU if it’s running. Press **Command–Space**, type **Terminal**, and press **Return**. Paste these two lines together. The first downloads the release ZIP into a fresh folder. The second builds and installs the app.
 
 ```sh
-cd "$(mktemp -d)" && curl -fLO https://github.com/datasound-projects/open-gdu/releases/download/v0.10.5/Open-GDU.zip
-unzip -q Open-GDU.zip && bash open-gdu-0.10.5/install.sh
+cd "$(mktemp -d)" && curl -fLO https://github.com/datasound-projects/open-gdu/releases/download/v0.10.6/Open-GDU.zip
+unzip -q Open-GDU.zip && bash open-gdu-0.10.6/install.sh
 ```
 
-If you prefer Finder, [download the same ZIP](https://github.com/datasound-projects/open-gdu/releases/download/v0.10.5/Open-GDU.zip) and double-click it in Downloads. Then run `bash ~/Downloads/open-gdu-0.10.5/install.sh` in Terminal.
+If you prefer Finder, [download the same ZIP](https://github.com/datasound-projects/open-gdu/releases/download/v0.10.6/Open-GDU.zip) and double-click it in Downloads. Then run `bash ~/Downloads/open-gdu-0.10.6/install.sh` in Terminal.
 
 Keep Terminal open and stay online during the first build. The installer sets up Rust and Go as needed. If macOS asks for **Command Line Tools**, click **Install**, wait for it to finish, then run the installer again. When Terminal says **Installed**, open **open-gdu** in **Applications**. If your account can’t write to the system Applications folder, a new installation goes into your home Applications folder.
 
