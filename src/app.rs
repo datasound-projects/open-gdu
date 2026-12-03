@@ -2657,7 +2657,8 @@ impl App {
                     Ok(settings)
                         if settings != self.saved_settings || self.settings_error.is_some() =>
                     {
-                        reload_basket |= !self.saved_settings.retention.remember_cleanup_queue;
+                        reload_basket |= self.settings_error.is_some()
+                            || !self.saved_settings.retention.remember_cleanup_queue;
                         self.close_finder_review();
                         self.cleanup_review.staging = None;
                         self.cleanup_review.preview = None;
@@ -4049,7 +4050,7 @@ pub(crate) mod navigation_tests {
         app.collect(&ctx);
         assert!(app.settings_error.is_some() && app.cleanup_review.dirty);
         assert_eq!(history::read_basket().unwrap().len(), 2);
-        std::fs::write(settings_file, original).unwrap();
+        std::fs::write(&settings_file, &original).unwrap();
         observe(&mut app, &|app| {
             app.settings_error.is_none()
                 && !app.cleanup_review.dirty
@@ -4058,6 +4059,15 @@ pub(crate) mod navigation_tests {
         let saved = history::read_basket().unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].path, keep);
+        drop(app);
+        std::fs::write(&settings_file, b"broken at startup").unwrap();
+        let mut reopened = App::new(&ctx, vec![], View::Overview, None);
+        observe(&mut reopened, &|app| app.history_loaded);
+        assert!(reopened.settings_error.is_some() && reopened.cleanup_review.basket.is_empty());
+        std::fs::write(settings_file, original).unwrap();
+        observe(&mut reopened, &|app| {
+            app.settings_error.is_none() && app.cleanup_review.basket.get(&keep).is_some()
+        });
     }
 
     #[test]
