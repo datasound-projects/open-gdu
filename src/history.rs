@@ -168,18 +168,32 @@ fn save_settings_in(dir: &Path, previous: &Settings, updated: &Settings) -> Resu
 }
 
 pub fn read_bounded<T: serde::de::DeserializeOwned + Default>(name: &str, max_bytes: usize) -> T {
+    data_dir()
+        .and_then(|dir| read_bounded_at(&dir.join(name), max_bytes))
+        .unwrap_or_default()
+}
+
+fn read_bounded_at<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<T> {
     use std::io::Read;
-    let read = || -> Result<T> {
-        let file = open_state_file(&data_dir()?.join(name), false)?;
-        let mut bytes = Vec::new();
-        file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= max_bytes,
-            "Application state exceeds its size limit"
-        );
-        Ok(serde_json::from_slice(&bytes)?)
+    let file = match open_state_file(path, false) {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(T::default());
+        }
+        other => other?,
     };
-    read().unwrap_or_default()
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= max_bytes,
+        "Application state exceeds its size limit"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub(crate) fn open_state_file(path: &Path, append: bool) -> Result<File> {
@@ -237,6 +251,69 @@ const JOURNAL_RECORD_LIMIT: u64 = 64 << 10;
 pub const QUEUE_LIMIT_BYTES: usize = 12 << 20;
 const JOURNAL_NAME: &str = "operation-journal.jsonl";
 pub const BASKET_FILE: &str = "cleanup-basket.json";
+pub const BASKET_LIMIT: usize = 10_000;
+
+pub fn read_basket() -> Result<Vec<crate::operations::Target>> {
+    read_bounded_at(&data_dir()?.join(BASKET_FILE), QUEUE_LIMIT_BYTES)
+        .context("Could not read the saved cleanup basket")
+}
+
+pub type BasketEdits = HashMap<PathBuf, Option<crate::operations::Target>>;
+
+/// Keep concurrent edits to unrelated bookmarks inside the same locked transaction.
+pub fn update_basket(
+    edits: &BasketEdits,
+    remember: bool,
+) -> Result<Option<Vec<crate::operations::Target>>> {
+    update_basket_in(&data_dir()?, edits, remember)
+}
+
+fn update_basket_in(
+    dir: &Path,
+    edits: &BasketEdits,
+    remember: bool,
+) -> Result<Option<Vec<crate::operations::Target>>> {
+    let _lock = storage_lock(dir, "basket.lock")?;
+    let path = dir.join(BASKET_FILE);
+    if !read_settings_at(&dir.join("settings.json"))?
+        .retention
+        .remember_cleanup_queue
+    {
+        remove_state_file(&path)?;
+        return Ok(None);
+    }
+    if !remember {
+        return Ok(None);
+    }
+    let stored: Vec<crate::operations::Target> = read_bounded_at(&path, QUEUE_LIMIT_BYTES)
+        .context("Could not update the saved cleanup basket")?;
+    if edits.is_empty() {
+        return Ok(Some(stored));
+    }
+    let mut entries: BTreeMap<_, _> = stored
+        .into_iter()
+        .map(|item| (item.path.clone(), item))
+        .collect();
+    for (path, change) in edits {
+        if let Some(item) = change {
+            ensure!(&item.path == path, "Cleanup bookmark path mismatch");
+            let mut item = item.clone();
+            if let Some(previous) = entries.get(path) {
+                item.merge_evidence(previous);
+            }
+            entries.insert(path.clone(), item);
+        } else {
+            entries.remove(path);
+        }
+    }
+    ensure!(
+        entries.len() <= BASKET_LIMIT,
+        "Saved cleanup basket is full"
+    );
+    let entries: Vec<_> = entries.into_values().collect();
+    write_limited(&path, &entries, QUEUE_LIMIT_BYTES as u64)?;
+    Ok(Some(entries))
+}
 
 pub fn save_basket(entries: &[crate::operations::Target], remember: bool) -> Result<()> {
     let dir = data_dir()?;
@@ -1515,6 +1592,52 @@ impl Impact {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basket_writers_preserve_unrelated_changes_and_report_unreadable_state() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().canonicalize().unwrap();
+        assert!(
+            update_basket_in(&dir, &BasketEdits::new(), true)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!dir.join(BASKET_FILE).exists());
+        let bookmark = |name| {
+            let path = dir.join(name);
+            (
+                path.clone(),
+                Some(crate::operations::Target::bookmark(
+                    path,
+                    123,
+                    false,
+                    "Fixture".into(),
+                )),
+            )
+        };
+        let add_a = BasketEdits::from([bookmark("a")]);
+        let add_b = BasketEdits::from([bookmark("b")]);
+        std::thread::scope(|s| {
+            let one = s.spawn(|| update_basket_in(&dir, &add_a, true));
+            let two = s.spawn(|| update_basket_in(&dir, &add_b, true));
+            one.join().unwrap().unwrap();
+            two.join().unwrap().unwrap();
+        });
+        let remove_a = BasketEdits::from([(dir.join("a"), None)]);
+        let saved = update_basket_in(&dir, &remove_a, true).unwrap().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].path, dir.join("b"));
+        let file = dir.join(BASKET_FILE);
+        fs::write(&file, b"incomplete JSON").unwrap();
+        assert!(update_basket_in(&dir, &add_a, true).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"incomplete JSON");
+        let mut settings = Settings::default();
+        settings.retention.remember_cleanup_queue = false;
+        save_settings_in(&dir, &Settings::default(), &settings).unwrap();
+        assert!(update_basket_in(&dir, &add_b, true).unwrap().is_none());
+        assert!(!file.exists());
+    }
 
     #[test]
     fn interrupted_pending_snapshots_do_not_count_or_touch_committed_history() {

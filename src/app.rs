@@ -241,7 +241,7 @@ pub struct InspectionUi {
 struct LocalHistory {
     snapshots: Vec<Snapshot>,
     outcomes: Result<Vec<Outcome>, String>,
-    basket: Option<selection::Basket>,
+    basket: Option<Result<selection::Basket, String>>,
     maintenance_error: Option<String>,
 }
 
@@ -313,9 +313,24 @@ pub struct CleanupReview {
     pub journal_days: i64,
     staging: Option<Job<StagedTargets>>,
     dirty: bool,
-    saving: Option<Job<()>>,
+    edits: history::BasketEdits,
+    saving: Option<BasketSave>,
+    pub save_error: Option<String>,
     pub finding: Option<Job<(Vec<Id>, String)>>,
     pub preview: Option<PresetPreview>,
+}
+
+struct BasketSave {
+    edits: Arc<history::BasketEdits>,
+    job: Job<Option<Vec<Target>>>,
+}
+
+impl CleanupReview {
+    fn restore_unsaved_edits(&mut self, edits: Arc<history::BasketEdits>) {
+        for (path, edit) in Arc::unwrap_or_clone(edits) {
+            self.edits.entry(path).or_insert(edit);
+        }
+    }
 }
 
 struct StagedTargets {
@@ -693,13 +708,9 @@ impl App {
                 .and_then(|()| history::operations())
                 .map_err(message);
             let basket = remember.then(|| {
-                let entries: Vec<Target> =
-                    history::read_bounded(history::BASKET_FILE, history::QUEUE_LIMIT_BYTES);
-                let mut basket = selection::Basket::default();
-                for entry in entries.into_iter().take(selection::BASKET_LIMIT) {
-                    basket.insert(entry);
-                }
-                basket
+                history::read_basket()
+                    .map(selection::Basket::from_entries)
+                    .map_err(message)
             });
             Ok(LocalHistory {
                 snapshots: history::list(),
@@ -2197,14 +2208,28 @@ impl App {
     pub fn remove_from_basket(&mut self, path: &std::path::Path) {
         self.cleanup_review.selection_summary = None;
         self.cleanup_review.checked.remove(path);
-        self.cleanup_review.dirty |= self.cleanup_review.basket.remove(path);
+        if self.cleanup_review.basket.remove(path) {
+            self.cleanup_review.edits.insert(path.to_owned(), None);
+            self.cleanup_review.dirty = true;
+        }
     }
 
     pub fn empty_basket(&mut self) {
         self.cancel_cleanup_validation();
+        self.cleanup_review.edits.extend(
+            self.cleanup_review
+                .basket
+                .entries()
+                .iter()
+                .map(|item| (item.path.clone(), None)),
+        );
         self.cleanup_review.basket.clear();
         self.cleanup_review.selection_summary = None;
         self.cleanup_review.checked.clear();
+        self.cleanup_review.dirty = true;
+    }
+
+    pub fn retry_basket_save(&mut self) {
         self.cleanup_review.dirty = true;
     }
 
@@ -2249,6 +2274,7 @@ impl App {
             "Finding review candidates",
             move |cancel, _| {
                 let index = &scan.index;
+                let observed_at = open_gdu::model::now();
                 let mut picks = Vec::new();
                 for id in index.ids() {
                     if id % 2048 == 0 && cancel.load(Ordering::Relaxed) {
@@ -2262,7 +2288,7 @@ impl App {
                     if picks.len() == 25 && picks.last().is_some_and(|&(_, n)| n >= bytes) {
                         continue;
                     }
-                    if !open_gdu::analytics::opportunity(index, id, preset)
+                    if !open_gdu::analytics::opportunity_at(index, id, preset, observed_at)
                         || operations::restriction(&scan, id, &settings).is_err()
                     {
                         continue;
@@ -2286,9 +2312,22 @@ impl App {
         self.cleanup_review.preview = None;
         match history::save_settings(&self.saved_settings, &self.settings) {
             Ok(()) => {
+                if self.saved_settings.retention.remember_cleanup_queue
+                    != self.settings.retention.remember_cleanup_queue
+                {
+                    if self.settings.retention.remember_cleanup_queue {
+                        self.cleanup_review.edits.extend(
+                            self.cleanup_review
+                                .basket
+                                .entries()
+                                .iter()
+                                .map(|item| (item.path.clone(), Some(item.clone()))),
+                        );
+                    }
+                    self.cleanup_review.dirty = true;
+                }
                 self.saved_settings.clone_from(&self.settings);
                 self.status = "Preferences saved".into();
-                self.cleanup_review.dirty = true;
             }
             Err(error) => {
                 let message = format!(
@@ -2481,13 +2520,17 @@ impl App {
                     if let Some(error) = saved.maintenance_error {
                         self.status = error;
                     }
-                    if let Some(basket) = saved.basket
-                        && !self.cleanup_review.dirty
-                        && self.cleanup_review.basket.is_empty()
-                    {
-                        self.cleanup_review.selection_summary = None;
-                        self.cleanup_review.sorted_basket = None;
-                        self.cleanup_review.basket = basket;
+                    match saved.basket {
+                        Some(Ok(basket))
+                            if !self.cleanup_review.dirty
+                                && self.cleanup_review.basket.is_empty() =>
+                        {
+                            self.cleanup_review.selection_summary = None;
+                            self.cleanup_review.sorted_basket = None;
+                            self.cleanup_review.basket = basket;
+                        }
+                        Some(Err(error)) => self.cleanup_review.save_error = Some(error),
+                        _ => (),
                     }
                     self.snapshots = saved.snapshots;
                     if let Some(plot) = &mut self.age_plot {
@@ -2864,10 +2907,15 @@ impl App {
                 Ok(mut staged) if !cancelled && (self.results_current() || self.scan.is_none()) => {
                     self.cleanup_review.selection_summary = None;
                     for target in staged.entries {
-                        self.cleanup_review.checked.remove(&target.path);
+                        let path = target.path.clone();
+                        self.cleanup_review.checked.remove(&path);
                         if !self.cleanup_review.basket.insert(target) {
                             staged.skipped += 1;
                         } else {
+                            self.cleanup_review.edits.insert(
+                                path.clone(),
+                                self.cleanup_review.basket.get(&path).cloned(),
+                            );
                             self.cleanup_review.dirty = true;
                         }
                     }
@@ -2887,10 +2935,37 @@ impl App {
                 Err(error) => self.status = error,
             }
         }
-        if let Some(result) = self.cleanup_review.saving.as_mut().and_then(Job::poll) {
-            self.cleanup_review.saving = None;
-            if let Err(error) = result {
-                self.status = error;
+        if let Some(result) = self
+            .cleanup_review
+            .saving
+            .as_mut()
+            .and_then(|save| save.job.poll())
+        {
+            let save = self
+                .cleanup_review
+                .saving
+                .take()
+                .expect("completed basket save");
+            match result {
+                Ok(entries) => {
+                    self.cleanup_review.save_error = None;
+                    if let Some(entries) = entries
+                        && !self.cleanup_review.dirty
+                        && self.settings.retention.remember_cleanup_queue
+                    {
+                        let basket = selection::Basket::from_entries(entries);
+                        self.cleanup_review
+                            .checked
+                            .retain(|path| basket.get(path).is_some());
+                        self.cleanup_review.basket = basket;
+                        self.cleanup_review.sorted_basket = None;
+                        self.cleanup_review.selection_summary = None;
+                    }
+                }
+                Err(error) => {
+                    self.cleanup_review.restore_unsaved_edits(save.edits);
+                    self.cleanup_review.save_error = Some(error);
+                }
             }
         }
         if self.cleanup_review.dirty
@@ -2901,11 +2976,12 @@ impl App {
         {
             self.cleanup_review.dirty = false;
             let remember = self.settings.retention.remember_cleanup_queue;
-            let entries = self.cleanup_review.basket.entries().to_vec();
-            self.cleanup_review.saving =
-                Some(Job::spawn(ctx, "Saving cleanup basket", move |_, _| {
-                    history::save_basket(&entries, remember).map_err(message)
-                }));
+            let edits = Arc::new(std::mem::take(&mut self.cleanup_review.edits));
+            let batch = edits.clone();
+            let job = Job::spawn(ctx, "Saving cleanup basket", move |_, _| {
+                history::update_basket(&batch, remember).map_err(message)
+            });
+            self.cleanup_review.saving = Some(BasketSave { edits, job });
         }
         if let Some(result) = self.privacy_job.as_mut().and_then(Job::poll) {
             self.privacy_job = None;
@@ -2916,6 +2992,8 @@ impl App {
                         self.cleanup_review.selection_summary = None;
                         self.cleanup_review.checked.clear();
                         self.cleanup_review.dirty = false;
+                        self.cleanup_review.edits.clear();
+                        self.cleanup_review.save_error = None;
                     } else if kind == history::StoredData::Journal {
                         self.impact = None;
                         self.finder_outcomes.clear();
@@ -3461,13 +3539,16 @@ impl eframe::App for App {
 
     #[cfg(target_os = "macos")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let mut retry_save = self.cleanup_review.dirty;
+        let mut retry_save = self.cleanup_review.dirty
+            || !self.cleanup_review.edits.is_empty()
+            || self.cleanup_review.save_error.is_some();
         let mut prior_finished = true;
-        if let Some(job) = &self.cleanup_review.saving {
-            match job.wait_until(Instant::now() + Duration::from_secs(3)) {
-                Some(Ok(())) => (),
+        if let Some(save) = self.cleanup_review.saving.take() {
+            match save.job.wait_until(Instant::now() + Duration::from_secs(3)) {
+                Some(Ok(_)) => (),
                 Some(Err(error)) => {
                     eprintln!("Saving cleanup basket: {error}");
+                    self.cleanup_review.restore_unsaved_edits(save.edits);
                     retry_save = true;
                 }
                 None => prior_finished = false,
@@ -3478,8 +3559,8 @@ impl eframe::App for App {
             && self.history_loaded
             && self.privacy_job.is_none()
             && self.settings_error.is_none()
-            && let Err(error) = history::save_basket(
-                self.cleanup_review.basket.entries(),
+            && let Err(error) = history::update_basket(
+                &self.cleanup_review.edits,
                 self.settings.retention.remember_cleanup_queue,
             )
         {

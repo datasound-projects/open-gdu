@@ -419,7 +419,7 @@ Rust crate linebender_resource_handle 0.1.1 — LICENSE-APACHE
 Rust crate miniz_oxide 0.8.9 — LICENSE-APACHE.md
 Rust crate miniz_oxide 0.9.1 — LICENSE-APACHE.md
 Rust crate num-conv 0.2.2 — LICENSE-Apache
-Rust crate pin-project-lite 0.2.18 — LICENSE-APACHE
+Rust crate pin-project-lite 0.2.19 — LICENSE-APACHE
 Rust crate raw-window-handle 0.6.2 — LICENSE-APACHE.md
 Rust crate time 0.3.55 — LICENSE-Apache
 Rust crate time-core 0.1.9 — LICENSE-Apache
@@ -5410,7 +5410,7 @@ Rust crate fastrand 2.5.0 — LICENSE-MIT
 Rust crate glow 0.17.0 — LICENSE-MIT
 Rust crate itoa 1.0.19 — LICENSE-MIT
 Rust crate once_cell 1.21.4 — LICENSE-MIT
-Rust crate pin-project-lite 0.2.18 — LICENSE-MIT
+Rust crate pin-project-lite 0.2.19 — LICENSE-MIT
 Rust crate proc-macro2 1.0.107 — LICENSE-MIT
 Rust crate quote 1.0.47 — LICENSE-MIT
 Rust crate rustix 1.1.6 — LICENSE-MIT

@@ -1,3 +1,7 @@
+## Open-GDU 0.11.1 source release
+
+Use the [macOS installation instructions](../README.md#run-on-macos) to build the tagged source on Apple Silicon or Intel. The ZIP includes the installer. Existing installations keep their settings and saved scans. See the [changelog](../CHANGELOG.md) for the cleanup, navigation and reliability fixes.
+
 ## Open-GDU 0.11.0 source release
 
 The installation ZIP includes the app source and installer for Apple Silicon and Intel. Follow the two Terminal commands in the [README](../README.md#run-on-macos). Existing settings, saved scans and the cleanup basket use the same local data format.

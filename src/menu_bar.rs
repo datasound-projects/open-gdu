@@ -101,11 +101,12 @@ struct CapacityUpdate {
 fn update_capacity(
     sample: Option<Sample>,
     mut history: Vec<Sample>,
+    retry_write: bool,
     save: impl FnOnce(&[Sample]) -> anyhow::Result<()>,
 ) -> CapacityUpdate {
     let history_write_failed = sample
         .as_ref()
-        .filter(|sample| record(&mut history, sample))
+        .filter(|sample| record(&mut history, sample) || retry_write)
         .map(|_| save(&history).is_err());
     CapacityUpdate {
         sample,
@@ -410,6 +411,7 @@ impl Monitor {
                 .filter(|(at, _)| now().abs_diff(*at) <= SAMPLE_INTERVAL.as_secs())
                 .map(|(at, volume)| Sample::from_volume(at, &volume));
             let previous = std::mem::take(&mut self.history);
+            let retry_write = self.history_write_failed;
             let lease = self.lease.clone().expect("attached monitor holds a lease");
             self.job = Some(Job::spawn(
                 ctx,
@@ -424,6 +426,7 @@ impl Monitor {
                     Ok(update_capacity(
                         shared.or_else(Sample::current),
                         samples,
+                        retry_write,
                         |samples| {
                             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                 return Ok(());
@@ -617,13 +620,22 @@ mod tests {
     #[test]
     fn history_write_failure_keeps_live_capacity_and_in_memory_history() {
         let noon = DAY * 3;
-        let update = update_capacity(Some(sample(noon, 22)), vec![sample(noon - DAY, 42)], |_| {
-            anyhow::bail!("synthetic persistence failure")
-        });
+        let update = update_capacity(
+            Some(sample(noon, 22)),
+            vec![sample(noon - DAY, 42)],
+            false,
+            |_| anyhow::bail!("synthetic persistence failure"),
+        );
         let current = update.sample.unwrap();
         assert_eq!(current.available, 22);
         assert_eq!(update.history_write_failed, Some(true));
         assert_eq!(day_change(&update.history, &current), Some(-20));
+        let retry = update_capacity(Some(sample(noon + 60, 21)), update.history, true, |rows| {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].available, 22);
+            Ok(())
+        });
+        assert_eq!(retry.history_write_failed, Some(false));
     }
 
     #[test]

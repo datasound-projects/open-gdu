@@ -1,5 +1,7 @@
+#[cfg(target_os = "macos")]
+use crate::app::{Job, message};
 use crate::{
-    app::{App, Job, label, message},
+    app::{App, label},
     charts::{EDGE, GREEN, MUTED, SILVER, WHITE},
     visual::{dialog, full_card, line, notice},
 };

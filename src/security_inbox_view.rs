@@ -322,20 +322,19 @@ impl InboxUi {
                     .char_limit(128),
             );
             ui.menu_button("Filter and sort", |ui| {
-                egui::ComboBox::from_id_salt("inbox-category")
-                    .selected_text(self.category.map_or("All categories", Category::label))
-                    .show_ui(ui, |ui| {
+                ui.menu_button(
+                    self.category.map_or("All categories", Category::label),
+                    |ui| {
                         ui.selectable_value(&mut self.category, None, "All categories");
                         for cat in Category::ALL {
                             ui.selectable_value(&mut self.category, Some(cat), cat.label());
                         }
-                    });
-                egui::ComboBox::from_id_salt("inbox-severity")
-                    .selected_text(
-                        self.severity
-                            .map_or("All severities", inbox::severity_label),
-                    )
-                    .show_ui(ui, |ui| {
+                    },
+                );
+                ui.menu_button(
+                    self.severity
+                        .map_or("All severities", inbox::severity_label),
+                    |ui| {
                         ui.selectable_value(&mut self.severity, None, "All severities");
                         for sev in [
                             Severity::Informational,
@@ -349,7 +348,8 @@ impl InboxUi {
                                 inbox::severity_label(sev),
                             );
                         }
-                    });
+                    },
+                );
                 ui.checkbox(&mut self.oldest, "Oldest observations first");
             });
         });

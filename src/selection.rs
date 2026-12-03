@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-pub const BASKET_LIMIT: usize = 10_000;
+pub use open_gdu::history::BASKET_LIMIT;
 
 #[derive(Default)]
 pub struct Basket {
@@ -28,6 +28,13 @@ pub struct BasketTotals {
 }
 
 impl Basket {
+    pub fn from_entries(entries: Vec<Target>) -> Self {
+        let mut basket = Self::default();
+        for item in entries.into_iter().take(BASKET_LIMIT) {
+            basket.insert(item);
+        }
+        basket
+    }
     pub fn entries(&self) -> &[Target] {
         &self.entries
     }
@@ -49,22 +56,25 @@ impl Basket {
                 std::cmp::Reverse(item.bytes),
             )
         });
-        let mut outer: Option<&Path> = None;
+        let mut selected_root: Option<&Path> = None;
+        let mut measured_root: Option<&Path> = None;
         let mut result = BasketTotals::default();
         for item in items {
             let path = open_gdu::platform::volume_alias(&item.path);
-            if outer.is_some_and(|parent| path.starts_with(parent)) {
+            if selected_root.is_some_and(|parent| path.starts_with(parent)) {
                 result.covered += 1;
-            } else if item.size_unknown {
-                result.unmeasured += 1;
             } else {
+                selected_root = Some(path);
+                result.unmeasured += usize::from(item.size_unknown);
+            }
+            if !item.size_unknown && !measured_root.is_some_and(|parent| path.starts_with(parent)) {
                 result.bytes = result.bytes.saturating_add(item.bytes);
-                outer = Some(path);
+                measured_root = Some(path);
             }
         }
         result
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn bytes(&self) -> u64 {
         self.totals(self.paths.keys()).bytes
     }
@@ -227,13 +237,15 @@ mod tests {
             ("model/weights", 80, false),
             ("models", 30, false),
             ("unknown", 0, true),
+            ("unknown/subfolder", 24, false),
+            ("unknown/subfolder/file", 24, false),
         ] {
             let mut item = Target::bookmark(base.join(name), bytes, false, "Fixture".into());
             item.size_unknown = missing;
             basket.insert(item);
         }
         let all = basket.totals(basket.paths.keys());
-        assert_eq!((all.bytes, all.covered, all.unmeasured), (130, 1, 1));
+        assert_eq!((all.bytes, all.covered, all.unmeasured), (154, 3, 1));
         let child = base.join("model/weights");
         assert_eq!(basket.totals([&child]).bytes, 80);
     }

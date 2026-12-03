@@ -1967,22 +1967,18 @@ fn file_tools(app: &mut App, ui: &mut Ui, index: &Index) {
     }
 }
 
-pub(crate) fn table_group_picker(ui: &mut Ui, grouping: &mut GroupBy) {
-    egui::ComboBox::from_id_salt("explore-group")
-        .selected_text(grouping.label())
-        .show_ui(ui, |ui| {
-            for group in [
-                GroupBy::None,
-                GroupBy::Category,
-                GroupBy::Location,
-                GroupBy::Size,
-                GroupBy::Day,
-                GroupBy::Month,
-                GroupBy::Year,
-            ] {
-                ui.selectable_value(grouping, group, group.label());
-            }
-        });
+pub(crate) fn table_groups(ui: &mut Ui, grouping: &mut GroupBy) {
+    for group in [
+        GroupBy::None,
+        GroupBy::Category,
+        GroupBy::Location,
+        GroupBy::Size,
+        GroupBy::Day,
+        GroupBy::Month,
+        GroupBy::Year,
+    ] {
+        ui.selectable_value(grouping, group, group.label());
+    }
 }
 
 fn explore_filters(app: &mut App, ui: &mut Ui, index: &Index) {
@@ -2095,7 +2091,9 @@ fn explore_filters(app: &mut App, ui: &mut Ui, index: &Index) {
             ui.label("Then sort by");
             sort_picker(ui, "explore-second-sort", &mut f.second);
             if app.view == View::Explore {
-                table_group_picker(ui, &mut f.group);
+                egui::ComboBox::from_id_salt("explore-group")
+                    .selected_text(f.group.label())
+                    .show_ui(ui, |ui| table_groups(ui, &mut f.group));
             }
             ui.label("Age in days");
             ui.add(egui::DragValue::new(&mut f.min_days).prefix("Min ").range(0..=u64::MAX));
@@ -2136,17 +2134,7 @@ fn kind_picker(ui: &mut Ui, salt: &str, value: &mut u8) {
 }
 
 fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id>) {
-    table_body(app, ui, index, age, reveal, ui.available_width());
-}
-
-fn table_body(
-    app: &mut App,
-    ui: &mut Ui,
-    index: &Index,
-    age: bool,
-    reveal: Option<Id>,
-    total: f32,
-) {
+    let total = ui.available_width();
     let mut action = None;
     let mut click = None;
     let mut sort_change = None;
@@ -3671,9 +3659,9 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
                 .selected
                 .totals(index, &std::sync::atomic::AtomicBool::new(false));
             ui.weak(format!(
-                "{} selected allocation · {} nested selections",
+                "{} selected allocation · {}",
                 size(totals.upper_bound),
-                totals.overlapping
+                counted(totals.overlapping, "nested selection", "nested selections")
             ));
         }
         for &id in suggestions {
@@ -3861,6 +3849,15 @@ fn past_actions(app: &mut App, ui: &mut Ui) {
 }
 
 fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
+    if let Some(error) = &app.cleanup_review.save_error {
+        ui.colored_label(AMBER, error);
+        if ui.button("Retry basket storage").clicked() {
+            app.retry_basket_save();
+        }
+        if app.cleanup_review.basket.is_empty() {
+            return;
+        }
+    }
     if let Some(label) = app.cleanup_job_label() {
         progress(ui, label);
         if ui.button("Cancel validation").clicked() {
@@ -4148,8 +4145,8 @@ fn selection_window(app: &mut App, ctx: &Context, index: &Index) {
                 let mut allocation = format!("Up to {} allocated", size(totals.upper_bound));
                 if totals.overlapping != 0 {
                     allocation.push_str(&format!(
-                        " · {} nested selections counted once",
-                        commas(totals.overlapping)
+                        " · {} counted once",
+                        counted(totals.overlapping, "nested selection", "nested selections")
                     ));
                 }
                 ui.label(label(allocation, SILVER, 11.0));
@@ -4670,7 +4667,12 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
                     n => { ui.label(label(format!("Review the {} other selected paths separately.", commas(n)), WHITE, 11.0)); },
                 }
                 if batch.overlapping != 0 {
-                    ui.label(label(format!("{} nested selections are included with their parent.", commas(batch.overlapping)), MUTED, 11.0));
+                    let included = if batch.overlapping == 1 {
+                        "1 nested selection included with its parent.".into()
+                    } else {
+                        format!("{} nested selections included with their parents.", commas(batch.overlapping))
+                    };
+                    ui.label(label(included, MUTED, 11.0));
                 }
                 if batch.items.iter().any(|item| item.shared) {
                     ui.label(label("Shared storage was detected. Removing these items may recover less than their allocation.", AMBER, 11.0));

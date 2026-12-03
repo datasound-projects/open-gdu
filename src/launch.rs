@@ -424,6 +424,27 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_basket_offers_recovery_before_showing_an_empty_state() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![], View::Cleanup, None);
+        app.setup_pending = false;
+        app.history_ready(&ctx);
+        crate::app::navigation_tests::wait(&mut app, &ctx, 1100.0, App::stored_data_idle);
+        app.first_scan = false;
+        app.cleanup_page = 1;
+        app.cleanup_review.basket = Default::default();
+        app.cleanup_review.save_error = Some("Could not read the saved cleanup basket".into());
+        let size = Vec2::new(1100.0, 800.0);
+        let _ = render(&mut app, &ctx, size, vec![]);
+        let frame = render(&mut app, &ctx, size, vec![]);
+        assert!(text_rect(&frame, "Retry basket storage").is_some());
+        assert!(text_rect(&frame, "Your review basket is empty").is_none());
+        app.cleanup_review.save_error = None;
+        let frame = render(&mut app, &ctx, size, vec![]);
+        assert!(text_rect(&frame, "Your review basket is empty").is_some());
+    }
+
+    #[test]
     fn verified_access_keeps_settings_and_manual_recheck_available() {
         use open_gdu::scan_access::{Access, Report};
         let ctx = Context::default();

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.1
+
+- Separate windows now merge cleanup basket edits. If the saved basket cannot be read, Cleanup preserves it and offers Retry. Nested selections contribute their size once and keep unknown sizes visible.
+- Cleanup presets use one age cutoff per search. Large scans spend less time checking files for eligibility.
+- Chart, Space target and Security Inbox menus keep their options reachable. The development preview processes text typed immediately after a click in order.
+- The menu bar retries failed capacity-history writes. The scanner rejects trailing data on a request, and the assistant validates object arguments against its tool schemas.
+
 ## 0.11.0
 
 - Overview shows live disk measurements, growth since a comparable scan, rule matches and largest files or folders within the selected location.

@@ -333,6 +333,7 @@ macro_rules! tool_list {
             }
 
             fn decode(name: &str, arguments: &str) -> Result<Self> {
+                ensure!(arguments.trim_start().starts_with('{'), "Tool arguments must be a JSON object.");
                 match name {
                     $($name => tool_list!(@decode arguments, $variant $(, $arg)?),)+
                     _ => bail!("The response requested an unavailable Open-GDU function."),
@@ -569,6 +570,44 @@ pub fn reviewable_file(scan: &Scan, id: Id, settings: &open_gdu::model::Settings
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_advertised_tool_decodes_its_own_schema_and_rejects_extra_arguments() {
+        let mut names = std::collections::HashSet::new();
+        for tool in declarations()[0]["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            assert!(names.insert(name), "duplicate declaration: {name}");
+            let schema = &tool["parameters"];
+            let mut args = json!({});
+            for key in schema["required"].as_array().unwrap() {
+                let key = key.as_str().unwrap();
+                let field = &schema["properties"][key];
+                args[key] = if let Some(choices) = field["enum"].as_array() {
+                    choices[0].clone()
+                } else if field["type"].is_array() {
+                    Value::Null
+                } else {
+                    match field["type"].as_str().unwrap() {
+                        "array" => json!(["item:1"]),
+                        "integer" => json!(1),
+                        "string" => json!("fixture"),
+                        kind => panic!("missing schema fixture for {kind}"),
+                    }
+                };
+            }
+            assert_eq!(
+                args.as_object().unwrap().len(),
+                schema["properties"].as_object().unwrap().len()
+            );
+            assert_eq!(Tool::decode(name, &args.to_string()).unwrap().name(), name);
+            if name == "get_file_metadata" {
+                assert!(Tool::decode(name, r#"[["item:1"]]"#).is_err());
+            }
+            args["unexpected"] = json!(true);
+            assert!(Tool::decode(name, &args.to_string()).is_err(), "{name}");
+            assert!(Tool::decode(name, "[]").is_err(), "{name}");
+        }
+    }
     #[test]
     fn only_supported_completed_calls_can_be_proposed_and_replayed() {
         let mut call = json!({"type":"function_call","namespace":"storage","name":"get_scan_status",

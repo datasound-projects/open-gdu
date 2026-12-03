@@ -1,8 +1,11 @@
+#[cfg(unix)]
+use open_gdu::operations;
+#[cfg(target_os = "macos")]
+use open_gdu::operations::Method;
 use open_gdu::{
     analytics::{self, Filter},
     duplicates, gdu,
     model::{Index, Settings},
-    operations::{self, Method},
     platform,
 };
 use std::{
@@ -26,6 +29,26 @@ fn run(root: &Path, settings: Settings) -> gdu::Scan {
         |_| {},
     )
     .unwrap()
+}
+
+#[test]
+fn cleanup_age_presets_share_one_cutoff_and_require_a_known_date() {
+    let root = Path::new("/Downloads");
+    let now = 1_800_000_000;
+    let cutoff = now - 90 * open_gdu::model::DAY;
+    let export = serde_json::json!([1, 2, {"progname":"gdu","progver":gdu::VERSION},
+        [{"name":root}, {"name":"old.pkg","mtime":cutoff - 1},
+         {"name":"boundary.dmg","mtime":cutoff}, {"name":"unknown.dmg"},
+         {"name":"large.bin","dsize":1_u64 << 30}]]);
+    let mut index = Index::default();
+    index.ingest(export.to_string().as_bytes(), root).unwrap();
+    for preset in [0, 3] {
+        assert!(analytics::opportunity_at(&index, 1, preset, now));
+        assert!(!analytics::opportunity_at(&index, 2, preset, now));
+        assert!(analytics::opportunity_at(&index, 2, preset, now + 1));
+        assert!(!analytics::opportunity_at(&index, 3, preset, now));
+    }
+    assert!(analytics::opportunity_at(&index, 4, 1, now));
 }
 
 #[test]

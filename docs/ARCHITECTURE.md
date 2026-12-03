@@ -53,7 +53,7 @@ On macOS, the optional assistant has a network worker for OAuth and streamed Res
 
 Before staging a file its current size and modification time must match the GDU record. The review binds its identity, length, modification time, link count, resolved path and parent. macOS checks folder descendants and counts before handoff. A removed, relocated or replaced file fails preflight.
 
-A durable journal records intent before removal and an outcome for each path. Interrupted entries remain visible. In release builds, operations/local.rs revalidates identities and stages eligible entries on writable local APFS. It verifies the native Trash destination or performs the explicitly approved permanent operation. Permanent deletion requires typed confirmation. Users can also select the reviewed paths in Finder.
+A durable journal records intent before removal and an outcome for each path. Interrupted entries remain visible. In release builds, operations/local.rs revalidates identities and stages eligible entries on writable local APFS or Mac OS Extended (HFS+) volumes. It verifies the native Trash destination or performs the explicitly approved permanent operation. Permanent deletion requires typed confirmation. Users can also select the reviewed paths in Finder.
 
 Duplicate and free-space findings retain their evidence when merged with other entries in the basket. At review time, the current scan, keeper and byte checks are required again. Rescue also requires a current eligible plan and separate allocation.
 

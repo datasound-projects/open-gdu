@@ -522,9 +522,7 @@ impl Index {
     fn push_node(&mut self, mut a: Attributes, parent: Option<Id>, folder: bool) -> Result<Id> {
         let id = Id::try_from(self.nodes.len()).map_err(|_| anyhow!("Too many indexed entries"))?;
         ensure!(!a.name.is_empty() && id != Id::MAX, "Invalid GDU entry");
-        a.mtime = a
-            .mtime
-            .filter(|&t| time::OffsetDateTime::from_unix_timestamp(t).is_ok());
+        a.mtime = crate::age_index::usable_date(a.mtime);
         let path = Path::new(&a.name);
         ensure!(
             parent.is_none()

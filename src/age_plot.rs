@@ -1228,20 +1228,23 @@ impl AgePlot {
             }
             if let Some(grouping) = grouping {
                 ui.label("Group table rows");
-                crate::views::table_group_picker(ui, grouping);
+                ui.menu_button(grouping.label(), |ui| {
+                    crate::views::table_groups(ui, grouping)
+                });
             }
             ui.label("Zoom axis");
-            eframe::egui::ComboBox::from_id_salt("age-zoom-axis")
-                .selected_text(match self.axis {
+            ui.menu_button(
+                match self.axis {
                     Axis::Both => "Both axes",
                     Axis::Time => "Time axis",
                     Axis::Size => "Size axis",
-                })
-                .show_ui(ui, |ui| {
+                },
+                |ui| {
                     ui.selectable_value(&mut self.axis, Axis::Both, "Both axes");
                     ui.selectable_value(&mut self.axis, Axis::Time, "Time axis");
                     ui.selectable_value(&mut self.axis, Axis::Size, "Size axis");
-                });
+                },
+            );
             if ui.button("Fit all data").clicked() {
                 if history {
                     self.history_view = None;

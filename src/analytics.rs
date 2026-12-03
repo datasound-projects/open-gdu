@@ -831,12 +831,20 @@ pub fn installer_file(path: &std::path::Path) -> bool {
 }
 
 pub fn opportunity(index: &Index, id: Id, preset: usize) -> bool {
+    opportunity_at(index, id, preset, now())
+}
+
+/// Evaluate every candidate in one cleanup search against the same timestamp.
+pub fn opportunity_at(index: &Index, id: Id, preset: usize, observed_at: i64) -> bool {
     let n = index.get(id);
-    let old = now().saturating_sub(n.a.mtime.unwrap_or(i64::MAX));
+    let old = || {
+        n.a.mtime
+            .is_some_and(|t| observed_at.saturating_sub(t) > 90 * DAY)
+    };
     match preset {
         0 => {
             !n.folder
-                && old > 90 * DAY
+                && old()
                 && index
                     .ancestors(id)
                     .any(|a| index.label(a).eq_ignore_ascii_case("downloads"))
@@ -848,7 +856,7 @@ pub fn opportunity(index: &Index, id: Id, preset: usize) -> bool {
                 "build-artifact" | "app-cache" | "package-cache"
             )
         }),
-        3 => !n.folder && old > 90 * DAY && installer_file(std::path::Path::new(index.label(id))),
+        3 => !n.folder && old() && installer_file(std::path::Path::new(index.label(id))),
         _ => false,
     }
 }
