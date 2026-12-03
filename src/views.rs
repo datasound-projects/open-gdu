@@ -1,6 +1,6 @@
 use crate::{
     age_plot::{Mode as AgeMode, PlotAction, RelationshipSources},
-    app::{Action, App, CLEANUP_PREVIEW_LIMIT, Job, Projection, View, label, message},
+    app::{Action, App, Job, Projection, View, label, message},
     charts::*,
     visual::{self, dialog, full_card, line, paint_line, pane, progress, state},
 };
@@ -13,19 +13,14 @@ use open_gdu::{
     gdu::Scan,
     inspection::{Content, Format},
     inventory::{Application, SortBy as AppSort},
-    model::{CustomCategory, Id, Index, OVERHEAD, age_days, date, parse_date, signed_size, size},
+    model::{
+        CLEANUP_PREVIEW_LIMIT, CustomCategory, Id, Index, OVERHEAD, age_days, date, parse_date,
+        signed_size, size,
+    },
     operations::Method,
     platform,
 };
 use std::path::{Path, PathBuf};
-
-fn frame() -> Frame {
-    visual::surface(PANEL)
-}
-
-fn primary(text: &str) -> Button<'_> {
-    visual::command(true, text)
-}
 
 fn section(ui: &mut Ui, name: &str, caption: &str) {
     ui.label(label(name, WHITE, 15.0).strong());
@@ -89,6 +84,8 @@ pub fn render(app: &mut App, ui: &mut Ui) {
             &app.settings,
         )
         .with_security(&app.security);
+        let mut state = state;
+        state.page = app.view;
         if let Some(action) = app.assistant.panel(ui, &state) {
             if app.setup_pending {
                 app.assistant.tool_started(Err(anyhow::anyhow!(
@@ -400,7 +397,14 @@ fn sidebar(app: &mut App, ui: &mut Ui, compact: bool, can_toggle: bool) {
             }
         }
         if response.clicked() {
-            app.change_view(view, &ctx);
+            app.change_view(
+                match view {
+                    View::Explore => app.explore_destination,
+                    View::Cleanup => app.cleanup_destination,
+                    _ => view,
+                },
+                &ctx,
+            );
         }
         response.on_hover_text(view.name());
     }
@@ -673,7 +677,11 @@ fn header(app: &mut App, ui: &mut Ui) {
                 [search_width, 28.0],
                 TextEdit::singleline(&mut app.search)
                     .id(WidgetId::unique("global-search"))
-                    .hint_text("Search files…")
+                    .hint_text(if app.files.filter.within_folder {
+                        "Search this folder…"
+                    } else {
+                        "Search scan files…"
+                    })
                     .interactive(app.scan.is_some()),
             );
             if input.changed() && app.scan.is_some() && app.view != View::Age {
@@ -1096,6 +1104,9 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
                 #[cfg(target_os = "macos")]
                 if let Some(monitor) = &app.capacity {
                     monitor.request_estimate();
+                    if let Some(at) = monitor.measured_at() {
+                        ui.label(format!("Measured {}", open_gdu::model::utc_minute(at)));
+                    }
                     if let Some(estimate) = live.as_ref().and_then(|v| v.important) {
                         ui.label(format!(
                             "{} estimated for important writes",
@@ -1114,20 +1125,49 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
         let col = (width - spacing * 2.0) / 3.0;
         ui.horizontal_top(|ui| {
             pane(ui, col, free);
-            pane(ui, col, scanned);
             pane(ui, col, used);
+            pane(ui, col, scanned);
         });
     } else {
-        scanned(ui);
         ui.horizontal_top(|ui| {
             let col = (width - spacing) / 2.0;
-            pane(ui, col, used);
             pane(ui, col, free);
+            pane(ui, col, used);
         });
+        scanned(ui);
     }
-    ui.add_space(5.0);
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        let errors = index.summary.errors.len();
+        if let Some((time, bytes)) = app.previous_measurement {
+            let change = signed_size(i128::from(summary.allocated) - i128::from(bytes));
+            if ui
+                .button(format!("{change} since {}", date(Some(time))))
+                .on_hover_text(
+                    "Compare allocation across matching scan scopes and verified volumes",
+                )
+                .clicked()
+            {
+                app.show_snapshot = true;
+            }
+        } else if ui
+            .button("Scan history")
+            .on_hover_text("Compare saved scans of the same locations")
+            .clicked()
+        {
+            app.show_snapshot = true;
+        }
+        if !summary.opportunities.is_empty()
+            && ui
+                .button(format!(
+                    "{} cleanup suggestions",
+                    commas(summary.opportunities.len())
+                ))
+                .clicked()
+        {
+            app.change_view(View::Cleanup, ui.ctx());
+            app.cleanup_page = 0;
+        }
+        let errors = summary.errors.len();
         let caption = if errors > 0 {
             format!("Scan coverage · {} read errors", commas(errors))
         } else {
@@ -1135,9 +1175,6 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
         };
         if ui.button(caption).clicked() {
             app.show_coverage = true;
-        }
-        if ui.button("Compare scans").clicked() {
-            app.show_snapshot = true;
         }
     });
     let remaining = viewport_height - (ui.next_widget_position().y - page_top);
@@ -1160,7 +1197,19 @@ fn largest_items(app: &mut App, ui: &mut Ui, index: &Index, height: f32) {
     let mut command = None;
     let bottom = ui.next_widget_position().y + height - f32::from(visual::CARD_INSET) - 1.0;
     full_card(ui, |ui| {
+        let scoped = app.folder.filter(|&id| {
+            (index.get(id).parent.is_some() || index.roots.len() > 1)
+                && matches!(
+                    app.projection,
+                    Projection::Location | Projection::Sunburst | Projection::Relationships
+                )
+        });
         section(ui, "Largest items", "");
+        let scope_name = scoped.map_or("Entire scan", |id| index.label(id));
+        line(ui, scope_name, MUTED, 11.0).on_hover_text(scoped.map_or_else(
+            || "All scanned locations".into(),
+            |id| display_path(index, id),
+        ));
         let summary = &index.summary;
         ui.horizontal(|ui| {
             let files = ui.selectable_value(&mut app.largest_folders, false, "Files");
@@ -1180,7 +1229,13 @@ fn largest_items(app: &mut App, ui: &mut Ui, index: &Index, height: f32) {
                 ui.selectable_value(&mut app.largest_sort, sort, caption);
             }
         });
-        let ranked = if app.largest_folders {
+        let ranked = if scoped.is_some() {
+            let Some(Ok(map)) = app.directory_map.as_ref() else {
+                progress(ui, "Ranking this folder");
+                return;
+            };
+            &map.ranked[usize::from(app.largest_folders)]
+        } else if app.largest_folders {
             &summary.top_folders
         } else {
             &summary.top_files
@@ -1216,7 +1271,7 @@ fn largest_items(app: &mut App, ui: &mut Ui, index: &Index, height: f32) {
                         index,
                         id,
                         rank + 1,
-                        summary.allocated,
+                        scoped.map_or(summary.allocated, |folder| index.get(folder).a.allocated),
                         app.page_item_selected(id),
                     );
                     if let Some(parent) = index.get(id).parent
@@ -1229,9 +1284,9 @@ fn largest_items(app: &mut App, ui: &mut Ui, index: &Index, height: f32) {
                     }
                     context(&r, id, index, &mut command);
                     if r.double_clicked() {
-                        app.open_explorer(index, id);
+                        command = Some(Action::Explore(id));
                     } else if r.clicked() {
-                        app.select_for_removal(id);
+                        command = Some(Action::SelectForRemoval(id));
                     }
                 }
             });
@@ -1931,7 +1986,7 @@ pub(crate) fn table_group_picker(ui: &mut Ui, grouping: &mut GroupBy) {
 }
 
 fn explore_filters(app: &mut App, ui: &mut Ui, index: &Index) {
-    frame().show(ui, |ui| {
+    visual::surface(PANEL).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.menu_button("Presets", |ui| {
                 for (i, &name) in PRESETS.iter().enumerate() {
@@ -2081,23 +2136,7 @@ fn kind_picker(ui: &mut Ui, salt: &str, value: &mut u8) {
 }
 
 fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id>) {
-    const MIN_TABLE_WIDTH: f32 = 570.0;
-    let width = ui.available_width();
-    if width >= MIN_TABLE_WIDTH {
-        table_body(app, ui, index, age, reveal, width);
-    } else {
-        ScrollArea::horizontal()
-            .id_salt(if age {
-                "age-columns"
-            } else {
-                "explore-columns"
-            })
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_min_width(MIN_TABLE_WIDTH);
-                table_body(app, ui, index, age, reveal, MIN_TABLE_WIDTH);
-            });
-    }
+    table_body(app, ui, index, age, reveal, ui.available_width());
 }
 
 fn table_body(
@@ -2112,12 +2151,17 @@ fn table_body(
     let mut click = None;
     let mut sort_change = None;
     const CHECK_COLUMN: f32 = 26.0;
-    let numeric = if total < 710.0 {
-        [84.0, 76.0, 93.0, 47.0]
+    let numeric = [
+        if total < 480.0 { 68.0 } else { 90.0 },
+        if total >= 565.0 { 82.0 } else { 0.0 },
+        if total >= 430.0 { 95.0 } else { 0.0 },
+        if total >= 730.0 { 48.0 } else { 0.0 },
+    ];
+    let category_width = if total >= 675.0 {
+        (total * 0.19).clamp(98.0, 230.0)
     } else {
-        [98.0, 98.0, 107.0, 62.0]
+        0.0
     };
-    let category_width = (total * 0.21).clamp(102.0, 300.0);
     let w = [
         total - CHECK_COLUMN - category_width - numeric.iter().sum::<f32>(),
         numeric[0],
@@ -2155,7 +2199,10 @@ fn table_body(
     let mut x = header_rect.left() + CHECK_COLUMN;
     let current_sort = app.files.filter.sort;
     for (i, (label, sort)) in labels.into_iter().enumerate() {
-        let width = w.get(i).copied().unwrap_or(header_rect.right() - x);
+        let width = w.get(i).copied().unwrap_or(category_width);
+        if width <= 0.0 {
+            continue;
+        }
         let rect = Rect::from_min_size(
             pos2(x, header_rect.top()),
             vec2(width, header_rect.height()),
@@ -2268,7 +2315,14 @@ fn table_body(
     let groups = &app.files.rows.groups;
     let header_rows = &app.files.rows.headers;
     ui.spacing_mut().item_spacing.y = 2.0;
-    let row_height = 29.0;
+    let tree = !age
+        && app.search.trim().is_empty()
+        && app.category.is_none()
+        && app.files.filter.hierarchical();
+    let show_location = !tree && !age && total >= 420.0;
+    let row_height = if show_location { 39.0 } else { 29.0 };
+    let base_folder = app.scope_folder(index);
+    let mut toggle_folder = None;
     let max_height = (ui.available_height() - 24.0).max(37.0);
     let row_total = rows.len() + groups.len();
     let mut scroll = ScrollArea::vertical()
@@ -2282,7 +2336,8 @@ fn table_body(
     }
     scroll.show_rows(ui, row_height, row_total, |ui, visible| {
         for row in visible {
-            let (rect, r) = ui.allocate_exact_size(vec2(total, row_height), Sense::click());
+            let (rect, group_response) =
+                ui.allocate_exact_size(vec2(total, row_height), Sense::hover());
             let headers_before = header_rows.partition_point(|&position| position < row);
             let header = groups
                 .get(headers_before)
@@ -2307,12 +2362,13 @@ fn table_body(
                     GREEN,
                     rect.width() - 19.0,
                 );
-                r.on_hover_text(headline);
+                group_response.on_hover_text(headline);
                 continue;
             }
             let position = row - headers_before;
             let id = rows[position];
             let n = index.get(id);
+            let r = ui.interact(rect, ui.scope_id().with(("file-row", id)), Sense::click());
             let is_selected = app.selected.contains(&id);
             r.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::Button, true, is_selected, index.label(id))
@@ -2378,7 +2434,54 @@ fn table_body(
             } else {
                 "·"
             };
-            let name = format!("{icon}  {}", index.label(id));
+            let indent = if tree {
+                index
+                    .ancestors(id)
+                    .skip(1)
+                    .take_while(|&p| Some(p) != base_folder)
+                    .count()
+                    .min(7) as f32
+                    * 12.0
+            } else {
+                0.0
+            };
+            let branch = tree && n.folder && n.end > id + 1;
+            if branch {
+                let rect =
+                    Rect::from_min_size(pos2(left + indent, rect.top()), vec2(23.0, row_height));
+                let button = ui.interact(
+                    rect,
+                    ui.scope_id().with(("file-branch", id)),
+                    Sense::click(),
+                );
+                let expanded = app.files.filter.expanded.contains(&id);
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        format!(
+                            "{} {}",
+                            if expanded { "Collapse" } else { "Expand" },
+                            index.label(id)
+                        ),
+                    )
+                });
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    if expanded { "▾" } else { "▸" },
+                    mono(13.0),
+                    if button.has_focus() { BRIGHT } else { SILVER },
+                );
+                if button.clicked() {
+                    toggle_folder = Some(id);
+                }
+            }
+            let name = if branch {
+                index.label(id).to_owned()
+            } else {
+                format!("{icon}  {}", index.label(id))
+            };
             let timestamp = if by_creation {
                 app.files.rows.creation(id)
             } else if by_access {
@@ -2395,7 +2498,15 @@ fn table_body(
                 index.category(app.category_for(index, id)).into(),
             ];
             for (i, value) in values.into_iter().enumerate() {
-                let width = w.get(i).copied().unwrap_or(rect.right() - left);
+                let width = w.get(i).copied().unwrap_or(category_width);
+                if width <= 0.0 {
+                    continue;
+                }
+                let inset = if i == 0 {
+                    indent + if branch { 23.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
                 let color = match i {
                     0 if is_selected => BRIGHT,
                     0 => WHITE,
@@ -2406,8 +2517,8 @@ fn table_body(
                 paint_line(
                     ui.painter(),
                     pos2(
-                        left + if right { width - 8.0 } else { 8.0 },
-                        rect.center().y,
+                        left + if right { width - 8.0 } else { 8.0 + inset },
+                        rect.center().y - if i == 0 && show_location { 7.0 } else { 0.0 },
                     ),
                     if right {
                         Align2::RIGHT_CENTER
@@ -2417,8 +2528,22 @@ fn table_body(
                     value,
                     mono(11.5),
                     color,
-                    width - 16.0,
+                    (width - 16.0 - inset).max(0.0),
                 );
+                if i == 0
+                    && show_location
+                    && let Some(parent) = n.parent
+                {
+                    paint_line(
+                        ui.painter(),
+                        pos2(left + 8.0, rect.center().y + 8.0),
+                        Align2::LEFT_CENTER,
+                        display_path(index, parent),
+                        mono(10.0),
+                        MUTED,
+                        width - 16.0,
+                    );
+                }
                 left += width;
             }
             let (multi, range) =
@@ -2445,7 +2570,12 @@ fn table_body(
             }
         }
     });
-    if let Some((id, row, multi, range)) = click {
+    if let Some(id) = toggle_folder {
+        let expanded = std::sync::Arc::make_mut(&mut app.files.filter.expanded);
+        if !expanded.remove(&id) {
+            expanded.insert(id);
+        }
+    } else if let Some((id, row, multi, range)) = click {
         app.select_row(ui.ctx(), id, row, multi, range);
     }
     if let Some(a) = action {
@@ -2513,20 +2643,29 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
             .selected_text(match plot.mode {
                 AgeMode::Timeline => "Timeline",
                 AgeMode::Density => "Density",
-                AgeMode::Clusters => "Clusters",
+                AgeMode::Clusters => "Relationship groups",
+                AgeMode::Distribution => "Age distribution",
             })
             .show_ui(ui, |ui| {
                 for (mode, name) in [
                     (AgeMode::Timeline, "Timeline"),
                     (AgeMode::Density, "Density"),
-                    (AgeMode::Clusters, "Clusters"),
+                    (AgeMode::Clusters, "Relationship groups"),
+                    (AgeMode::Distribution, "Age distribution"),
                 ] {
                     if ui.selectable_label(plot.mode == mode, name).clicked() && mode != plot.mode {
                         plot.change_mode(mode);
                     }
                 }
+                ui.separator();
+                if ui.button("Saved growth history…").clicked() {
+                    app.show_snapshot = true;
+                    ui.close();
+                }
             });
-        plot.options(ui, Some(&mut app.files.filter.group));
+        if plot.mode != AgeMode::Distribution {
+            plot.options(ui, Some(&mut app.files.filter.group));
+        }
     });
     app.update_rows(ui.ctx());
     let action = full_card(ui, |ui| {
@@ -2547,7 +2686,15 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
             return None;
         }
         plot.sync(&app.files.rows);
-        if plot.mode == AgeMode::Clusters {
+        if plot.mode == AgeMode::Distribution {
+            let at = platform::unix_seconds(Some(scan.started_at)).unwrap_or(0);
+            plot.distribution(
+                ui,
+                at,
+                app.files.rows.ids.len(),
+                app.files.filter.date_field,
+            )
+        } else if plot.mode == AgeMode::Clusters {
             plot.clusters(
                 ui,
                 index,
@@ -2627,12 +2774,16 @@ enum ApplicationAction {
     #[cfg(target_os = "macos")]
     Measure(PathBuf),
     Explore(Id),
+    #[cfg(target_os = "macos")]
+    Ask(Id),
     Close,
     #[cfg(target_os = "macos")]
     Uninstall(open_gdu::inventory::Application),
 }
 
 fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
+    use crate::app::AppStorage;
+    app.application_footprints(ui.ctx());
     let measuring = app.app_size_job.is_some();
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -2646,6 +2797,11 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
             app.app_rows_dirty = true;
             app.app_checked.clear();
         }
+        egui::ComboBox::from_id_salt("app-storage-metric").selected_text(app.app_storage.label()).show_ui(ui,|ui| {
+            for metric in [AppStorage::Bundle, AppStorage::Related, AppStorage::Combined] {
+                if ui.selectable_value(&mut app.app_storage,metric,metric.label()).changed() {app.app_sort=(AppSort::Size,true); app.app_rows_dirty=true;}
+            }
+        }).response.on_hover_text("Related data uses scanned paths matching a unique bundle identifier. These are possible associations.");
         ui.menu_button("Sort", |ui| {
             for (key, label) in [(AppSort::Size,"Allocated size"),(AppSort::Name,"Name"),(AppSort::Location,"Location"),(AppSort::Date,"Install or creation date")] {
                 if ui.selectable_label(app.app_sort.0 == key,label).clicked() {
@@ -2710,6 +2866,21 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     };
     let index = scan.map(|s| s.index.as_ref());
     if app.app_rows_dirty {
+        let measured_storage = |item: &Application| {
+            let Some(path) = item.location.as_ref() else {
+                return crate::app::BundleStorage::default();
+            };
+            let mut value = app
+                .app_footprints
+                .as_ref()
+                .and_then(|sizes| sizes.get(path))
+                .copied()
+                .unwrap_or_default();
+            value.bundle = value
+                .bundle
+                .or_else(|| app.app_sizes.sizes.get(path).copied());
+            value
+        };
         let query = app.app_query.trim().to_lowercase();
         app.app_rows = items
             .iter()
@@ -2721,14 +2892,41 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                         .contains(&query)
             })
             .map(|(i, item)| {
-                let usage = item
-                    .location
-                    .as_deref()
-                    .and_then(|path| app.app_sizes.size(path, index));
-                (i, usage)
+                let measured = measured_storage(item);
+                let usage = measured.bundle;
+                let related = measured.related;
+                (
+                    i,
+                    match app.app_storage {
+                        AppStorage::Bundle => usage,
+                        AppStorage::Related => related,
+                        AppStorage::Combined => usage
+                            .zip(related)
+                            .map(|(bundle, related)| bundle.saturating_add(related)),
+                    },
+                )
             })
             .collect();
         open_gdu::inventory::sort_rows(&mut app.app_rows, items, app.app_sort.0, app.app_sort.1);
+        // Bundle inventories can include nested apps. Count each measured path once.
+        let mut measured: Vec<_> = app
+            .app_rows
+            .iter()
+            .filter_map(|&(i, _)| {
+                let path = items[i].location.as_deref()?;
+                Some((path, measured_storage(&items[i]).bundle?))
+            })
+            .collect();
+        measured.sort_unstable_by_key(|&(path, _)| path);
+        let mut outer: Option<&Path> = None;
+        let mut bytes = 0u64;
+        for &(path, allocated) in &measured {
+            if !outer.is_some_and(|p| path.starts_with(p)) {
+                bytes = bytes.saturating_add(allocated);
+                outer = Some(path);
+            }
+        }
+        app.app_measured_summary = (measured.len(), bytes);
         app.app_rows_dirty = false;
         if app
             .app_selected
@@ -2751,21 +2949,24 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     }
     ui.label(label(
         format!(
-            "{} · {}",
-            counted(app.app_rows.len(), "app", "apps"),
-            counted(
-                app.app_rows
-                    .iter()
-                    .filter(|(_, size)| size.is_some())
-                    .count(),
-                "GDU measurement",
-                "GDU measurements",
-            ),
+            "{} applications · {} measured bundles · {} allocated",
+            commas(app.app_rows.len()),
+            commas(app.app_measured_summary.0),
+            size(app.app_measured_summary.1)
         ),
-        MUTED,
-        11.0,
-    ));
+        SILVER,
+        12.0,
+    ))
+    .on_hover_text("Measured bundle paths in this inventory. Nested bundles count once.");
+    if app.app_storage != AppStorage::Bundle {
+        ui.label(label(if app.app_footprints.is_none() {"Matching indexed paths…"} else {"Related data is a possible association. Shared data and physical recovery require separate review."}, MUTED,11.0));
+    }
     let selected = app.app_selected.and_then(|id| items.get(id));
+    if let Some(path) = selected.and_then(|item| item.location.as_ref())
+        && app.running_apps.contains(path)
+    {
+        ui.label(label("Running at inventory refresh", GREEN, 11.0));
+    }
     let measured_size = selected
         .and_then(|item| item.location.as_deref())
         .and_then(|path| app.app_sizes.size(path, index));
@@ -2805,7 +3006,7 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
             && ui
                 .add_enabled(
                     can_stage,
-                    primary(&format!("Add to cleanup ({})", app.app_checked.len())),
+                    visual::command(true, &format!("Add to cleanup ({})", app.app_checked.len())),
                 )
                 .clicked()
         {
@@ -2825,7 +3026,7 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
             items,
             &app.app_rows,
             (&mut app.app_selected, &mut app.app_checked),
-            app.app_sort,
+            (app.app_sort, app.app_storage.label()),
             height,
             action,
         )
@@ -2872,6 +3073,12 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     }
     match action {
         Some(ApplicationAction::Basket(paths)) => app.bookmark_applications(ui.ctx(), paths),
+        #[cfg(target_os = "macos")]
+        Some(ApplicationAction::Ask(id)) => app.ask_ai(
+            ui.ctx(),
+            vec![id],
+            "Explain this measured application bundle and how to inspect its related data.",
+        ),
         Some(ApplicationAction::Close) => app.app_selected = None,
         Some(ApplicationAction::Reveal(path)) => {
             if let Err(e) = platform::reveal(&path) {
@@ -2927,10 +3134,11 @@ fn application_list(
     items: &[Application],
     order: &[(usize, Option<u64>)],
     selection: (&mut Option<usize>, &mut std::collections::HashSet<usize>),
-    sort: (AppSort, bool),
+    order_by: ((AppSort, bool), &'static str),
     height: f32,
     action: &mut Option<ApplicationAction>,
 ) -> Option<AppSort> {
+    let (sort, metric) = order_by;
     let width = ui.available_width();
     let usage = (width * 0.18).clamp(68.0, 120.0);
     let name = (width - usage) * 0.52;
@@ -2949,8 +3157,8 @@ fn application_list(
         (AppSort::Name, "Application", "Sort by application name"),
         (
             AppSort::Size,
-            "Size",
-            "Sort by allocated bundle storage measured by GDU",
+            metric,
+            "Sort by the selected storage measurement",
         ),
         (AppSort::Location, "Location", "Sort by installation path"),
     ]
@@ -2994,13 +3202,17 @@ fn application_list(
                 for row in visible {
                     let (i, storage) = order[row];
                     let item = &items[i];
-                    let (rect, slot) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+                    let (rect, _slot) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
                     let location = cell(rect, 2);
                     let detail = Rect::from_min_max(
                         rect.min + vec2(28.0, 0.0),
                         pos2(location.left(), rect.bottom()),
                     );
-                    let response = ui.interact(detail, slot.id.with("application"), Sense::click());
+                    let response = ui.interact(
+                        detail,
+                        ui.scope_id().with(("application", i)),
+                        Sense::click(),
+                    );
                     let active = *selected == Some(i);
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(egui::Role::Button, true, active, &item.name)
@@ -3049,8 +3261,16 @@ fn application_list(
                         let bounds = cell(rect, column);
                         paint_line(
                             ui.painter(),
-                            bounds.left_center() + vec2(6.0, y),
-                            Align2::LEFT_CENTER,
+                            if column == 1 {
+                                bounds.right_center() + vec2(-7.0, y)
+                            } else {
+                                bounds.left_center() + vec2(6.0, y)
+                            },
+                            if column == 1 {
+                                Align2::RIGHT_CENTER
+                            } else {
+                                Align2::LEFT_CENTER
+                            },
                             text,
                             mono(points),
                             tint,
@@ -3093,7 +3313,11 @@ fn application_list(
                                 || folder.display().to_string(),
                                 |relative| Path::new("~").join(relative).display().to_string(),
                             );
-                        let link = ui.interact(location, slot.id.with("location"), Sense::click());
+                        let link = ui.interact(
+                            location,
+                            ui.scope_id().with(("app-location", i)),
+                            Sense::click(),
+                        );
                         link.widget_info(|| {
                             egui::WidgetInfo::labeled(
                                 egui::Role::Button,
@@ -3177,6 +3401,8 @@ fn application_details(
                             SILVER,
                             11.5,
                         ));
+                        #[cfg(target_os = "macos")]
+                        if ui.small_button("Ask about this bundle…").clicked() { *action = Some(ApplicationAction::Ask(id)); }
                         if ui.button("Explore installation").clicked() {
                             *action = Some(ApplicationAction::Explore(id));
                         }
@@ -3348,7 +3574,7 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
                 if ui
                     .add_enabled(
                         !ids.is_empty() && app.cleanup_job_label().is_none(),
-                        primary(&format!("Add to cleanup ({})", ids.len())),
+                        visual::command(true, &format!("Add to cleanup ({})", ids.len())),
                     )
                     .clicked()
                 {
@@ -3382,8 +3608,36 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
         if index.summary.opportunities.is_empty() {
             ui.label("No cleanup rules matched this scan.");
         }
-        let suggestions = &index.summary.opportunities
-            [..index.summary.opportunities.len().min(CLEANUP_PREVIEW_LIMIT)];
+        let summary = &index.summary;
+        ui.label(format!("{} matched locations · {} allocated · {} need inspection",commas(summary.opportunities.len()),size(summary.opportunity_bytes),commas(summary.inspection_count)))
+            .on_hover_text("Nested allocations count once. A suggestion identifies a possible action. The recoverable amount depends on what remains in use.");
+        ui.horizontal_wrapped(|ui| {
+            for (i, title) in ["All matches", "Rebuildable", "Needs inspection"]
+                .into_iter()
+                .enumerate()
+            {
+                if ui
+                    .selectable_value(&mut app.cleanup_review.suggestion_filter, i, title)
+                    .changed()
+                {
+                    app.selected.clear();
+                }
+            }
+        });
+        let (suggestions, matches) = match app.cleanup_review.suggestion_filter {
+            1 => (
+                &summary.leading_opportunities[0][..],
+                summary.opportunities.len() - summary.inspection_count,
+            ),
+            2 => (
+                &summary.leading_opportunities[1][..],
+                summary.inspection_count,
+            ),
+            _ => (
+                &summary.opportunities[..summary.opportunities.len().min(CLEANUP_PREVIEW_LIMIT)],
+                summary.opportunities.len(),
+            ),
+        };
         if !suggestions.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 let mut all = app.selected.len() == suggestions.len();
@@ -3401,13 +3655,26 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
                     && ui
                         .add_enabled(
                             app.cleanup_job_label().is_none(),
-                            primary(&format!("Add to cleanup ({})", app.selected.len())),
+                            visual::command(
+                                true,
+                                &format!("Add to cleanup ({})", app.selected.len()),
+                            ),
                         )
                         .clicked()
                 {
                     app.bookmark_ids(ui.ctx(), app.selected.shared_ids(), "Cleanup suggestion");
                 }
             });
+        }
+        if !app.selected.is_empty() {
+            let totals = app
+                .selected
+                .totals(index, &std::sync::atomic::AtomicBool::new(false));
+            ui.weak(format!(
+                "{} selected allocation · {} nested selections",
+                size(totals.upper_bound),
+                totals.overlapping
+            ));
         }
         for &id in suggestions {
             let node = index.get(id);
@@ -3447,7 +3714,7 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
                 ui.separator();
             });
         }
-        if index.summary.opportunities.len() > CLEANUP_PREVIEW_LIMIT {
+        if matches > CLEANUP_PREVIEW_LIMIT {
             ui.label(
                         format!("Showing the largest {CLEANUP_PREVIEW_LIMIT} matches. Open Explore and choose the cleanup opportunities preset for the full list."),
                     );
@@ -3458,7 +3725,7 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
     }
 }
 
-fn past_actions(app: &App, ui: &mut Ui) {
+fn past_actions(app: &mut App, ui: &mut Ui) {
     full_card(ui, |ui| {
         section(
             ui,
@@ -3505,7 +3772,64 @@ fn past_actions(app: &App, ui: &mut Ui) {
                 "Reviewed removals and verification results appear here.",
             );
         }
-        for (i, entry) in app.cleanup_events.iter().take(150).enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            for (i, title) in ["All actions", "Verified", "Needs review"]
+                .into_iter()
+                .enumerate()
+            {
+                ui.selectable_value(&mut app.cleanup_review.journal_filter, i, title);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("activity-method")
+                .selected_text(
+                    ["All operations", "Move to Trash", "Permanent deletion"]
+                        [app.cleanup_review.journal_method],
+                )
+                .show_ui(ui, |ui| {
+                    for (i, title) in ["All operations", "Move to Trash", "Permanent deletion"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        ui.selectable_value(&mut app.cleanup_review.journal_method, i, title);
+                    }
+                });
+            egui::ComboBox::from_id_salt("activity-period")
+                .selected_text(match app.cleanup_review.journal_days {
+                    7 => "Past week",
+                    30 => "Past month",
+                    _ => "All dates",
+                })
+                .show_ui(ui, |ui| {
+                    for (days, title) in [(0, "All dates"), (7, "Past week"), (30, "Past month")] {
+                        ui.selectable_value(&mut app.cleanup_review.journal_days, days, title);
+                    }
+                });
+        });
+        let cutoff = open_gdu::model::now() - 86400 * app.cleanup_review.journal_days;
+        let rows: Vec<_> = app
+            .cleanup_events
+            .iter()
+            .filter(|e| {
+                (app.cleanup_review.journal_days == 0 || e.at >= cutoff)
+                    && (match app.cleanup_review.journal_method {
+                        1 => e.action.contains("Trash"),
+                        2 => e.action.contains("Delete"),
+                        _ => true,
+                    })
+                    && (match app.cleanup_review.journal_filter {
+                        1 => e.verified,
+                        2 => !e.verified,
+                        _ => true,
+                    })
+            })
+            .collect();
+        if rows.is_empty() && !app.cleanup_events.is_empty() {
+            ui.weak("No matching actions.");
+        }
+        ScrollArea::vertical().id_salt("operation-history").max_height(ui.clip_rect().height().max(120.)).show_rows(ui,76.,rows.len(), |ui, range| {
+        for i in range {
+            let entry = rows[i];
             ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(label(
@@ -3517,7 +3841,7 @@ fn past_actions(app: &App, ui: &mut Ui) {
                         if entry.verified { GREEN } else { WHITE },
                         10.0,
                     ));
-                    ui.label(format!("{} · {}", date(Some(entry.at)), entry.action));
+                    ui.label(format!("{} · {}", open_gdu::model::utc_minute(entry.at), entry.action));
                 });
                 let path = entry.path.to_string_lossy().escape_debug().to_string();
                 let name = entry
@@ -3527,10 +3851,12 @@ fn past_actions(app: &App, ui: &mut Ui) {
                     .to_string_lossy();
                 line(ui, name.escape_debug().to_string(), WHITE, 13.0);
                 line(ui, &path, MUTED, 11.0).on_hover_text(&path);
-                ui.label(label(&entry.result, SILVER, 12.0));
+                let guidance = if entry.action.contains("Trash") { "Look in Trash to put an item back while it is still there." } else if entry.action.contains("Delete") { "A permanent deletion can only be recovered from another copy or backup." } else { "" };
+                line(ui, &entry.result, SILVER, 12.0).on_hover_text(format!("{}\n{guidance}",entry.result));
                 ui.separator();
             });
         }
+        });
     });
 }
 
@@ -3584,6 +3910,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                 )
                 .changed()
             {
+                app.cleanup_review.selection_summary = None;
                 app.cleanup_review.checked.clear();
                 if all {
                     app.cleanup_review.checked.extend(
@@ -3596,21 +3923,12 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                 }
             }
             let count = app.cleanup_review.checked.len();
-            let bytes = if count == total {
-                app.cleanup_review.basket.bytes()
-            } else {
-                app.cleanup_review
-                    .checked
-                    .iter()
-                    .filter_map(|p| app.cleanup_review.basket.get(p))
-                    .fold(0u64, |sum, entry| sum.saturating_add(entry.bytes))
-            };
-            ui.label(label(
-                format!("{count} of {total} selected · {} recorded", size(bytes)),
-                SILVER,
-                12.0,
-            ))
-            .on_hover_text("Recorded item sizes can include shared storage and nested selections.");
+            let review = &mut app.cleanup_review;
+            let totals = review.selection_summary.get_or_insert_with(|| review.basket.totals(&review.checked));
+            ui.label(label(format!("{count} of {total} selected · {} recorded",size(totals.bytes)),SILVER,12.0))
+                .on_hover_text("Each selected path counts once. Shared blocks, snapshots and Trash can retain the allocation.");
+            if totals.covered > 0 { ui.weak(format!("{} covered by another selection",totals.covered)); }
+            if totals.unmeasured > 0 { ui.weak(format!("{} unmeasured",totals.unmeasured)); }
         });
         ui.horizontal_wrapped(|ui| {
             let count = app.cleanup_review.checked.len();
@@ -3655,6 +3973,37 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     let mut inspect = None;
     let mut scan_location = None;
     let review = &mut app.cleanup_review;
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Order");
+        for (i, title) in ["Largest", "Parent folder", "Review source"]
+            .into_iter()
+            .enumerate()
+        {
+            ui.selectable_value(&mut review.basket_order, i, title);
+        }
+    });
+    let items = review.basket.entries();
+    if review
+        .sorted_basket
+        .as_ref()
+        .is_none_or(|(rev, sort, _)| *rev != review.basket.revision || *sort != review.basket_order)
+    {
+        let mut rows: Vec<_> = (0..items.len()).collect();
+        rows.sort_unstable_by(|&a, &b| {
+            let (a, b) = (&items[a], &items[b]);
+            match review.basket_order {
+                1 => a.path.parent().cmp(&b.path.parent()),
+                2 => a.reason.cmp(&b.reason),
+                _ => a
+                    .size_unknown
+                    .cmp(&b.size_unknown)
+                    .then_with(|| b.bytes.cmp(&a.bytes)),
+            }
+            .then_with(|| a.path.cmp(&b.path))
+        });
+        review.sorted_basket = Some((review.basket.revision, review.basket_order, rows));
+    }
+    let order = &review.sorted_basket.as_ref().unwrap().2;
     ScrollArea::vertical()
         .id_salt("cleanup-basket")
         .max_height(
@@ -3664,7 +4013,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         )
         .show_rows(ui, 73.0, review.basket.len(), |ui, visible| {
             for row in visible {
-                let entry = &review.basket.entries()[row];
+                let entry = &items[order[row]];
                 let path = &entry.path;
                 let indexed = scan.and_then(|s| s.index.find_alias(path).map(|id| (&s.index, id)));
                 ui.push_id(path, |ui| {
@@ -3684,6 +4033,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                         inspect = indexed.map(|(_, id)| id);
                     }
                     if selected != review.checked.contains(path) {
+                        review.selection_summary=None;
                         if selected {
                             review.checked.insert(path.clone());
                         } else {
@@ -3765,8 +4115,6 @@ fn dialogs(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
     }
     if let Some(scan) = scan {
         finder_review_dialog(app, ctx, &scan.index);
-    }
-    if let Some(scan) = scan {
         selection_window(app, ctx, &scan.index);
         inspector_window(app, ctx, &scan.index);
         finder_outcomes(app, ctx);
@@ -4261,7 +4609,7 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
     let panel = if permanent {
         visual::surface(Color32::from_rgb(34, 17, 20)).stroke(Stroke::new(1.5, RED))
     } else {
-        frame()
+        visual::surface(PANEL)
     };
     let modal = egui::Modal::new(WidgetId::unique("finder-removal-review")).frame(panel).show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 48.0).clamp(180.0, 680.0));
@@ -4519,6 +4867,21 @@ fn scope_dialog(app: &mut App, ctx: &Context) {
                     location_choice(ui, &mut app.scope_draft, Path::new("/Applications"), "Applications");
                     location_choice(ui, &mut app.scope_draft, Path::new("/System/Volumes/Data"), "Mac data volume");
                 }
+                if !app.scope_draft.is_empty() {
+                    ui.separator();
+                    ui.label(label("Selected", WHITE, 13.0));
+                    app.scope_draft.retain(|path| {
+                        let mut keep = true;
+                        visual::trailing(ui, |ui| {
+                            keep = !ui.small_button("Remove").clicked();
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let name = path.display().to_string();
+                                visual::line(ui, &name, SILVER, 12.0).on_hover_text(name);
+                            });
+                        });
+                        keep
+                    });
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(label("Mounted volumes", WHITE, 14.0));
@@ -4554,21 +4917,6 @@ fn scope_dialog(app: &mut App, ctx: &Context) {
                         }
                     });
                 });
-                if !app.scope_draft.is_empty() {
-                    ui.separator();
-                    ui.label(label("Selected", WHITE, 13.0));
-                    app.scope_draft.retain(|path| {
-                        let mut keep = true;
-                        visual::trailing(ui, |ui| {
-                            keep = !ui.small_button("Remove").clicked();
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let name = path.display().to_string();
-                                visual::line(ui, &name, SILVER, 12.0).on_hover_text(name);
-                            });
-                        });
-                        keep
-                    });
-                }
             });
         ui.separator();
         let overlaps = app.scope_draft.iter().enumerate().any(|(i, path)|
@@ -4578,7 +4926,7 @@ fn scope_dialog(app: &mut App, ctx: &Context) {
         }
         ui.horizontal_wrapped(|ui| {
             scan = ui.add_enabled(!app.scope_draft.is_empty() && !overlaps && app.scan_job.is_none(),
-                primary("Scan selected locations")).clicked();
+                visual::command(true, "Scan selected locations")).clicked();
             #[cfg(target_os = "macos")]
             { system = ui.button("Scan entire system").clicked(); }
         });
@@ -4619,33 +4967,48 @@ fn preferences(app: &mut App, ctx: &Context) {
             if let Some(error) = &app.settings_error {
                 ui.label(label(error, SILVER, 11.0));
             }
-            #[cfg(target_os = "macos")]
-            {
-                ui.collapsing("Permissions and AI connection", |ui| {
-                    crate::launch::permissions(app, ui);
-                    ui.separator();
-                    crate::launch::ai_connection(app, ui);
-                });
-                menu_bar_preferences(app, ui);
-            }
-            #[cfg(target_os = "macos")]
-            ui.collapsing("Security monitoring", |ui| {
-                app.security.monitoring_preferences(ui)
+            ui.horizontal_wrapped(|ui| {
+                for (id,name) in [(0,"General"), (1,"Storage"), (2,"Scanning"), (3,"Protection & verification"), (4,"Developer & AI"), (5,"AI assistant"), (6,"Security"), (7,"Stored data"), (8,"About")] {
+                    if cfg!(target_os = "macos") || !matches!(id, 0 | 5 | 6) {
+                        ui.selectable_value(&mut app.preferences_category, id, name);
+                    }
+                }
             });
-            if let Some(scan) = app.scan.clone().filter(|_| app.results_current()) {
-                crate::intelligence_view::monitoring(app, ui, &scan);
+            ui.separator();
+            match app.preferences_category {
+                #[cfg(target_os = "macos")]
+                0 => { menu_bar_preferences(app,ui); return; },
+                1 => {
+                    ui.label("Volume capacity is shown in decimal GB. Scanned files use binary KiB, MiB and GiB.");
+                    #[cfg(target_os = "macos")]
+                    ui.weak("Available capacity updates as macOS reports changes. The menu bar shares the same measurements.");
+                    if let Some(scan) = app.scan.clone().filter(|_| app.results_current()) { crate::intelligence_view::monitoring(app,ui,&scan); }
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                2 => crate::launch::permissions(app,ui),
+                4 => { crate::workspace_view::rules(app,ui); return; }
+                #[cfg(target_os = "macos")]
+                5 => { crate::launch::ai_connection(app,ui); return; }
+                #[cfg(target_os = "macos")]
+                6 => { app.security.monitoring_preferences(ui); return; }
+                7 => { privacy_panel(app,ui); return; }
+                8 => {
+                    ui.heading(format!("Open-GDU {}",env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("GDU {} · {}",open_gdu::gdu::VERSION,std::env::consts::ARCH));
+                    ui.hyperlink_to("Source, installation and releases","https://github.com/datasound-projects/open-gdu");
+                    ui.label(format!("License · {}",env!("CARGO_PKG_LICENSE")));
+                    return;
+                }
+                _ => {}
             }
-            privacy_panel(app, ui);
             ui.add_enabled_ui(
                 app.settings_error.is_none() && app.dup_job.is_none() && app.scan_job.is_none(),
                 |ui| {
-                    ui.label(label("SCANS AND VERIFICATION", GREEN, 10.0));
-                    let mut changed = ui
-                        .checkbox(
-                            &mut app.settings.sequential,
-                            "Sequential scan for rotating drives",
-                        )
-                        .changed();
+                    let mut changed = false;
+                    if app.preferences_category == 2 {
+                    ui.label(label("Scan performance", WHITE, 14.0));
+                    changed |= ui.checkbox(&mut app.settings.sequential, "Sequential scan for rotating drives").changed();
                     if cfg!(target_os = "linux") {
                         changed |= ui
                             .checkbox(
@@ -4666,6 +5029,8 @@ fn preferences(app: &mut App, ctx: &Context) {
                         MUTED,
                         11.0,
                     ));
+                    } else {
+                    ui.heading("Duplicate verification");
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut app.settings.duplicate_mib_per_second)
@@ -4691,7 +5056,8 @@ fn preferences(app: &mut App, ctx: &Context) {
                         11.0,
                     ));
                     ui.separator();
-                    ui.label(label("PATH RULES", GREEN, 10.0));
+                    }
+                    ui.label(label("Path rules", WHITE, 14.0));
                     ui.horizontal(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut app.settings_path)
@@ -4706,22 +5072,19 @@ fn preferences(app: &mut App, ctx: &Context) {
                     });
                     ui.horizontal_wrapped(|ui| {
                         let raw = PathBuf::from(app.settings_path.trim());
-                        let candidate = raw
-                            .is_absolute()
-                            .then(|| platform::canonical(&raw).unwrap_or_else(|_| raw.clone()));
-                        if action_button(ui, "Exclude from future scans", candidate.is_some())
+                        let resolve = || platform::canonical(&raw).unwrap_or_else(|_| raw.clone());
+                        let valid = raw.is_absolute();
+                        if action_button(ui, "Exclude from future scans", valid)
                             .clicked()
-                            && let Some(path) = candidate.clone()
-                            && !app.settings.exclusions.contains(&path)
+                            && !app.settings.exclusions.contains(&resolve())
                         {
-                            app.settings.exclusions.push(path);
+                            app.settings.exclusions.push(resolve());
                             changed = true;
                         }
-                        if action_button(ui, "Protect from changes", candidate.is_some()).clicked()
-                            && let Some(path) = candidate.clone()
-                            && !app.settings.protected.contains(&path)
+                        if action_button(ui, "Protect from changes", valid).clicked()
+                            && !app.settings.protected.contains(&resolve())
                         {
-                            app.settings.protected.push(path);
+                            app.settings.protected.push(resolve());
                             changed = true;
                         }
                         ui.add(
@@ -4732,13 +5095,13 @@ fn preferences(app: &mut App, ctx: &Context) {
                         if action_button(
                             ui,
                             "Assign category",
-                            candidate.is_some()
+                            valid
                                 && !app.settings_category.trim().is_empty()
                                 && app.settings.categories.len() < 100,
                         )
                         .clicked()
-                            && let Some(path) = candidate
                         {
+                            let path = resolve();
                             app.settings.categories.retain(|c| c.prefix != path);
                             app.settings.categories.push(CustomCategory {
                                 prefix: path,
@@ -4808,7 +5171,7 @@ fn preferences(app: &mut App, ctx: &Context) {
 
 #[cfg(target_os = "macos")]
 fn menu_bar_preferences(app: &mut App, ui: &mut Ui) {
-    ui.collapsing("Menu bar storage monitor", |ui| {
+    egui::CollapsingHeader::new("Menu bar storage monitor").default_open(true).show(ui, |ui| {
         ui.add_enabled_ui(app.settings_error.is_none(), |ui| {
             let settings = &mut app.settings.menu_bar;
             let mut changed = ui.checkbox(&mut settings.enabled, "Show storage in the menu bar").changed();
@@ -4833,14 +5196,14 @@ fn menu_bar_preferences(app: &mut App, ui: &mut Ui) {
                     ui.label(label(&app.menu_bar.login_error, SILVER, 11.0));
                 }
             }
-            ui.label(label("Samples free space once a minute while Open-GDU runs. Workspace totals come from the last GDU scan.", MUTED, 11.0));
+            ui.label(label("Uses the same live volume measurement as Overview. Workspace totals come from the last completed scan.", MUTED, 11.0));
         });
     });
 }
 
 fn privacy_panel(app: &mut App, ui: &mut Ui) {
     use open_gdu::history::StoredData;
-    ui.collapsing("Privacy and stored data", |ui| {
+    egui::CollapsingHeader::new("Privacy and stored data").default_open(true).show(ui, |ui| {
         ui.label("Saved scans, removal history and optional fingerprints stay on this Mac. ChatGPT receives information only after you review a request.");
         let idle = app.stored_data_idle();
         let settings_ready = app.settings_error.is_none();
@@ -4871,7 +5234,7 @@ fn privacy_panel(app: &mut App, ui: &mut Ui) {
     let mut confirmed = false;
     let mut cancelled = false;
     let modal = egui::Modal::new(WidgetId::unique("clear-local-state"))
-        .frame(frame())
+        .frame(visual::surface(PANEL))
         .show(ui.ctx(), |ui| {
             ui.heading(format!("Clear {}?", kind.name().to_lowercase()));
             ui.label("This removes Open-GDU’s stored records for this category from this Mac.");

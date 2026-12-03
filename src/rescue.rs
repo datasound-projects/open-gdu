@@ -244,6 +244,17 @@ pub struct Plan {
     pub actions_allowed: bool,
 }
 
+impl Plan {
+    /// Rank recoverable copies against the shortfall on this volume.
+    pub fn target_available(&mut self, desired: u64, available: u64) {
+        let needed = desired.saturating_sub(available);
+        if self.target != needed {
+            self.target = needed;
+            (self.suggested, self.credited) = target_plan(&self.items, needed);
+        }
+    }
+}
+
 fn classify(index: &Index, id: Id, duplicate: bool) -> Option<Kind> {
     let n = index.get(id);
     if duplicate {
@@ -601,6 +612,28 @@ mod tests {
             upper,
             cleanup: None,
         }
+    }
+    #[test]
+    fn available_goal_only_selects_copies_for_the_remaining_bytes() {
+        let mut plan = Plan {
+            items: vec![item(1, 80), item(2, 20)],
+            suggested: vec![],
+            target: 0,
+            credited: 0,
+            shortlisted: [0; 9],
+            truncated: false,
+            actions_allowed: true,
+        };
+        plan.target_available(100, 80);
+        assert_eq!(
+            (plan.target, plan.credited, plan.suggested.as_slice()),
+            (20, 20, [2].as_slice())
+        );
+        plan.target_available(100, 120);
+        assert_eq!(
+            (plan.target, plan.credited, plan.suggested.len()),
+            (0, 0, 0)
+        );
     }
     #[test]
     fn optimizer_prefers_smallest_single_fit_and_reports_shortfall() {

@@ -31,7 +31,7 @@ pub(crate) fn onboarding(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 9.0;
         ui.heading(label("Set up Open-GDU", WHITE, 29.0));
         ui.label(label(
-            "You can change these settings in Preferences.",
+            "Set disk access for scanning. You can connect the assistant now or later in Preferences.",
             MUTED,
             13.0,
         ));
@@ -199,6 +199,9 @@ pub(crate) fn selection(app: &mut App, ui: &mut Ui) {
         .clicked()
         {
             views::scan_chosen_folders(app, ui.ctx());
+        }
+        if !app.snapshots.is_empty() && ui.button("Open saved scan history").clicked() {
+            app.show_snapshot = true;
         }
     });
 }

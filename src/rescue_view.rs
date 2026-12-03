@@ -150,7 +150,7 @@ pub fn poll(app: &mut App) {
 }
 
 pub fn empty(app: &mut App, ui: &mut Ui) {
-    ui.heading(label("Free up a target amount", WHITE, 27.0).strong());
+    ui.heading(label("Available-space target", WHITE, 27.0).strong());
     ui.label("Scan a folder or drive to see recovery opportunities.");
     ui.horizontal_wrapped(|ui| {
         if ui.button("Choose scan scope").clicked() {
@@ -164,7 +164,7 @@ pub fn empty(app: &mut App, ui: &mut Ui) {
 }
 
 pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
-    ui.heading(label("Free up a target amount", WHITE, 27.0).strong());
+    ui.heading(label("Available-space target", WHITE, 27.0).strong());
     if app.settings_error.is_some() {
         ui.label("Storage Rescue is unavailable until protection settings can be loaded.");
         return;
@@ -205,7 +205,7 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
                     }
                 });
         }
-        ui.label("Target");
+        ui.label("Desired available space");
         changed |= ui
             .add(
                 egui::DragValue::new(&mut config.target_gb)
@@ -490,18 +490,35 @@ fn render_plan(app: &mut App, ui: &mut Ui, scan: &Scan, capacity: Option<(u64, u
         .is_some_and(|source| source.current(app));
     let can_review = current && app.finder_review_ready();
     let state = &mut app.rescue;
-    let plan = state.plan.as_ref().unwrap();
+    let desired = state
+        .source
+        .as_ref()
+        .expect("plan has a source")
+        .preferences
+        .target();
+    let plan = state.plan.as_mut().unwrap();
+    if let Some((available, _)) = capacity {
+        plan.target_available(desired, available);
+    }
+
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         ui.heading("Recovery plan");
-        ui.label(format!(
-            "Up to {} toward {} GB",
-            size(plan.credited),
-            plan.target / rescue::GB
-        ));
+        if let Some((available, _)) = capacity {
+            let progress = (available as f64 / desired.max(1) as f64).min(1.0) as f32;
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(180.0)
+                    .text(format!(
+                        "{} of {} available",
+                        open_gdu::model::disk_gb(available),
+                        open_gdu::model::disk_gb(desired)
+                    )),
+            );
+        }
         if ui
             .add_enabled(
-                !plan.suggested.is_empty(),
+                capacity.is_some() && !plan.suggested.is_empty(),
                 egui::Button::new("Select suggested"),
             )
             .clicked()
@@ -518,7 +535,11 @@ fn render_plan(app: &mut App, ui: &mut Ui, scan: &Scan, capacity: Option<(u64, u
             state.selected.clear();
         }
     });
-    if plan.credited < plan.target {
+    if capacity.is_none() {
+        ui.weak("Available capacity is unknown for this volume. The shortfall cannot be measured.");
+    } else if plan.target == 0 {
+        ui.label(label("This volume already meets your target.", GREEN, 13.0));
+    } else if plan.credited < plan.target {
         ui.label(label(
             format!(
                 "Short by at least {} with the available evidence",
@@ -534,7 +555,7 @@ fn render_plan(app: &mut App, ui: &mut Ui, scan: &Scan, capacity: Option<(u64, u
         } else {
             "Advisory plan. A complete local scan with volume and policy evidence is required for Trash review."
         });
-    } else if plan.credited == 0 {
+    } else if plan.target > 0 && plan.credited == 0 {
         ui.label(
             "No separately allocated, byte-verified installer copies qualify for Trash review.",
         );
@@ -559,6 +580,17 @@ fn render_plan(app: &mut App, ui: &mut Ui, scan: &Scan, capacity: Option<(u64, u
             )
         });
     ui.separator();
+    if let Some((available, _)) = capacity {
+        let needed = desired.saturating_sub(available);
+        if needed > 0 {
+            ui.label(format!(
+                "{} needed · Up to {} selected · At least {} still to find",
+                open_gdu::model::disk_gb(needed),
+                open_gdu::model::disk_gb(totals.2),
+                open_gdu::model::disk_gb(needed.saturating_sub(totals.2))
+            ));
+        }
+    }
     if !selected.is_empty() {
         ui.collapsing("Estimated impact of this selection", |ui| {
             ui.label(format!(

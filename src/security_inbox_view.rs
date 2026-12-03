@@ -476,6 +476,12 @@ impl InboxUi {
                 color(o.severity),
                 11.0,
             ));
+            ui.weak(format!(
+                "{} · First {} · Latest {}",
+                target(o.pid, o.port),
+                open_gdu::model::utc_minute(event.first),
+                open_gdu::model::utc_minute(event.last)
+            ));
             ui.add_space(5.);
             ui.label(label("What was observed", WHITE, 12.).strong());
             ui.label(plain(o.rule));
@@ -562,13 +568,7 @@ impl InboxUi {
                 });
             });
             ui.collapsing("Technical evidence", |ui| {
-            ui.label(format!(
-                "{} · {} observation{} · First observed {}",
-                target(o.pid, o.port),
-                event.count,
-                if event.count == 1 { "" } else { "s" },
-                crate::security_view::timestamp(event.first)
-            ));
+                ui.label(format!("{} recorded observations",event.count));
                 ui.label("Collector coverage excludes private permission grants and actual camera, microphone, screen and keyboard activity.");
                 ui.label(o.rule.method());
                 for (caption, observed) in [

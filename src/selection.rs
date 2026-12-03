@@ -17,7 +17,14 @@ pub const BASKET_LIMIT: usize = 10_000;
 pub struct Basket {
     entries: Vec<Target>,
     paths: HashMap<PathBuf, usize>,
-    bytes: u64,
+    pub revision: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct BasketTotals {
+    pub bytes: u64,
+    pub covered: usize,
+    pub unmeasured: usize,
 }
 
 impl Basket {
@@ -30,8 +37,36 @@ impl Basket {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    pub fn totals<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> BasketTotals {
+        let mut items: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| self.get(path))
+            .collect();
+        items.sort_unstable_by_key(|item| {
+            (
+                open_gdu::platform::volume_alias(&item.path),
+                item.size_unknown,
+                std::cmp::Reverse(item.bytes),
+            )
+        });
+        let mut outer: Option<&Path> = None;
+        let mut result = BasketTotals::default();
+        for item in items {
+            let path = open_gdu::platform::volume_alias(&item.path);
+            if outer.is_some_and(|parent| path.starts_with(parent)) {
+                result.covered += 1;
+            } else if item.size_unknown {
+                result.unmeasured += 1;
+            } else {
+                result.bytes = result.bytes.saturating_add(item.bytes);
+                outer = Some(path);
+            }
+        }
+        result
+    }
+    #[cfg(test)]
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        self.totals(self.paths.keys()).bytes
     }
     pub fn get(&self, path: &Path) -> Option<&Target> {
         self.paths.get(path).map(|&index| &self.entries[index])
@@ -39,27 +74,23 @@ impl Basket {
     pub fn insert(&mut self, mut target: Target) -> bool {
         if let Some(&position) = self.paths.get(&target.path) {
             target.merge_evidence(&self.entries[position]);
-            self.bytes = self
-                .bytes
-                .saturating_sub(self.entries[position].bytes)
-                .saturating_add(target.bytes);
             self.entries[position] = target;
         } else {
             if self.len() == BASKET_LIMIT {
                 return false;
             }
             self.paths.insert(target.path.clone(), self.entries.len());
-            self.bytes = self.bytes.saturating_add(target.bytes);
             self.entries.push(target);
         }
+        self.revision = self.revision.wrapping_add(1);
         true
     }
     pub fn remove(&mut self, path: &Path) -> bool {
         let Some(index) = self.paths.remove(path) else {
             return false;
         };
-        let target = self.entries.swap_remove(index);
-        self.bytes = self.bytes.saturating_sub(target.bytes);
+        self.entries.swap_remove(index);
+        self.revision = self.revision.wrapping_add(1);
         if let Some(moved) = self.entries.get(index) {
             *self.paths.get_mut(&moved.path).expect("queued path") = index;
         }
@@ -68,7 +99,7 @@ impl Basket {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.paths.clear();
-        self.bytes = 0;
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -186,6 +217,26 @@ pub struct Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn basket_totals_count_only_selected_outer_paths_and_flag_missing_sizes() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let mut basket = Basket::default();
+        for (name, bytes, missing) in [
+            ("model", 100, false),
+            ("model/weights", 80, false),
+            ("models", 30, false),
+            ("unknown", 0, true),
+        ] {
+            let mut item = Target::bookmark(base.join(name), bytes, false, "Fixture".into());
+            item.size_unknown = missing;
+            basket.insert(item);
+        }
+        let all = basket.totals(basket.paths.keys());
+        assert_eq!((all.bytes, all.covered, all.unmeasured), (130, 1, 1));
+        let child = base.join("model/weights");
+        assert_eq!(basket.totals([&child]).bytes, 80);
+    }
     #[test]
     fn selection_is_sorted_and_deduplicates_merges_and_toggles() {
         let mut selected = Selection::default().merged(vec![9, 3, 9, 1]);

@@ -38,6 +38,7 @@ struct State {
     immediate: bool,
     estimate_requested: bool,
     estimate_at: Option<Instant>,
+    measured_at: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -74,6 +75,7 @@ impl Monitor {
                 immediate: true,
                 estimate_requested: false,
                 estimate_at: None,
+                measured_at: None,
             })),
             tx,
         };
@@ -127,6 +129,19 @@ impl Monitor {
         self.signal.refresh();
     }
 
+    pub fn startup_sample(&self) -> Option<(i64, Arc<Volume>)> {
+        let state = self.signal.state.lock().unwrap();
+        let value = state.value.as_ref()?;
+        if !matches!(value.mount.to_str(), Some("/" | "/System/Volumes/Data")) {
+            return None;
+        }
+        Some((state.measured_at?, value.clone()))
+    }
+
+    pub fn measured_at(&self) -> Option<i64> {
+        self.signal.state.lock().unwrap().measured_at
+    }
+
     pub fn request_estimate(&self) {
         let mut s = self.signal.state.lock().unwrap();
         if s.estimate_at.is_none_or(|t| t.elapsed() >= ACTIVE) {
@@ -164,6 +179,7 @@ impl Monitor {
             uuid,
         });
         state.value = None;
+        state.measured_at = None;
         state.estimate_at = None;
         state.estimate_requested = false;
         state.immediate = true;
@@ -226,6 +242,7 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
             new.important = old.important;
         }
         let changed = before.map(display_key) != current.as_ref().map(display_key);
+        s.measured_at = current.as_ref().map(|_| open_gdu::model::now());
         s.value = current.map(Arc::new);
         drop(s);
         if changed {

@@ -58,6 +58,7 @@ pub enum MapHit<K> {
 }
 
 pub struct DirectoryMap {
+    pub ranked: [Vec<Id>; 2],
     pub tiles: Vec<Tile<Id>>,
     pub ring_segments: Vec<RingSegment>,
     pub children: usize,
@@ -538,6 +539,7 @@ fn directory_tiles(
         }
     }
     Ok(DirectoryMap {
+        ranked: Default::default(),
         tiles,
         ring_segments: Vec::new(),
         children: entries,
@@ -553,6 +555,9 @@ pub fn directory_map(
     cancel: &AtomicBool,
 ) -> Result<DirectoryMap, String> {
     let mut map = directory_tiles(index, folder, if hierarchy { 16 } else { 36 }, cancel)?;
+    if let Some(id) = folder.filter(|&id| index.get(id).parent.is_some() || index.roots.len() > 1) {
+        map.ranked = index.ranked_descendants(id, cancel)?;
+    }
     if !hierarchy {
         return Ok(map);
     }

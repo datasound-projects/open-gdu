@@ -105,6 +105,7 @@ impl DateField {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
     pub parent: Option<Id>,
+    pub expanded: Arc<std::collections::BTreeSet<Id>>,
     pub global: bool,
     pub include_roots: bool,
     pub query: String,
@@ -135,6 +136,7 @@ impl Default for Filter {
     fn default() -> Self {
         Self {
             parent: None,
+            expanded: Arc::default(),
             global: false,
             include_roots: false,
             query: String::new(),
@@ -177,6 +179,26 @@ pub const PRESETS: &[&str] = &[
 ];
 
 impl Filter {
+    pub fn hierarchical(&self) -> bool {
+        !self.global
+            && !self.within_folder
+            && self.query.trim().is_empty()
+            && self.category.is_none()
+            && self.native_category.is_none()
+            && self.extension.is_empty()
+            && !self.duplicates_only
+            && !self.cleanup
+            && !self.downloads
+            && self.kind == 0
+            && self.min_mib == 0
+            && self.max_mib == 0
+            && self.min_days == 0
+            && self.max_days == 0
+            && self.from.is_empty()
+            && self.to.is_empty()
+            && self.group == GroupBy::None
+    }
+
     pub fn preset(&mut self, i: usize) {
         let query = std::mem::take(&mut self.query);
         *self = Self {
@@ -451,6 +473,25 @@ fn matching_rows(
                 .ids()
                 .filter(|&i| filter.include_roots || index.get(i).parent.is_some()),
         )
+    } else if filter.hierarchical() && !filter.expanded.is_empty() {
+        let children: Box<dyn Iterator<Item = Id>> = match filter.parent {
+            Some(id) => Box::new(index.children(id)),
+            None => Box::new(index.roots.iter().copied()),
+        };
+        let branches = filter.expanded.iter().copied().filter(|&id| {
+            (id as usize) < index.nodes.len()
+                && index.get(id).folder
+                && Some(id) != filter.parent
+                && filter
+                    .parent
+                    .is_none_or(|root| id > root && id < index.get(root).end)
+                && index
+                    .ancestors(id)
+                    .skip(1)
+                    .take_while(|&p| Some(p) != filter.parent)
+                    .all(|p| filter.expanded.contains(&p))
+        });
+        Box::new(children.chain(branches.flat_map(|id| index.children(id))))
     } else if let Some(f) = filter.parent {
         Box::new(index.children(f))
     } else {
@@ -713,6 +754,27 @@ fn matching_rows(
     });
     if cancel.load(AtomicOrdering::Relaxed) {
         return Err("Cancelled".into());
+    }
+    if filter.hierarchical() && !filter.expanded.is_empty() {
+        // Siblings already follow the user's sort. Emit each branch directly below its parent.
+        let mut children = HashMap::<Option<Id>, Vec<Id>>::new();
+        for (i, id) in ids.drain(..).enumerate() {
+            if i.is_multiple_of(2048) && cancel.load(AtomicOrdering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            children.entry(index.get(id).parent).or_default().push(id);
+        }
+        let mut pending = children.remove(&filter.parent).unwrap_or_default();
+        pending.reverse();
+        while let Some(id) = pending.pop() {
+            if ids.len().is_multiple_of(2048) && cancel.load(AtomicOrdering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            ids.push(id);
+            if let Some(branch) = children.remove(&Some(id)) {
+                pending.extend(branch.into_iter().rev());
+            }
+        }
     }
     if filter.chart {
         if let Some(observed) = observed {

@@ -1,3 +1,9 @@
+## Open-GDU 0.11.0 source release
+
+The installation ZIP includes the app source and installer for Apple Silicon and Intel. Follow the two Terminal commands in the [README](../README.md#run-on-macos). Existing settings, saved scans and the cleanup basket use the same local data format.
+
+Overview, Explore, Cleanup, Security Inbox and Preferences share navigation and local evidence. Review the [interface and validation matrix](UI-VALIDATION.md) for the routes, fixture tests, benchmark results and platform limits.
+
 ## Open-GDU 0.10.6 source release
 
 **Overview → Available now** shows the bytes available for ordinary writes on the selected volume. **Volume occupied** uses the volume’s total minus physically free blocks. Both cards use decimal GB. **Scanned allocation** uses GiB and retains the date and scope of the GDU scan.

@@ -174,7 +174,7 @@ fn widgets(ctx: &Context, output: &FullOutput) -> Vec<Widget> {
         let name = node
             .label()
             .or_else(|| {
-                (node.role() == egui::Role::Label)
+                matches!(node.role(), egui::Role::Label | egui::Role::ComboBox)
                     .then(|| node.value())
                     .flatten()
             })

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.0
+
+- Overview shows live disk measurements, growth since a comparable scan, rule matches and largest files or folders within the selected location.
+- Explore remembers the last tab and valid file selection. Expand folders in place, inspect ranked items with their parent paths, or select an age band to see its files.
+- Applications ranks measured bundles and identified related data. Developer & AI shows provider-scoped totals and distinguishes build output from original work.
+- Cleanup counts nested selections once, separates rebuildable suggestions from items needing inspection, and filters operation history. Space target uses the additional space needed to reach the desired available capacity.
+- Preferences groups existing settings by task. The menu bar links directly to Overview, Cleanup and Scan history. The assistant offers page-specific questions and still asks before sending evidence.
+
 ## 0.10.6
 
 - Overview and Storage Rescue refresh volume capacity after file operations, foregrounding, wake and external disk activity. File allocation and charts still describe the saved GDU scan.

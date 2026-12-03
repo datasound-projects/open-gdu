@@ -4,7 +4,7 @@ use crate::{
 };
 use eframe::egui::{
     Align, Align2, Color32, Context, FontId, Frame, Layout, Margin, Painter, Pos2, Response,
-    RichText, Stroke, Ui, WidgetText, Window,
+    RichText, Stroke, Ui, Window,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
@@ -29,10 +29,11 @@ pub fn full_card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-pub fn dialog<'open>(ctx: &Context, title: impl Into<WidgetText>, preferred: f32) -> Window<'open> {
+pub fn dialog<'open>(ctx: &Context, title: &str, preferred: f32) -> Window<'open> {
     let area = ctx.content_rect();
     let width = (area.width() - 48.0).clamp(260.0, preferred);
     Window::new(title)
+        .id(eframe::egui::Id::unique(title))
         .default_width(width)
         .max_width((area.width() - 36.0).max(width))
         .max_height((area.height() - 90.0).max(260.0))

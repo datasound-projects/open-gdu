@@ -1,10 +1,11 @@
 use crate::{
     app::{Job, label},
-    charts::{AMBER, BRIGHT, EDGE, GREEN, MUTED, SILVER, category_color, mono},
+    charts::{AMBER, BRIGHT, EDGE, GREEN, MUTED, SILVER, WHITE, category_color, mono},
     selection::Selection,
 };
 use eframe::egui::{
-    Align2, Color32, CursorIcon, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align2, Color32, CursorIcon, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2,
+    vec2,
 };
 use open_gdu::{
     age_clusters::{self, Cluster, Dimension},
@@ -26,6 +27,7 @@ pub enum Mode {
     #[default]
     Timeline,
     Density,
+    Distribution,
     Clusters,
 }
 
@@ -233,6 +235,7 @@ pub struct AgePlot {
     pub elapsed: bool,
     scale: Scale,
     cached_cells: Option<CachedCells>,
+    age_bands: Option<(i64, Vec<Cell>)>,
     select: bool,
     axis: Axis,
     view: Option<View>,
@@ -273,6 +276,7 @@ impl AgePlot {
             return;
         }
         self.source.clone_from(&rows.spatial);
+        self.age_bands = None;
         self.clusters = None;
         self.cluster_job = None;
         self.cluster_error = None;
@@ -913,6 +917,88 @@ impl AgePlot {
         });
         if let Some(message) = self.zoom_error {
             ui.label(label(message, AMBER, 10.5));
+        }
+        action
+    }
+
+    pub fn distribution(
+        &mut self,
+        ui: &mut Ui,
+        at: i64,
+        matched: usize,
+        date_field: DateField,
+    ) -> Option<PlotAction> {
+        let source = self.source.as_ref()?;
+        let Some(total) = source.summary() else {
+            ui.label("No dated items in this scope.");
+            return None;
+        };
+        let thresholds = [
+            at.saturating_sub(365 * DAY),
+            at.saturating_sub(90 * DAY),
+            at.saturating_sub(30 * DAY),
+            at,
+        ];
+        let band = |time| thresholds.partition_point(|&boundary| time > boundary);
+        let names = [
+            "1 year or older",
+            "90 days to 1 year",
+            "30 to 90 days",
+            "Last 30 days",
+            "After scan date",
+        ];
+        if self.age_bands.as_ref().is_none_or(|(time, _)| *time != at) {
+            self.age_bands = Some((at, source.bins(total.bounds, names.len(), |t, _| band(t))));
+        }
+        ui.label(
+            label(
+                format!("Allocation by age · {}", date_field.label()),
+                WHITE,
+                15.0,
+            )
+            .strong(),
+        );
+        ui.label(label(
+            format!(
+                "At {} · {} dated items · {} with unknown dates",
+                date(Some(at)),
+                crate::views::commas(total.count as usize),
+                crate::views::commas(matched.saturating_sub(total.count as usize))
+            ),
+            MUTED,
+            11.0,
+        ));
+        let mut action = None;
+        for cell in &self.age_bands.as_ref()?.1 {
+            let name = names[band(cell.bounds.time[0])];
+            ui.horizontal(|ui| {
+                let button = ui.add_sized(
+                    [ui.available_width().clamp(90.0, 145.0), 24.0],
+                    egui::Button::new(name).truncate(),
+                );
+                if button
+                    .on_hover_text(format!("Select all {} matching items", cell.count))
+                    .clicked()
+                {
+                    action = Some(PlotAction::Select(source.clone(), cell.bounds));
+                }
+                let share = cell.bytes as f64 / total.bytes.max(1) as f64;
+                ui.add(
+                    egui::ProgressBar::new(share as f32)
+                        .desired_width((ui.available_width() - 156.0).clamp(32.0, 480.0))
+                        .desired_height(7.0)
+                        .fill(GREEN),
+                );
+                ui.label(label(
+                    format!(
+                        "{} · {} items",
+                        size(cell.bytes),
+                        crate::views::commas(cell.count as usize)
+                    ),
+                    SILVER,
+                    11.5,
+                ));
+            });
         }
         action
     }
