@@ -408,7 +408,12 @@ mod tests {
         use open_gdu::scan_access::{Access, Report};
         let ctx = Context::default();
         let mut app = App::new(&ctx, vec![], View::Overview, None);
-        crate::app::navigation_tests::wait(&mut app, &ctx, 900., |app| !app.scan_access.checking());
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.scan_access.checking() && Instant::now() < until {
+            app.scan_access.tick(&ctx, true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.scan_access.checking());
         app.scan_access.report = Report {
             app: Access::Verified,
             helper: Access::Verified,
