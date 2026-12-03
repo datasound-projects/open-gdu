@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.5
+
+- Recheck app and scanner access from Preferences, scan errors or Scan coverage, including after a successful check.
+- Keep results from readable locations when another selected root is inaccessible or disconnects. Show skipped paths in coverage.
+- Restore AI credentials silently from Keychain and support a new browser sign-in after an app update changes access to an older credential.
+
 ## 0.10.4
 
 - The checked Cleanup basket supports Trash and permanent deletion for ordinary files, folders and third-party apps from a verified saved scan. File extensions and Developer & AI classifications no longer determine eligibility.

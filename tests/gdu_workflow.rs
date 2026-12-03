@@ -28,6 +28,39 @@ fn run(root: &Path, settings: Settings) -> gdu::Scan {
     .unwrap()
 }
 
+#[test]
+fn unavailable_location_preserves_accessible_results_and_records_partial_coverage() {
+    let fixture = tempdir().unwrap();
+    let parent = platform::canonical(fixture.path()).unwrap();
+    let available = parent.join("available");
+    put(&available.join("sample.txt"), b"fixture");
+    let missing = parent.join("detached");
+    let scan = gdu::scan(
+        vec![missing.clone(), available.clone()],
+        Settings::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(scan.roots.as_slice(), std::slice::from_ref(&available));
+    assert_eq!(scan.exports.len(), 1);
+    assert_eq!(scan.capacity.len(), 1);
+    assert_eq!(scan.index.roots.len(), 1);
+    assert!(scan.index.find(&available.join("sample.txt")).is_some());
+    assert!(scan.skipped_mounts.contains(&missing));
+    assert!(scan.warnings.iter().any(|w| w.contains("detached")));
+    let failures = gdu::scan(
+        vec![missing, parent.join("also absent")],
+        Settings::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(failures.contains("detached") && failures.contains("also absent"));
+}
+
 #[cfg(unix)]
 #[test]
 fn scan_rejects_a_location_that_disappears_before_indexing() {

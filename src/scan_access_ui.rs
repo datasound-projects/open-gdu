@@ -79,6 +79,11 @@ impl State {
         state
     }
 
+    pub fn review(&mut self, ctx: &Context) {
+        self.show = true;
+        self.refresh(ctx);
+    }
+
     pub fn checking(&self) -> bool {
         self.job.is_some()
     }
@@ -96,12 +101,9 @@ impl State {
     }
 
     pub fn refresh(&mut self, ctx: &Context) {
-        if self.job.is_none() {
-            self.start_check(ctx);
+        if self.job.is_some() {
+            return;
         }
-    }
-
-    fn start_check(&mut self, ctx: &Context) {
         self.last_check = Some(Instant::now());
         self.job = Some(Job::spawn(ctx, "Checking scan access", move |cancel, _| {
             Ok(scan_access::check(cancel))
@@ -118,7 +120,7 @@ impl State {
         if let Some(job) = self.job.take() {
             job.cancel();
         }
-        self.start_check(ctx);
+        self.refresh(ctx);
     }
 
     pub fn open_settings(&mut self, ctx: &Context) -> std::io::Result<()> {

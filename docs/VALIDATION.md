@@ -1,5 +1,11 @@
 # Validation and known limits
 
+## v0.10.5 scan access and Keychain
+
+On macOS, disposable protected-location fixtures exercised unknown, verified and restricted access for both the app and its scanner. With both probes verified, a scan of two folders retained the readable folder and recorded the denied one. Scanning the denied folder alone returned an error.
+
+Native Keychain tests used synthetic credentials. One session restored and refreshed across worker restarts. A second item allowed only its creating executable to read it. Open-GDU returned from that denial silently, preserved the registration, and stored and restored a new session for the same account. The tests removed their own credentials afterward.
+
 ## v0.10.4 checked basket
 
 On disposable APFS and Mac OS Extended volumes, a restored scan supplied the same mixed selection for both native Trash and permanent deletion. The test included an unsigned third-party app with framework links, model data, a disk image, a downloaded sync-folder file, project data, and hard links shared across selected and unselected paths. Each checked path disappeared from its original location, and the unselected files and protected item kept their contents. Denying Trash access restored the test folder. A separate APFS test permanently removed a selected scan root containing 24,002 files and checked that a sibling file survived.
