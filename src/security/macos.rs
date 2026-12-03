@@ -34,12 +34,7 @@ const MAX_PLIST_BYTES: usize = 128 << 10;
 const LOCAL_FS: &[&[u8]] = &[b"apfs", b"hfs", b"exfat", b"msdos", b"udf", b"cd9660"];
 
 pub(super) fn local(file: &File) -> Result<()> {
-    let mut stat = MaybeUninit::<libc::statfs>::uninit();
-    // The descriptor identifies the opened object, including after a path change.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let stat = unsafe { stat.assume_init() };
+    let stat = platform::filesystem(file)?;
     let kind = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }.to_bytes();
     ensure!(
         stat.f_flags & libc::MNT_LOCAL as u32 != 0 && LOCAL_FS.contains(&kind),

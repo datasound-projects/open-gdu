@@ -5,7 +5,6 @@ use std::{
     ffi::{CStr, CString},
     fs::{File, Metadata},
     io,
-    mem::MaybeUninit,
     os::{
         fd::AsRawFd,
         unix::{
@@ -220,10 +219,7 @@ impl Staging {
             meta.is_dir() && platform::live_fingerprint(&meta).identity == item.parent,
             "The original parent changed"
         );
-        let mut stats = MaybeUninit::<libc::statfs>::uninit();
-        let inspected = unsafe { libc::fstatfs(parent.as_raw_fd(), stats.as_mut_ptr()) };
-        ensure!(inspected == 0, "The volume could not be verified");
-        let stats = unsafe { stats.assume_init() };
+        let stats = platform::filesystem(&parent).context("The volume could not be verified")?;
         let kind = unsafe { CStr::from_ptr(stats.f_fstypename.as_ptr()) };
         ensure!(
             (kind == c"apfs" || kind == c"hfs")

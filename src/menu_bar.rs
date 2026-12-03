@@ -13,7 +13,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSError, NSString};
 use open_gdu::{
     growth, history,
-    model::{MenuBarSettings, now, size},
+    model::{MenuBarSettings, disk_gb, now, size},
     workspace::catalog::Module,
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ struct Sample {
     uuid: [u8; 16],
     total: u64,
     available: u64,
+    #[serde(default)]
+    free: Option<u64>,
 }
 
 impl Sample {
@@ -46,6 +48,7 @@ impl Sample {
             uuid: volume.uuid,
             total: volume.total,
             available: volume.available,
+            free: volume.free,
         })
     }
 
@@ -404,10 +407,15 @@ impl Monitor {
             let title = if let Some(sample) = &self.sample {
                 let low = settings.low_space(sample.available);
                 rows.push(format!(
-                    "{} available · {} occupied",
-                    size(sample.available),
-                    size(sample.total - sample.available)
+                    "{} available · {} total",
+                    disk_gb(sample.available),
+                    disk_gb(sample.total)
                 ));
+                if let Some(free) = sample.free
+                    && free != sample.available
+                {
+                    rows.push(format!("{} physically free", disk_gb(free)));
+                }
                 if low {
                     rows.push(format!("Low space · threshold {threshold} GiB"));
                 }
@@ -424,7 +432,7 @@ impl Monitor {
                 format!(
                     "{} {}",
                     if low { "⚠ GDU" } else { "GDU" },
-                    size(sample.available)
+                    disk_gb(sample.available)
                 )
             } else {
                 rows.push("Volume capacity unavailable".into());
@@ -554,6 +562,7 @@ mod tests {
         Sample {
             time,
             available,
+            free: Some(available),
             total: 100,
             uuid: [1; 16],
         }

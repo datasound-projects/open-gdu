@@ -11,6 +11,8 @@ mod duplicate_view;
 mod intelligence_view;
 mod launch;
 #[cfg(target_os = "macos")]
+mod live_capacity;
+#[cfg(target_os = "macos")]
 mod menu_bar;
 #[cfg(target_os = "macos")]
 mod preview_window;

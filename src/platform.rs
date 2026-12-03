@@ -235,6 +235,17 @@ pub fn cloud_location(path: &Path) -> bool {
     })
 }
 
+/// Query the filesystem holding the opened object, even if its path has since changed.
+#[cfg(target_os = "macos")]
+pub(crate) fn filesystem(file: &File) -> std::io::Result<libc::statfs> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut stat = MaybeUninit::uninit();
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
 #[cfg(target_os = "macos")]
 pub fn open_metadata(path: &Path) -> Result<(File, Metadata)> {
     use std::os::{macos::fs::MetadataExt, unix::fs::OpenOptionsExt};

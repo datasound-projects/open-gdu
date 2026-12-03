@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.6
+
+- Overview and Storage Rescue refresh volume capacity after file operations, foregrounding, wake and external disk activity. File allocation and charts still describe the saved GDU scan.
+- Volume cards use decimal GB. Hover over **Available now** for physical free space and macOS’s separate estimate for important writes. The selected volume contributes one reading, including on APFS volume groups.
+
 ## 0.10.5
 
 - Recheck app and scanner access from Preferences, scan errors or Scan coverage, including after a successful check.
