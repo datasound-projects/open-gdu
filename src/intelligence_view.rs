@@ -182,7 +182,9 @@ impl Intelligence {
                         },
                     ));
                 }
-                _ctx.request_repaint_after(Duration::from_secs(3));
+                if !_storage_busy && monitor.job.is_none() {
+                    _ctx.request_repaint_after(monitor.next_sample.saturating_duration_since(now));
+                }
             }
         }
     }
@@ -348,8 +350,8 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
             }
             let mut earlier = app.snapshot_number.min(app.snapshots.len() - 1);
             let mut later = app.intelligence.history_to.filter(|&i| i < app.snapshots.len());
-            let measure = current.map(|scan| Snapshot::measurement(scan, &[]));
-            let current_label = measure.as_ref().map_or_else(|| "Current scan unavailable".into(), |sample| format!("Current · {}", captured(sample)));
+            let measure = current.and(app.scan_measurement.clone());
+            let current_label = measure.as_deref().map_or_else(|| "Current scan unavailable".into(), |sample| format!("Current · {}", captured(sample)));
             let mut compare_requested = false;
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("growth-earlier")
@@ -373,7 +375,7 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
                             }
                         }
                     });
-                let reference = later.map(|id| &app.snapshots[id]).or(measure.as_ref());
+                let reference = later.map(|id| &app.snapshots[id]).or(measure.as_deref());
                 let available = reference.is_some_and(|end| app.snapshots[earlier].time < end.time && app.snapshots[earlier].same_scope(end) == Some(true));
                 compare_requested = ui
                     .add_enabled(available && app.comparison_job.is_none(), egui::Button::new("Compare scans"))
@@ -384,10 +386,10 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
                     if ui.button("Cancel comparison").clicked() { job.cancel(); }
                 }
             });
-            if let Some(reference) = later.map(|id| &app.snapshots[id]).or(measure.as_ref()) {
+            if let Some(reference) = later.map(|id| &app.snapshots[id]).or(measure.as_deref()) {
                 ui.label(label(format!("Scan scope · {}", reference.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")), SILVER, 11.0));
             }
-            if let Some(end) = later.map(|i| &app.snapshots[i]).or(measure.as_ref()) && end.time != app.snapshots[earlier].time {
+            if let Some(end) = later.map(|i| &app.snapshots[i]).or(measure.as_deref()) && end.time != app.snapshots[earlier].time {
                 if app.snapshots[earlier].same_scope(end) != Some(true) { ui.weak("These scans have different or unverified scope. Choose two comparable observations."); }
                 else { let days = (end.time - app.snapshots[earlier].time) as f64 / 86400.0; if days > 0. { ui.weak(format!("{days:.1} days between observations")); } }
             }
@@ -401,12 +403,7 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
                     app.assistant.prefill(ctx,&question);
                 }
             }
-            if earlier != app.snapshot_number || later != app.intelligence.history_to {
-                app.snapshot_number = earlier;
-                app.intelligence.history_to = later;
-                app.comparison = None;
-                app.comparison_job = None;
-            }
+            app.select_history_range(earlier, later);
             if compare_requested {
                 app.compare(ctx);
             }
@@ -414,7 +411,7 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
                 inspect = comparison(ui, changes, current.map(|s| s.index.as_ref()));
             }
             ui.collapsing("Trends and forecasts", |ui| {
-            let reference = later.map(|id| &app.snapshots[id]).or(measure.as_ref());
+            let reference = later.map(|id| &app.snapshots[id]).or(measure.as_deref());
             if let Some(reference) = reference {
                 let mut points = growth::series(reference, &app.snapshots).into_iter()
                     .map(|(i, snap)| (Some(i), snap)).collect::<Vec<_>>();
@@ -471,11 +468,7 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
                     }
                 });
             }
-            if earlier != app.snapshot_number {
-                app.snapshot_number = earlier;
-                app.comparison = None;
-                app.comparison_job = None;
-            }
+            app.select_history_range(earlier, later);
             ui.label(label(&app.status, MUTED, 11.0));
         });
     });
@@ -801,7 +794,8 @@ pub(crate) fn monitoring(app: &mut App, ui: &mut Ui, scan: &Scan) {
                         && reference.roots.iter().any(|root| data.starts_with(root)) {
                         exclusions.push(data);
                     }
-                    match growth::watch::Watch::start(&reference.roots, &exclusions) {
+                    let repaint = ui.ctx().clone();
+                    match growth::watch::Watch::notifying(&reference.roots, &exclusions, Some(Box::new(move || repaint.request_repaint()))) {
                         Ok(watch) => Some(Monitor {
                             watch, sample: reference.capacity.clone(), reference,
                             reconciled: 0, scan_generation: None,

@@ -60,3 +60,17 @@ Duplicate and free-space findings retain their evidence when merged with other e
 Application removal uses a separate, Trash-only review of one verified standalone bundle. The same path, subtree, duplicate and journal checks apply. The application-specific checks are repeated before handoff. Associated preferences, containers, user data and services are outside the operation.
 
 Finder selection is pathname-based. Selection and filesystem changes after handoff remain possible, so the review asks the user to confirm the paths in Finder. The app verifies absence from the original paths and rescans as needed. Observed allocation change is a before/after scan difference and can include unrelated filesystem changes.
+
+## State ownership and refresh
+
+| Data | Owner | When views update |
+| --- | --- | --- |
+| Live capacity | Native volume measurements, keyed by volume identity | Overview and Space target request the displayed volume. The menu bar consumes available startup-volume samples. Scan history keeps the capacity recorded at scan time. |
+| Files, size over time and storage maps | The accepted GDU scan and its immutable index | A successful scan replaces the index and invalidates derived rows, charts and selections. Navigating among views reuses the index. |
+| Selections | Window-local selection of IDs in the active index | Changes carry a distinct revision even when two views edit copies independently. Basket actions use the checked paths in the review window. |
+| Cleanup basket and operation history | Locked profile records | Each window merges its pending basket edits by path. macOS filesystem notifications trigger reads of changed records. Verified removals invalidate affected previews, duplicate evidence and space plans while preserving the dated scan. |
+| Application inventory | Inventory records keyed by bundle location, with separate allocated-size evidence | Inventory refresh restores selection by path. A newer explicit bundle measurement supplies the size for both table and inspector. Failed measurements appear as unknown. |
+| Scan history and workspace trends | Persisted snapshots ordered by scan time and export identity | A changed snapshot list invalidates comparisons and trends. Choosing a different pair discards pending and displayed results for the previous pair. |
+| Preferences | Validated settings in the profile | Saves compare against the previously loaded settings under a lock. Other macOS windows reload changed preferences and invalidate affected cleanup reviews. |
+
+A recorded file size describes the scan that produced it. A confirmed removal can invalidate an action immediately even when the original file still appears in that scan. The removal backend checks the live path and its identity before acting.

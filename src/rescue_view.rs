@@ -60,7 +60,7 @@ pub struct State {
 }
 
 impl State {
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.source = None;
         self.worker = None;
         self.plan = None;

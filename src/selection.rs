@@ -120,6 +120,11 @@ pub struct Selection {
 }
 
 impl Selection {
+    // Parked views and workers can fork the same selection and edit it independently.
+    fn next_revision() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
     pub fn ids(&self) -> &[Id] {
         &self.ids
     }
@@ -143,12 +148,31 @@ impl Selection {
     pub fn clear(&mut self) {
         if !self.is_empty() {
             self.ids = Arc::default();
-            self.revision = self.revision.wrapping_add(1);
+            self.revision = Self::next_revision();
         }
     }
 
+    pub fn remove_ranges(&mut self, ranges: &[std::ops::Range<Id>]) {
+        // The caller supplies sorted, disjoint index subtrees.
+        if !ranges.iter().any(|r| {
+            self.ids
+                .get(self.ids.partition_point(|id| *id < r.start))
+                .is_some_and(|id| r.contains(id))
+        }) {
+            return;
+        }
+        let mut next = ranges.iter().peekable();
+        Arc::make_mut(&mut self.ids).retain(|id| {
+            while next.peek().is_some_and(|r| r.end <= *id) {
+                next.next();
+            }
+            next.peek().is_none_or(|r| !r.contains(id))
+        });
+        self.revision = Self::next_revision();
+    }
+
     pub fn toggle(&mut self, id: Id) {
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = Self::next_revision();
         let ids = Arc::make_mut(&mut self.ids);
         match ids.binary_search(&id) {
             Ok(i) => {
@@ -161,17 +185,20 @@ impl Selection {
     pub fn one(&mut self, id: Id) {
         if self.ids() != [id] {
             self.ids = Arc::new(vec![id]);
-            self.revision = self.revision.wrapping_add(1);
+            self.revision = Self::next_revision();
         }
     }
 
     pub fn merged(&self, mut added: Vec<Id>) -> Self {
+        if added.is_empty() {
+            return self.clone();
+        }
         added.sort_unstable();
         added.dedup();
         if self.is_empty() {
             return Self {
                 ids: Arc::new(added),
-                revision: self.revision.wrapping_add(1),
+                revision: Self::next_revision(),
             };
         }
         let mut old = self.ids().iter().copied().peekable();
@@ -191,9 +218,12 @@ impl Selection {
         }
         ids.extend(old);
         ids.extend(new);
+        if ids.len() == self.len() {
+            return self.clone();
+        }
         Self {
             ids: Arc::new(ids),
-            revision: self.revision.wrapping_add(1),
+            revision: Self::next_revision(),
         }
     }
 
@@ -227,6 +257,16 @@ pub struct Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forked_selections_have_distinct_cache_keys() {
+        let mut a = Selection::default();
+        let mut b = a.clone();
+        a.one(4);
+        b.one(8);
+        assert_ne!(a.revision, b.revision);
+        assert_eq!(a.merged(vec![4]).revision, a.revision);
+    }
+
     #[test]
     fn basket_totals_count_only_selected_outer_paths_and_flag_missing_sizes() {
         let temp = tempfile::tempdir().unwrap();

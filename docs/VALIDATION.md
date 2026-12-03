@@ -1,5 +1,30 @@
 # Validation and known limits
 
+## Resource lifetime and storage costs on macOS
+
+An optimized build scanned 500 synthetic files in an isolated profile. Sampling used native process counters after scan completion. CPU time was converted with the host's Mach timebase of 125/3 and checked against a timed half-second CPU workload. Disk counters cover physical I/O attributed to the app process.
+
+| Settled Overview measurement | Baseline, 60 seconds | Final build, 180 seconds |
+| --- | ---: | ---: |
+| Mean CPU, percent of one core | 0.076% | 0.177% |
+| Interrupt wakeups per minute | 35 | 78 |
+| Package-idle wakeups | 0 | 0 |
+| Physical bytes read / written | 0 / 0 | 0 / 0 |
+| Physical footprint at last sample | 140.3 MiB | 133.5 MiB |
+| Surviving processes in the fixture process group after termination | 0 | 0 |
+
+Final footprint readings ranged from 133.2 to 145.9 MiB. The profile remained at 3,726 bytes throughout sampling. Short samples are sensitive to window activity and host filesystem events. An intermediate run during compilation also recorded a burst of 4.13 MiB of attributed reads. The timings establish low settled usage on this fixture. They do not establish an overall idle CPU or wakeup improvement.
+
+The durable JSON write benchmark used 4,096 synthetic rows, seven atomic replacements per build and identical 112,469-byte output. Median elapsed time fell from 96.76 ms to 12.23 ms with buffered serialization. File and directory synchronization still complete before a successful return.
+
+The live scan helper exited with status 2 within 1.6 ms of closing its parent pipe during the scanning stage. The scan replacement test tracks a weak reference to the old index and the path of its scratch export through eight consecutive rescans. The listener test checks both native event delivery and release of its callback after the stream closes.
+
+Apple's leaks tool reported 288 allocations totaling 14,400 bytes in three Foundation XPC cycles. With allocation stack logging enabled, two samples of Open-GDU and two samples of a minimal AppKit window all reported the same three cycles, 288 allocations and 18,816 bytes. The allocation stacks identified the same system connection protocol. No growing application-owned leak appeared in these samples. This was a short single-Mac test with a small scan.
+
+The optimized isolated test suite passed 190 test executions, including interrupted-write recovery, scratch reclamation, native callback teardown, repeated monitor teardown and repeated scan replacement. Dedicated APFS-image and large-fixture benchmarks were outside this run.
+
+Last-scan writes now use one private staging pathname under the existing snapshot lock. Startup, a subsequent save and explicit clearing of scan data can reclaim it. Previous anonymous temporary files cannot be safely identified by name. The existing last-scan cap is 1 GiB, saved snapshots have a separate 1 GiB quota, and the duplicate fingerprint cache holds at most 65,536 records. Active scan exports also need temporary space.
+
 ## v0.10.6 live volume capacity
 
 An Apple Silicon Mac running macOS 26.6.2 restored its existing scan after the production installation. The installed Overview and System Settings → General → Storage were read in the same second. Both showed **245.11 GB** total. Open-GDU showed **12.20 GB available now** and **232.91 GB physically occupied**. Foundation returned **12.20 GB** for ordinary capacity and **12.41 GB** estimated for important writes. Settings showed **12.55 GB available** and **232.56 GB used**.

@@ -252,6 +252,12 @@ impl SecurityUi {
         ));
     }
 
+    pub fn refresh_shared_inbox(&mut self, ctx: &Context) {
+        if self.inbox.ready() && !self.inbox.writable() {
+            self.inbox.schedule_load(ctx);
+        }
+    }
+
     pub fn unread(&self) -> usize {
         self.inbox.model.unread()
     }

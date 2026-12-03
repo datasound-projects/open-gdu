@@ -161,7 +161,7 @@ fn save_settings_in(dir: &Path, previous: &Settings, updated: &Settings) -> Resu
     let path = dir.join("settings.json");
     let live = read_settings_at(&path)?;
     ensure!(
-        serde_json::to_vec(&live)? == serde_json::to_vec(previous)?,
+        &live == previous,
         "Preferences changed in another window or process. Restart Open-GDU to load them."
     );
     write_limited(&path, updated, MAX_SETTINGS_BYTES)
@@ -230,10 +230,18 @@ pub fn write<T: Serialize>(name: &str, value: &T) -> Result<()> {
     write_limited(&dir.join(name), value, u64::MAX)
 }
 
+fn write_json(file: &File, value: &impl Serialize) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let mut buffer = BufWriter::new(file);
+    serde_json::to_writer(&mut buffer, value)?;
+    buffer.flush()?;
+    Ok(())
+}
+
 fn write_limited(path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<()> {
-    let mut tmp =
+    let tmp =
         tempfile::NamedTempFile::new_in(path.parent().context("Destination folder unavailable")?)?;
-    serde_json::to_writer(&mut tmp, value)?;
+    write_json(tmp.as_file(), value)?;
     ensure!(
         tmp.as_file().metadata()?.len() <= max_bytes,
         "Application state exceeds its size limit"
@@ -249,7 +257,7 @@ const SNAPSHOT_QUOTA: u64 = 1024 << 20;
 const JOURNAL_LIMIT: u64 = 8 << 20;
 const JOURNAL_RECORD_LIMIT: u64 = 64 << 10;
 pub const QUEUE_LIMIT_BYTES: usize = 12 << 20;
-const JOURNAL_NAME: &str = "operation-journal.jsonl";
+pub const JOURNAL_NAME: &str = "operation-journal.jsonl";
 pub const BASKET_FILE: &str = "cleanup-basket.json";
 pub const BASKET_LIMIT: usize = 10_000;
 
@@ -439,7 +447,7 @@ pub fn save_with_apps(
     );
     snapshot.exports = exports;
     let metadata = File::create_new(scratch.path().join("snapshot.json"))?;
-    serde_json::to_writer(&metadata, &snapshot)?;
+    write_json(&metadata, &snapshot)?;
     ensure!(
         metadata.metadata()?.len() <= (4 << 20),
         "Saved scan metadata exceeds 4 MiB"
@@ -531,6 +539,10 @@ impl Snapshot {
     }
 }
 
+pub fn sort_snapshots(snapshots: &mut [Snapshot]) {
+    snapshots.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.exports.cmp(&b.exports)));
+}
+
 pub fn list() -> Vec<Snapshot> {
     let Some(dir) = data_dir().ok().map(|d| d.join("snapshots")) else {
         return Vec::new();
@@ -563,7 +575,7 @@ pub fn list() -> Vec<Snapshot> {
             Some(snapshot)
         })
         .collect::<Vec<_>>();
-    snapshots.sort_by_key(|s| std::cmp::Reverse(s.time));
+    sort_snapshots(&mut snapshots);
     snapshots
 }
 
@@ -586,11 +598,12 @@ fn snapshot_directories(dir: &Path) -> Result<Vec<PathBuf>> {
 
 pub fn recover_pending_snapshots() -> Result<()> {
     let state = data_dir()?;
+    let _lock = storage_lock(&state, "snapshot.lock")?;
+    remove_state_file(&state.join(crate::gdu::last_scan::PENDING_NAME))?;
     let snapshots = state.join("snapshots");
     if !snapshots.try_exists()? {
         return Ok(());
     }
-    let _lock = storage_lock(&state, "snapshot.lock")?;
     reclaim_pending_snapshots(&snapshots)
 }
 
@@ -667,6 +680,7 @@ pub fn clear_stored_data(category: StoredData) -> Result<()> {
     match category {
         StoredData::Scans => {
             let _lock = storage_lock(&dir, "snapshot.lock")?;
+            remove_state_file(&dir.join(crate::gdu::last_scan::PENDING_NAME))?;
             remove_state_file(&dir.join(crate::gdu::last_scan::FILE_NAME))?;
             for snapshot in snapshot_directories(&dir.join("snapshots"))? {
                 let files = snapshot_files(&snapshot)?;
@@ -714,7 +728,7 @@ pub fn clear_stored_data(category: StoredData) -> Result<()> {
     }
 }
 
-fn remove_state_file(path: &Path) -> Result<()> {
+pub(crate) fn remove_state_file(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),

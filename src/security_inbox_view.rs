@@ -135,11 +135,15 @@ impl InboxUi {
 
     fn apply_loaded(&mut self, mut inbox: Inbox, lease: Option<File>) {
         self.lease = lease.map(std::sync::Arc::new);
-        let alert = self.sample.as_ref().and_then(|sample| {
-            let (changed, alert) = inbox.record(sample, now());
-            self.dirty |= changed && self.lease.is_some();
-            alert
-        });
+        let alert = self
+            .sample
+            .as_ref()
+            .filter(|_| self.lease.is_some())
+            .and_then(|sample| {
+                let (changed, alert) = inbox.record(sample, now());
+                self.dirty |= changed && self.lease.is_some();
+                alert
+            });
         self.pending_alert = self.writable().then_some(alert).flatten();
         self.model = inbox;
         self.mark_read();

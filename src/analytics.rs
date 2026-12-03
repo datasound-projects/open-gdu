@@ -366,7 +366,23 @@ pub fn query_with_context(
     duplicates: Option<&HashSet<Id>>,
     cancel: &AtomicBool,
 ) -> Result<Rows, String> {
-    matching_rows(index, filter, observed, duplicates, cancel, None).map(|(rows, _)| rows)
+    query_with_membership(
+        index,
+        filter,
+        observed,
+        |id| duplicates.is_some_and(|set| set.contains(&id)),
+        cancel,
+    )
+}
+
+pub fn query_with_membership(
+    index: &Index,
+    filter: &Filter,
+    observed: Option<&HashMap<Id, u16>>,
+    is_duplicate: impl Fn(Id) -> bool,
+    cancel: &AtomicBool,
+) -> Result<Rows, String> {
+    matching_rows(index, filter, observed, is_duplicate, cancel, None).map(|(rows, _)| rows)
 }
 
 /// Return an exact count and a small page of the largest matches without collecting
@@ -387,7 +403,7 @@ pub fn largest_page(
     {
         return Err("Invalid page or unsupported date field.".into());
     }
-    let (rows, total) = matching_rows(index, filter, None, None, cancel, Some(page))?;
+    let (rows, total) = matching_rows(index, filter, None, |_| false, cancel, Some(page))?;
     Ok((rows.ids, total))
 }
 
@@ -395,7 +411,7 @@ fn matching_rows(
     index: &Index,
     filter: &Filter,
     observed: Option<&HashMap<Id, u16>>,
-    duplicates: Option<&HashSet<Id>>,
+    is_duplicate: impl Fn(Id) -> bool,
     cancel: &AtomicBool,
     page: Option<Range<usize>>,
 ) -> Result<(Rows, usize), String> {
@@ -505,7 +521,7 @@ fn matching_rows(
         if (filter.kind == 1 && n.folder)
             || (filter.kind == 2 && !n.folder)
             || filter.category.is_some_and(|c| category(id) != c)
-            || (filter.duplicates_only && !duplicates.is_some_and(|set| set.contains(&id)))
+            || (filter.duplicates_only && !is_duplicate(id))
             || (!extension.is_empty()
                 && (n.folder
                     || !std::path::Path::new(index.label(id))

@@ -2731,7 +2731,7 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
             return;
         }
         Some(PlotAction::Snapshot(id)) => {
-            app.snapshot_number = id;
+            app.select_history_range(id, None);
             app.show_snapshot = true;
             None
         }
@@ -2853,22 +2853,20 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         return;
     };
     let index = scan.map(|s| s.index.as_ref());
-    if app.app_rows_dirty {
-        let measured_storage = |item: &Application| {
-            let Some(path) = item.location.as_ref() else {
-                return crate::app::BundleStorage::default();
-            };
-            let mut value = app
-                .app_footprints
-                .as_ref()
-                .and_then(|sizes| sizes.get(path))
-                .copied()
-                .unwrap_or_default();
-            value.bundle = value
-                .bundle
-                .or_else(|| app.app_sizes.sizes.get(path).copied());
-            value
+    let measured_storage = |item: &Application| {
+        let Some(path) = item.location.as_ref() else {
+            return crate::app::BundleStorage::default();
         };
+        let mut value = app
+            .app_footprints
+            .as_ref()
+            .and_then(|sizes| sizes.get(path))
+            .copied()
+            .unwrap_or_default();
+        value.bundle = app.app_sizes.resolved_size(path, || value.bundle);
+        value
+    };
+    if app.app_rows_dirty {
         let query = app.app_query.trim().to_lowercase();
         app.app_rows = items
             .iter()
@@ -2955,9 +2953,7 @@ fn applications(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     {
         ui.label(label("Running at inventory refresh", GREEN, 11.0));
     }
-    let measured_size = selected
-        .and_then(|item| item.location.as_deref())
-        .and_then(|path| app.app_sizes.size(path, index));
+    let measured_size = selected.and_then(|item| measured_storage(item).bundle);
     let unique_identifier = selected.is_some_and(|item| {
         items
             .iter()

@@ -61,7 +61,7 @@ pub const GDU_CATEGORIES: &[(&str, &str)] = &[
     ("git-ignored", "Git-ignored"),
 ];
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub exclusions: Vec<PathBuf>,
@@ -78,7 +78,7 @@ pub struct Settings {
     pub rescue: crate::rescue::Preferences,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuBarSettings {
     pub enabled: bool,
@@ -102,7 +102,7 @@ impl MenuBarSettings {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Retention {
     pub remember_cleanup_queue: bool,

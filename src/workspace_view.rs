@@ -129,12 +129,22 @@ impl State {
         self.expanded = None;
         self.provider = None;
         self.project = None;
+        self.invalidate_history();
+        #[cfg(target_os = "macos")]
+        {
+            self.summary = None;
+            self.changed = true;
+        }
+    }
+
+    pub fn invalidate_history(&mut self) {
         self.growth_stamp = None;
         self.growth = None;
         self.trend = None;
         #[cfg(target_os = "macos")]
-        {
-            self.summary = None;
+        if let Some(summary) = &mut self.summary {
+            summary.growth_from = None;
+            summary.growing.clear();
             self.changed = true;
         }
     }
