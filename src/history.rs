@@ -173,7 +173,7 @@ pub fn read_bounded<T: serde::de::DeserializeOwned + Default>(name: &str, max_by
         .unwrap_or_default()
 }
 
-fn read_bounded_at<T: serde::de::DeserializeOwned + Default>(
+pub(crate) fn read_bounded_at<T: serde::de::DeserializeOwned + Default>(
     path: &Path,
     max_bytes: usize,
 ) -> Result<T> {
@@ -238,7 +238,7 @@ fn write_json(file: &File, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn write_limited(path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<()> {
+pub(crate) fn write_limited(path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<()> {
     let tmp =
         tempfile::NamedTempFile::new_in(path.parent().context("Destination folder unavailable")?)?;
     write_json(tmp.as_file(), value)?;
@@ -253,6 +253,7 @@ fn write_limited(path: &Path, value: &impl Serialize, max_bytes: u64) -> Result<
     Ok(())
 }
 
+const SNAPSHOT_METADATA_LIMIT: u64 = 4 << 20;
 const SNAPSHOT_QUOTA: u64 = 1024 << 20;
 const JOURNAL_LIMIT: u64 = 8 << 20;
 const JOURNAL_RECORD_LIMIT: u64 = 64 << 10;
@@ -349,6 +350,8 @@ pub struct Snapshot {
     pub exclusive: bool,
     pub exclusions: Vec<PathBuf>,
     pub categories: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub category_names_summed: bool,
     pub exports: Vec<PathBuf>,
     pub settings: Settings,
     #[serde(default)]
@@ -394,7 +397,7 @@ pub fn save_with_apps(
         bytes = bytes.saturating_add(fs::metadata(export)?.len());
     }
     for snapshot in &saved {
-        for entry in fs::read_dir(snapshot)?.take(256) {
+        for entry in fs::read_dir(snapshot)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
                 bytes = bytes.saturating_add(entry.metadata()?.len());
@@ -402,7 +405,7 @@ pub fn save_with_apps(
         }
     }
     ensure!(
-        bytes.saturating_add(4 << 20) <= SNAPSHOT_QUOTA,
+        bytes.saturating_add(SNAPSHOT_METADATA_LIMIT) <= SNAPSHOT_QUOTA,
         "Saved scans would exceed 1 GiB. Review stored data in Preferences."
     );
     let scratch = tempfile::Builder::new()
@@ -449,7 +452,7 @@ pub fn save_with_apps(
     let metadata = File::create_new(scratch.path().join("snapshot.json"))?;
     write_json(&metadata, &snapshot)?;
     ensure!(
-        metadata.metadata()?.len() <= (4 << 20),
+        metadata.metadata()?.len() <= SNAPSHOT_METADATA_LIMIT,
         "Saved scan metadata exceeds 4 MiB"
     );
     metadata.sync_all()?;
@@ -471,6 +474,11 @@ pub fn save_with_apps(
 
 impl Snapshot {
     pub fn measurement(scan: &Scan, apps: &[inventory::Application]) -> Self {
+        let mut categories = BTreeMap::new();
+        for &(category, bytes) in &scan.index.summary.categories {
+            let name = scan.index.category(category).to_owned();
+            *categories.entry(name).or_default() += bytes;
+        }
         Self {
             time: crate::platform::unix_seconds(Some(scan.started_at)).unwrap_or(0),
             roots: scan.roots.clone(),
@@ -479,13 +487,8 @@ impl Snapshot {
             exclusive: scan.settings.exclusive,
             exclusions: scan.settings.exclusions.clone(),
             exports: Vec::new(),
-            categories: scan
-                .index
-                .summary
-                .categories
-                .iter()
-                .map(|&(category, bytes)| (scan.index.category(category).to_owned(), bytes))
-                .collect(),
+            categories,
+            category_names_summed: true,
             settings: Settings {
                 rescue: crate::rescue::Preferences::default(),
                 ..scan.settings.clone()
@@ -499,6 +502,26 @@ impl Snapshot {
             workspaces: BTreeMap::new(),
             workspace_providers: None,
         }
+    }
+
+    /// Older snapshots stored only the last nonzero category for a repeated label.
+    pub fn category_bytes(&self, name: &str) -> Option<u64> {
+        let Some(&bytes) = self.categories.get(name) else {
+            return Some(0);
+        };
+        if !self.category_names_summed {
+            let builtin = usize::from(crate::model::CATEGORIES.contains(&name));
+            let custom = self
+                .settings
+                .categories
+                .iter()
+                .filter(|c| c.name == name)
+                .count();
+            if builtin + custom > 1 {
+                return None;
+            }
+        }
+        Some(bytes)
     }
 
     /// Some(false) means the legacy snapshot can only be compared by path.
@@ -543,40 +566,54 @@ pub fn sort_snapshots(snapshots: &mut [Snapshot]) {
     snapshots.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.exports.cmp(&b.exports)));
 }
 
-pub fn list() -> Vec<Snapshot> {
-    let Some(dir) = data_dir().ok().map(|d| d.join("snapshots")) else {
-        return Vec::new();
-    };
-    let Ok(list) = snapshot_directories(&dir) else {
-        return Vec::new();
-    };
-    let mut snapshots = list
-        .into_iter()
-        .filter_map(|dir| {
-            let file = open_state_file(&dir.join("snapshot.json"), false).ok()?;
-            use std::io::Read;
-            let mut snapshot: Snapshot =
-                serde_json::from_reader(BufReader::new(file.take(4 << 20))).ok()?;
-            if snapshot.exports.len() != snapshot.roots.len() {
-                return None;
-            }
-            for (i, export) in snapshot.exports.iter_mut().enumerate() {
-                let compressed = format!("{i}.json.gz");
-                let name = if export
-                    .file_name()
-                    .is_some_and(|name| name == compressed.as_str())
-                {
-                    compressed
-                } else {
-                    format!("{i}.json")
-                };
-                *export = dir.join(name);
-            }
-            Some(snapshot)
-        })
-        .collect::<Vec<_>>();
-    sort_snapshots(&mut snapshots);
-    snapshots
+pub struct SnapshotCatalog {
+    pub scans: Vec<Snapshot>,
+    pub unreadable: usize,
+}
+
+pub fn list() -> Result<SnapshotCatalog> {
+    list_at(&data_dir()?.join("snapshots"))
+}
+
+fn list_at(dir: &Path) -> Result<SnapshotCatalog> {
+    let mut scans = Vec::new();
+    let mut unreadable = 0;
+    for dir in snapshot_directories(dir)? {
+        match read_snapshot(&dir) {
+            Ok(scan) => scans.push(scan),
+            Err(_) => unreadable += 1,
+        }
+    }
+    sort_snapshots(&mut scans);
+    Ok(SnapshotCatalog { scans, unreadable })
+}
+
+fn read_snapshot(dir: &Path) -> Result<Snapshot> {
+    let file = open_state_file(&dir.join("snapshot.json"), false)?;
+    ensure!(
+        file.metadata()?.len() <= SNAPSHOT_METADATA_LIMIT,
+        "Saved scan metadata exceeds 4 MiB"
+    );
+    use std::io::Read;
+    let mut snapshot: Snapshot =
+        serde_json::from_reader(BufReader::new(file.take(SNAPSHOT_METADATA_LIMIT)))?;
+    ensure!(
+        snapshot.exports.len() == snapshot.roots.len(),
+        "Saved scan root count mismatch"
+    );
+    for (i, export) in snapshot.exports.iter_mut().enumerate() {
+        let compressed = format!("{i}.json.gz");
+        let name = if export
+            .file_name()
+            .is_some_and(|name| name == compressed.as_str())
+        {
+            compressed
+        } else {
+            format!("{i}.json")
+        };
+        *export = dir.join(name);
+    }
+    Ok(snapshot)
 }
 
 fn snapshot_directories(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -637,7 +674,13 @@ fn reclaim_pending_snapshots(dir: &Path) -> Result<()> {
 fn snapshot_files(snapshot: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(snapshot)? {
-        ensure!(files.len() < 256, "Saved scan contains too many files");
+        // Even the shortest JSON export name consumes more than seven metadata bytes.
+        // This bound admits every snapshot the writer can publish.
+        let max_exports = (SNAPSHOT_METADATA_LIMIT / 7) as usize;
+        ensure!(
+            files.len() <= max_exports,
+            "Saved scan contains too many files"
+        );
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_str().context("Unrecognized saved scan file")?;
@@ -645,7 +688,10 @@ fn snapshot_files(snapshot: &Path) -> Result<Vec<PathBuf>> {
             || name
                 .strip_suffix(".json.gz")
                 .or_else(|| name.strip_suffix(".json"))
-                .is_some_and(|i| i.parse::<usize>().is_ok_and(|n| n < 255));
+                .is_some_and(|i| {
+                    i.parse::<usize>()
+                        .is_ok_and(|n| n < max_exports && i == n.to_string())
+                });
         ensure!(
             known && entry.file_type()?.is_file(),
             "Unrecognized saved scan file"
@@ -1013,6 +1059,9 @@ fn compare_indexes(
                 .map(|(name, b)| (name.as_str(), *b)),
             after.categories.iter().map(|(name, b)| (name.as_str(), *b)),
         );
+        result.categories.retain(|(name, _)| {
+            before.category_bytes(name).is_some() && after.category_bytes(name).is_some()
+        });
     }
     if verified_scope && !before.workspaces.is_empty() && !after.workspaces.is_empty() {
         result.workspaces = deltas(
@@ -1445,10 +1494,39 @@ fn recover_journal_tail(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn local_recovery_pending(outcome: &crate::operations::Outcome) -> bool {
+    outcome.recovery_reviewed_at.is_none()
+        && !outcome.verified
+        && outcome.finder_witness.is_none()
+        && (outcome.result.starts_with("Approved. If interrupted")
+            || outcome.result.contains("Restore returned:"))
+}
+
 fn recoverable_record(outcome: &crate::operations::Outcome) -> bool {
-    outcome.finder_witness.is_some()
-        || outcome.result.starts_with("Approved. If interrupted")
-        || outcome.result.contains("Restore returned:")
+    outcome.finder_witness.is_some() || local_recovery_pending(outcome)
+}
+
+pub fn acknowledge_local_recovery(key: &str) -> Result<()> {
+    acknowledge_local_recovery_at(&data_dir()?, key)
+}
+
+fn acknowledge_local_recovery_at(dir: &Path, key: &str) -> Result<()> {
+    let _removal = try_removal_lock(dir)?.context("A removal is still in progress")?;
+    let _journal = storage_lock(dir, "journal.lock")?;
+    let path = dir.join(JOURNAL_NAME);
+    let mut entries = read_journal(&path)?;
+    let outcome = entries
+        .get_mut(key)
+        .context("This journal record is no longer available")?;
+    ensure!(
+        local_recovery_pending(outcome),
+        "This record has no pending local recovery"
+    );
+    outcome.recovery_reviewed_at = Some(crate::model::now());
+    let limit = read_settings_at(&dir.join("settings.json"))?
+        .retention
+        .journal_entries;
+    rewrite_journal(&path, entries, limit, Some(key))
 }
 
 fn rewrite_journal(
@@ -1508,8 +1586,12 @@ pub fn operations() -> Result<Vec<crate::operations::Outcome>> {
     let dir = data_dir()?;
     let _lock = storage_lock(&dir, "journal.lock")?;
     Ok(read_journal(&dir.join(JOURNAL_NAME))?
-        .into_values()
+        .into_iter()
         .rev()
+        .map(|(key, mut outcome)| {
+            outcome.journal_key = Some(key);
+            outcome
+        })
         .collect())
 }
 
@@ -1608,6 +1690,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snapshot_history_reports_damage_and_retains_healthy_siblings() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().canonicalize().unwrap();
+        let valid = dir.join("scan-good");
+        let damaged = dir.join("scan-bad");
+        fs::create_dir(&valid).unwrap();
+        fs::create_dir(&damaged).unwrap();
+        fs::write(
+            valid.join("snapshot.json"),
+            serde_json::to_vec(&Snapshot::default()).unwrap(),
+        )
+        .unwrap();
+        fs::write(damaged.join("snapshot.json"), b"{").unwrap();
+        let catalog = list_at(&dir).unwrap();
+        assert_eq!((catalog.scans.len(), catalog.unreadable), (1, 1));
+        assert_eq!(fs::read(damaged.join("snapshot.json")).unwrap(), b"{");
+        assert!(list_at(&damaged.join("snapshot.json")).is_err());
+    }
+
+    #[test]
+    fn pending_snapshot_cleanup_supports_more_than_255_generated_exports() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().canonicalize().unwrap();
+        let pending = dir.join(".pending-scan-a12345");
+        fs::create_dir(&pending).unwrap();
+        for n in 0..256 {
+            fs::write(pending.join(format!("{n}.json.gz")), b"data").unwrap();
+        }
+        fs::write(pending.join("snapshot.json"), b"manifest").unwrap();
+        assert_eq!(snapshot_files(&pending).unwrap().len(), 257);
+        reclaim_pending_snapshots(&dir).unwrap();
+        assert!(!pending.exists());
+    }
+
+    #[test]
+    fn acknowledging_local_recovery_updates_only_the_exact_inactive_journal_record() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().canonicalize().unwrap();
+        let file = dir.join("fixture");
+        fs::write(&file, b"restored content").unwrap();
+        let journal = dir.join(JOURNAL_NAME);
+        let outcome = crate::operations::Outcome {
+            at: 1,
+            path: file.clone(),
+            action: "Move to Trash".into(),
+            result: "Approved. If interrupted, inspect the original and staging paths.".into(),
+            verified: false,
+            finder_witness: None,
+            recovery_reviewed_at: None,
+            journal_key: None,
+        };
+        let entries = BTreeMap::from([("one".into(), outcome.clone()), ("two".into(), outcome)]);
+        rewrite_journal(&journal, entries, 32, None).unwrap();
+        let lock = try_removal_lock(&dir).unwrap().unwrap();
+        assert!(acknowledge_local_recovery_at(&dir, "one").is_err());
+        lock.unlock().unwrap();
+        drop(lock);
+        acknowledge_local_recovery_at(&dir, "one").unwrap();
+        assert!(acknowledge_local_recovery_at(&dir, "one").is_err());
+        let saved = read_journal(&journal).unwrap();
+        assert!(!recoverable_record(&saved["one"]) && !saved["one"].verified);
+        assert!(saved["one"].recovery_reviewed_at.is_some());
+        assert!(recoverable_record(&saved["two"]));
+        assert_eq!(fs::read(&file).unwrap(), b"restored content");
+    }
+
+    #[test]
     fn basket_writers_preserve_unrelated_changes_and_report_unreadable_state() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().canonicalize().unwrap();
@@ -1692,6 +1841,8 @@ mod tests {
                 result: "Approved. If interrupted, check the staged item.".into(),
                 verified: false,
                 finder_witness: None,
+                recovery_reviewed_at: None,
+                journal_key: None,
             },
         };
         let mut prefix = serde_json::to_vec(&pending).unwrap();
@@ -1786,6 +1937,8 @@ mod tests {
                     .into(),
                     verified: i != 0,
                     finder_witness: None,
+                    recovery_reviewed_at: None,
+                    journal_key: None,
                 },
             );
         }
@@ -1825,6 +1978,8 @@ mod tests {
                 result: "Awaiting verification".into(),
                 verified: false,
                 finder_witness: Some(review.witness()),
+                recovery_reviewed_at: None,
+                journal_key: None,
             },
         )]);
         rewrite_journal(&journal, entries, 32, None).unwrap();
@@ -1863,6 +2018,8 @@ mod tests {
                     },
                     verified: n != 0,
                     finder_witness: None,
+                    recovery_reviewed_at: None,
+                    journal_key: None,
                 },
             );
         }

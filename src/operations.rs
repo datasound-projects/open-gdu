@@ -117,6 +117,10 @@ pub struct Outcome {
     pub verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finder_witness: Option<FinderWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_reviewed_at: Option<i64>,
+    #[serde(skip)]
+    pub journal_key: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

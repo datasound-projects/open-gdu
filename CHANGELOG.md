@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.2
+
+- Security settings and investigation history preserve independent edits across windows.
+- Scan history accounts for categories sharing a label, identifies unreadable snapshots, and supports clearing multi-location scans.
+- Storage forecasts require recent, comparable measurements. The menu bar uses a consistent startup-volume identity.
+- Cleanup records verified removals separately from interrupted operations. Reviewing local recovery can resolve a journal entry while preserving its outcome.
+- Source releases require successful installation and native regression checks on Apple Silicon and Intel.
+
 ## 0.11.1
 
 - Separate windows now merge cleanup basket edits. If the saved basket cannot be read, Cleanup preserves it and offers Retry. Nested selections contribute their size once and keep unknown sizes visible.

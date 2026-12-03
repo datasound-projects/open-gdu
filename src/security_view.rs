@@ -9,8 +9,8 @@ use eframe::egui::{self, Button, Color32, Context, ScrollArea, Ui};
 use open_gdu::{
     model::size,
     security::{
-        self, Budget, CoverageState, FileObservation, FileWarnings, Indexed, Mode, Preferences,
-        Report, Severity,
+        self, Budget, CoverageState, FileObservation, FileWarnings, Indexed, Mode, PreferenceEdit,
+        Preferences, Report, Severity,
     },
 };
 use std::{
@@ -58,8 +58,10 @@ impl Tab {
 pub struct SecurityUi {
     tab: Tab,
     preferences: Option<Preferences>,
-    save: Option<Job<()>>,
-    pending_save: bool,
+    save: Option<(usize, Job<Preferences>)>,
+    edits: Vec<PreferenceEdit>,
+    preferences_changed: bool,
+    preference_error: Option<String>,
     manual: Option<Arc<Report>>,
     live: Option<Arc<Report>>,
     file_warnings: FileWarnings,
@@ -167,7 +169,13 @@ impl App {
 
 impl SecurityUi {
     fn settings(&mut self) -> &mut Preferences {
-        self.preferences.get_or_insert_with(Preferences::load)
+        self.preferences.get_or_insert_with(|| {
+            Preferences::load().unwrap_or_else(|error| {
+                self.preference_error =
+                    Some(format!("Could not read security preferences. {error}"));
+                Preferences::default()
+            })
+        })
     }
 
     pub fn busy(&self) -> bool {
@@ -215,18 +223,75 @@ impl SecurityUi {
             .unwrap_or(security::DEFAULT_POLL)
     }
 
-    fn save_preferences(&mut self, ctx: &Context) {
-        if self.save.is_some() {
-            self.pending_save = true;
+    fn edit_preferences(&mut self, ctx: &Context, edit: PreferenceEdit) {
+        self.settings().apply(&edit);
+        self.edits.push(edit);
+        self.start_preference_save(ctx);
+    }
+
+    fn start_preference_save(&mut self, ctx: &Context) {
+        if self.save.is_some() || self.edits.is_empty() {
             return;
         }
-        let preferences = self.settings().clone();
-        self.save = Some(Job::spawn(
-            ctx,
-            "Saving security preferences",
-            move |_, _| preferences.save().map_err(message),
+        let edits = self.edits.clone();
+        self.save = Some((
+            edits.len(),
+            Job::spawn(ctx, "Saving security preferences", move |_, _| {
+                Preferences::save_edits(&edits).map_err(message)
+            }),
         ));
-        self.pending_save = false;
+    }
+
+    fn poll_preferences(&mut self, ctx: &Context) {
+        if let Some(result) = self.save.as_mut().and_then(|(_, job)| job.poll()) {
+            let (count, _) = self.save.take().expect("finished security save");
+            match result {
+                Ok(mut saved) => {
+                    self.preference_error = None;
+                    self.edits.drain(..count);
+                    for edit in &self.edits {
+                        saved.apply(edit);
+                    }
+                    self.preferences = Some(saved);
+                    self.start_preference_save(ctx);
+                }
+                Err(error) => {
+                    self.preference_error = Some(format!(
+                        "Could not save security preferences or history. {error}"
+                    ))
+                }
+            }
+        }
+        if self.preferences_changed && self.save.is_none() {
+            self.preferences_changed = false;
+            if self.preferences.is_some() {
+                match Preferences::load() {
+                    Ok(mut saved) => {
+                        if self.edits.is_empty() {
+                            self.preference_error = None;
+                        }
+                        for edit in &self.edits {
+                            saved.apply(edit);
+                        }
+                        if self.preferences.as_ref().and_then(|p| p.interval_seconds)
+                            != saved.interval_seconds
+                        {
+                            self.next_poll = None;
+                        }
+                        self.preferences = Some(saved);
+                        self.start_preference_save(ctx);
+                    }
+                    Err(error) => {
+                        self.preference_error =
+                            Some(format!("Could not read security preferences. {error}"))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn refresh_preferences(&mut self) {
+        self.preferences_changed = true;
     }
 
     fn start(&mut self, ctx: &Context, mode: Mode, indexed: Option<Indexed>) {
@@ -253,7 +318,7 @@ impl SecurityUi {
     }
 
     pub fn refresh_shared_inbox(&mut self, ctx: &Context) {
-        if self.inbox.ready() && !self.inbox.writable() {
+        if !self.inbox.writable() {
             self.inbox.schedule_load(ctx);
         }
     }
@@ -288,8 +353,25 @@ impl SecurityUi {
         ctx.request_repaint();
     }
 
-    pub(crate) fn finish_inbox_saves(&mut self) -> Result<(), String> {
-        self.inbox.finish_saves()
+    pub(crate) fn finish_saves(&mut self) -> Result<(), String> {
+        let inbox_result = self.inbox.finish_saves();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        if let Some((count, job)) = self.save.take() {
+            let result = job
+                .wait_until(deadline)
+                .ok_or("Security preferences were still saving at exit.")?;
+            if result.is_ok() {
+                self.edits.drain(..count);
+            }
+        }
+        if !self.edits.is_empty() {
+            self.start_preference_save(&Context::default());
+            let (_, job) = self.save.take().expect("pending security edits");
+            job.wait_until(deadline)
+                .ok_or("Security preferences were still saving at exit.")??;
+            self.edits.clear();
+        }
+        inbox_result
     }
 
     pub fn tick(&mut self, ctx: &Context, storage_busy: bool) {
@@ -303,15 +385,7 @@ impl SecurityUi {
         {
             notifications.send(id);
         }
-        if let Some(result) = self.save.as_mut().and_then(Job::poll) {
-            self.save = None;
-            if let Err(error) = result {
-                self.notice = format!("Could not save local security history. {error}");
-            }
-            if self.pending_save {
-                self.save_preferences(ctx);
-            }
-        }
+        self.poll_preferences(ctx);
         if let Some(result) = self.export.as_mut().and_then(Job::poll) {
             self.export = None;
             self.notice = result.map_or_else(
@@ -344,8 +418,7 @@ impl SecurityUi {
                         }
                     } else {
                         self.file_warnings.observe(&report);
-                        self.settings().record(&report);
-                        self.save_preferences(ctx);
+                        self.edit_preferences(ctx, PreferenceEdit::record(report.summary()));
                         self.manual = Some(Arc::new(report));
                         self.live = None;
                         self.selected = None;
@@ -516,6 +589,9 @@ impl SecurityUi {
             });
             ui.add_space(5.0);
         }
+        if let Some(error) = &self.preference_error {
+            ui.label(label(error.as_str(), AMBER, 12.0));
+        }
         if !self.notice.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(label(self.notice.clone(), SILVER, 12.0));
@@ -586,18 +662,15 @@ impl SecurityUi {
                     }
                 });
             if interval != self.interval() {
-                self.settings().interval_seconds = Some(interval);
+                self.edit_preferences(&ctx, PreferenceEdit::Interval(interval));
                 self.next_poll = Some(Instant::now() + Duration::from_secs(interval));
-                self.save_preferences(&ctx);
             }
+            let mut smaller_budget = self.settings().smaller_scan_budget;
             if ui
-                .checkbox(
-                    &mut self.settings().smaller_scan_budget,
-                    "Use smaller file scan budgets",
-                )
+                .checkbox(&mut smaller_budget, "Use smaller file scan budgets")
                 .changed()
             {
-                self.save_preferences(&ctx);
+                self.edit_preferences(&ctx, PreferenceEdit::SmallerBudget(smaller_budget));
             }
         });
     }
@@ -806,8 +879,7 @@ impl SecurityUi {
                 if ui.add(visual::command(true, "Open Privacy & Security")).clicked() {
                     match open_gdu::platform::open_full_disk_access() {
                         Ok(()) => {
-                            self.settings().access_reviewed = true;
-                            self.save_preferences(ctx);
+                            self.edit_preferences(ctx, PreferenceEdit::AccessReviewed);
                             self.waiting_for_settings = true;
                             self.settings_unfocused = false;
                             self.show_access = false;
@@ -1385,6 +1457,84 @@ fn file_details(ui: &mut Ui, file: &FileObservation) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repaired_security_preferences_retry_pending_edits_once() {
+        const CHILD: &str = "OPEN_GDU_TEST_SECURITY_REPAIR";
+        if std::env::var_os(CHILD).is_none() {
+            let fixture = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "security_view::tests::repaired_security_preferences_retry_pending_edits_once",
+                ])
+                .env(CHILD, "1")
+                .env("OPEN_GDU_DATA", fixture.path().canonicalize().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = open_gdu::history::data_dir().unwrap();
+        let file = dir.join("security.json");
+        assert!(!file.exists());
+        std::fs::write(&file, "broken fixture").unwrap();
+        let ctx = Context::default();
+        let mut ui = SecurityUi::default();
+        let finish = |ui: &mut SecurityUi| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while ui.save.is_some() {
+                ui.poll_preferences(&ctx);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        ui.edit_preferences(&ctx, PreferenceEdit::SmallerBudget(true));
+        finish(&mut ui);
+        assert_eq!(ui.edits.len(), 1);
+        assert!(ui.preference_error.is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "broken fixture");
+        ui.refresh_preferences();
+        ui.poll_preferences(&ctx);
+        assert!(ui.save.is_none());
+        std::fs::write(&file, r#"{"interval_seconds":90}"#).unwrap();
+        ui.refresh_preferences();
+        ui.poll_preferences(&ctx);
+        assert!(ui.save.is_some());
+        finish(&mut ui);
+        assert!(ui.edits.is_empty());
+        assert!(ui.preference_error.is_none());
+        let saved = Preferences::load().unwrap();
+        assert_eq!(saved.interval_seconds, Some(90));
+        assert!(saved.smaller_scan_budget);
+        ui.refresh_preferences();
+        ui.poll_preferences(&ctx);
+        assert!(ui.save.is_none());
+    }
+
+    #[test]
+    fn quitting_flushes_inflight_and_pending_security_preferences() {
+        let _fixture = std::env::var_os("OPEN_GDU_DATA").expect("Use the disposable test profile");
+        let ctx = Context::default();
+        let original = Preferences::load().unwrap();
+        let mut ui = SecurityUi::default();
+        let interval = if original.interval_seconds == Some(90) {
+            30
+        } else {
+            90
+        };
+        ui.edit_preferences(&ctx, PreferenceEdit::Interval(interval));
+        ui.edit_preferences(
+            &ctx,
+            PreferenceEdit::SmallerBudget(!original.smaller_scan_budget),
+        );
+        assert_eq!(ui.save.as_ref().unwrap().0, 1);
+        assert_eq!(ui.edits.len(), 2);
+        ui.finish_saves().unwrap();
+        let saved = Preferences::load().unwrap();
+        assert_eq!(saved.interval_seconds, Some(interval));
+        assert_eq!(saved.smaller_scan_budget, !original.smaller_scan_budget);
+    }
 
     #[test]
     fn evidence_rows_begin_at_the_left_edge() {

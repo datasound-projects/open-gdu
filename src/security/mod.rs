@@ -492,8 +492,10 @@ impl Signature {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_id: Option<[u8; 16]>,
     pub mode: Mode,
     pub finished: i64,
     pub elapsed_ms: u64,
@@ -516,7 +518,7 @@ pub struct SnapshotChanges {
     pub changed_settings: usize,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub access_reviewed: bool,
@@ -525,26 +527,81 @@ pub struct Preferences {
     pub history: Vec<HistoryEntry>,
 }
 
+#[derive(Clone)]
+pub enum PreferenceEdit {
+    AccessReviewed,
+    Interval(u64),
+    SmallerBudget(bool),
+    AddReport(HistoryEntry),
+}
+
+impl PreferenceEdit {
+    pub fn record(mut summary: HistoryEntry) -> Self {
+        let mut id = [0u8; 16];
+        // arc4random_buf initializes exactly the provided writable buffer.
+        unsafe { libc::arc4random_buf(id.as_mut_ptr().cast(), id.len()) };
+        summary.record_id = Some(id);
+        Self::AddReport(summary)
+    }
+}
+
 impl Preferences {
-    pub fn load() -> Self {
-        let mut state: Self = history::read_bounded("security.json", 64 * 1024);
+    const LIMIT: usize = 64 * 1024;
+
+    pub fn load() -> Result<Self> {
+        Self::load_at(&history::data_dir()?)
+    }
+
+    fn load_at(dir: &Path) -> Result<Self> {
+        let mut state: Self = history::read_bounded_at(&dir.join("security.json"), Self::LIMIT)?;
         state.history.truncate(HISTORY_LIMIT);
-        state
+        Ok(state)
     }
 
-    pub fn save(&self) -> Result<()> {
-        history::write("security.json", self)
+    pub fn apply(&mut self, edit: &PreferenceEdit) {
+        match edit {
+            PreferenceEdit::AccessReviewed => self.access_reviewed = true,
+            PreferenceEdit::Interval(value) => self.interval_seconds = Some(*value),
+            PreferenceEdit::SmallerBudget(value) => self.smaller_scan_budget = *value,
+            PreferenceEdit::AddReport(report) => {
+                if report.record_id.is_some()
+                    && self.history.iter().any(|r| r.record_id == report.record_id)
+                {
+                    return;
+                }
+                self.history.insert(0, report.clone());
+                self.history.sort_by_key(|r| std::cmp::Reverse(r.finished));
+                self.history.truncate(HISTORY_LIMIT);
+            }
+        }
     }
 
-    pub fn record(&mut self, report: &Report) {
-        self.history.insert(0, report.summary());
-        self.history.truncate(HISTORY_LIMIT);
+    pub fn save_edits(edits: &[PreferenceEdit]) -> Result<Self> {
+        Self::save_edits_at(&history::data_dir()?, edits)
+    }
+
+    fn save_edits_at(dir: &Path, edits: &[PreferenceEdit]) -> Result<Self> {
+        let _lock = history::storage_lock(dir, "security-preferences.lock")?;
+        let previous = Self::load_at(dir)?;
+        let mut state = previous.clone();
+        for edit in edits {
+            state.apply(edit);
+        }
+        if state != previous {
+            history::write_limited(&dir.join("security.json"), &state, Self::LIMIT as u64)?;
+        } else {
+            // A retry can follow a successful rename whose final directory sync failed.
+            // Sync again without replacing the file or notifying every waiting window.
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(state)
     }
 }
 
 impl Report {
     pub fn summary(&self) -> HistoryEntry {
         HistoryEntry {
+            record_id: None,
             mode: self.mode,
             finished: self.finished,
             elapsed_ms: self.elapsed_ms,
@@ -878,4 +935,52 @@ pub fn reveal_observation(item: &FileObservation) -> Result<()> {
 /// Export to an explicit new file, preserving an existing destination.
 pub fn export(report: &Report, path: &Path) -> Result<()> {
     macos::export(report, path)
+}
+
+#[cfg(test)]
+mod preferences_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_security_edits_preserve_reports_and_unrelated_preferences() {
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().canonicalize().unwrap();
+        let report = HistoryEntry {
+            record_id: None,
+            mode: Mode::Quick,
+            finished: 123,
+            elapsed_ms: 20,
+            processes: 0,
+            listeners: 0,
+            nonlocal: 0,
+            startup: 0,
+            files: 0,
+            findings: 0,
+            attention: 0,
+            limited: 0,
+        };
+        let first = PreferenceEdit::record(report.clone());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                Preferences::save_edits_at(&dir, &[first.clone(), PreferenceEdit::Interval(90)])
+                    .unwrap()
+            });
+            s.spawn(|| {
+                Preferences::save_edits_at(&dir, &[PreferenceEdit::SmallerBudget(true)]).unwrap()
+            });
+        });
+        let saved = Preferences::load_at(&dir).unwrap();
+        assert_eq!(saved.history.len(), 1);
+        assert_eq!(saved.history[0].finished, 123);
+        assert_eq!(saved.interval_seconds, Some(90));
+        assert!(saved.smaller_scan_budget);
+        // Retry an acknowledged file replacement whose final directory sync failed.
+        let retried =
+            Preferences::save_edits_at(&dir, &[first, PreferenceEdit::record(report)]).unwrap();
+        assert_eq!(retried.history.len(), 2);
+        let path = dir.join("security.json");
+        std::fs::write(&path, "broken fixture").unwrap();
+        assert!(Preferences::save_edits_at(&dir, &[PreferenceEdit::AccessReviewed]).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken fixture");
+    }
 }

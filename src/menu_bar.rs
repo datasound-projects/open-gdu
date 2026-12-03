@@ -41,8 +41,7 @@ struct Sample {
 
 impl Sample {
     fn current() -> Option<Self> {
-        let volume = growth::volume(Path::new("/System/Volumes/Data"))
-            .or_else(|| growth::volume(Path::new("/")))?;
+        let volume = growth::volume(Path::new(growth::STARTUP_DATA_MOUNT))?;
         Some(Self::from_volume(now(), &volume))
     }
     fn from_volume(time: i64, volume: &growth::Volume) -> Self {
@@ -67,12 +66,15 @@ impl Sample {
 fn record(samples: &mut Vec<Sample>, current: &Sample) -> bool {
     samples.retain(|sample| {
         sample.valid()
-            && sample.same_volume(current)
             && (current.time.saturating_sub(2 * DAY)..=current.time).contains(&sample.time)
     });
     samples.sort_unstable_by_key(|s| s.time);
+    // Old releases sampled both members of the startup volume group. Retain
+    // earlier observations until expiry, but only compare the same volume.
     let append = samples
-        .last()
+        .iter()
+        .rev()
+        .find(|sample| sample.same_volume(current))
         .is_none_or(|s| current.time - s.time >= HISTORY_INTERVAL);
     if append {
         samples.push(current.clone());
@@ -477,7 +479,10 @@ impl Monitor {
                 } else {
                     rows.push("~24 h change · insufficient samples".into());
                 }
-                rows.push(format!("Capacity sampled {}", timestamp(sample.time)));
+                rows.push(format!(
+                    "Capacity sampled {}",
+                    open_gdu::model::utc_minute(sample.time)
+                ));
                 format!(
                     "{} {}",
                     if low { "⚠ GDU" } else { "GDU" },
@@ -493,7 +498,7 @@ impl Monitor {
             if let Some(summary) = &self.summary {
                 rows.push(format!(
                     "GDU scan {}{}",
-                    timestamp(summary.measured_at),
+                    open_gdu::model::utc_minute(summary.measured_at),
                     if summary.complete { "" } else { " · partial" }
                 ));
                 for module in Module::ALL {
@@ -505,7 +510,7 @@ impl Monitor {
                 if let Some(since) = summary.growth_from {
                     rows.push(format!(
                         "Largest verified growth since {}",
-                        timestamp(since)
+                        open_gdu::model::utc_minute(since)
                     ));
                     rows.extend(
                         summary
@@ -523,7 +528,7 @@ impl Monitor {
                 rows.push(format!(
                     "Rescue plan · up to {} · {}",
                     size(bytes),
-                    timestamp(when)
+                    open_gdu::model::utc_minute(when)
                 ));
             }
             native.update(mtm, &title, &rows, self.unread);
@@ -546,18 +551,6 @@ impl Monitor {
         self.hidden = true;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
-}
-
-pub(crate) fn timestamp(seconds: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(seconds)
-        .ok()
-        .and_then(|time| {
-            time.format(time::macros::format_description!(
-                "[year]-[month]-[day] [hour]:[minute] UTC"
-            ))
-            .ok()
-        })
-        .unwrap_or_else(|| "at an unknown time".into())
 }
 
 #[link(name = "ServiceManagement", kind = "framework")]
@@ -652,7 +645,9 @@ mod tests {
         };
         assert_eq!(day_change(&samples, &other), None);
         assert!(record(&mut samples, &other));
-        assert_eq!(samples.len(), 1);
+        assert_eq!(samples.len(), 3);
+        assert_eq!(day_change(&samples, &sample(noon, 22)), Some(-20));
+        assert_eq!(day_change(&samples, &other), None);
         assert_eq!(day_change(&samples, &sample(noon + DAY / 2, 22)), None);
     }
 }

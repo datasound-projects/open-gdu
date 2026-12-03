@@ -1,3 +1,7 @@
+## Open-GDU 0.11.2 source release
+
+Download the checksummed source ZIP and follow the two commands in the [installation instructions](../README.md#run-on-macos). This release corrects shared security preferences, storage history and cleanup recovery. Existing profiles are preserved by the local installer.
+
 ## Open-GDU 0.11.1 source release
 
 Use the [macOS installation instructions](../README.md#run-on-macos) to build the tagged source on Apple Silicon or Intel. The ZIP includes the installer. Existing installations keep their settings and saved scans. See the [changelog](../CHANGELOG.md) for the cleanup, navigation and reliability fixes.

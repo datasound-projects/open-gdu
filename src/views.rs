@@ -3803,7 +3803,7 @@ fn past_actions(app: &mut App, ui: &mut Ui) {
                     })
                     && (match app.cleanup_review.journal_filter {
                         1 => e.verified,
-                        2 => !e.verified,
+                        2 => !e.verified && e.recovery_reviewed_at.is_none(),
                         _ => true,
                     })
             })
@@ -3817,7 +3817,9 @@ fn past_actions(app: &mut App, ui: &mut Ui) {
             ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(label(
-                        if entry.verified {
+                        if entry.recovery_reviewed_at.is_some() {
+                            "RECOVERY REVIEWED"
+                        } else if entry.verified {
                             "VERIFIED"
                         } else {
                             "NEEDS REVIEW"
@@ -3826,6 +3828,12 @@ fn past_actions(app: &mut App, ui: &mut Ui) {
                         10.0,
                     ));
                     ui.label(format!("{} · {}", open_gdu::model::utc_minute(entry.at), entry.action));
+                    if open_gdu::history::local_recovery_pending(entry)
+                        && let Some(key) = &entry.journal_key
+                        && ui.small_button("Review recovery…").clicked()
+                    {
+                        app.cleanup_review.recovery_confirmation = Some((key.clone(), entry.path.clone()));
+                    }
                 });
                 let path = entry.path.to_string_lossy().escape_debug().to_string();
                 let name = entry
@@ -3842,6 +3850,24 @@ fn past_actions(app: &mut App, ui: &mut Ui) {
         }
         });
     });
+    if let Some((key, path)) = app.cleanup_review.recovery_confirmation.clone() {
+        let modal = egui::Modal::new(WidgetId::unique("local-recovery-review")).show(ui.ctx(), |ui| {
+            ui.heading("Finish recovery review?");
+            ui.label(path.to_string_lossy().escape_debug().to_string());
+            ui.label("Check the original path, Trash and any staging location in the operation details. Confirm when you have finished recovering the item.");
+            ui.label("This marks the journal record as reviewed. All files stay in place.");
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() { app.cleanup_review.recovery_confirmation = None; }
+                if ui.button("Mark recovery reviewed").clicked() {
+                    app.cleanup_review.recovery_confirmation = None;
+                    app.acknowledge_local_recovery(ui.ctx(), key);
+                }
+            });
+        });
+        if modal.should_close() {
+            app.cleanup_review.recovery_confirmation = None;
+        }
+    }
 }
 
 fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {

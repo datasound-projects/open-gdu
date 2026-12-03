@@ -860,7 +860,12 @@ fn compare(
 ) -> Result<Evidence> {
     use open_gdu::growth;
     let current = history::Snapshot::measurement(scan, &[]);
-    let saved = history::list();
+    let catalog = history::list()?;
+    let saved = catalog.scans;
+    anyhow::ensure!(
+        !saved.is_empty() || catalog.unreadable == 0,
+        "Saved scan history could not be read."
+    );
     let series = growth::series(&current, &saved);
     let snapshot = &saved[growth::latest_baseline(&current, &saved)
         .context("Save an earlier, comparable GDU snapshot first.")?];
@@ -914,7 +919,7 @@ fn compare(
         scan,
         ids,
         json!({
-            "snapshot_unix_seconds":snapshot.time, "current_unix_seconds":current.time,
+            "unreadable_saved_scans":catalog.unreadable, "snapshot_unix_seconds":snapshot.time, "current_unix_seconds":current.time,
             "volume_identity_verified":changes.verified_scope,
             "snapshot_allocated_bytes":snapshot.bytes, "current_allocated_bytes":current.bytes,
             "total_allocated_delta_bytes":changes.allocation.to_string(),
@@ -986,7 +991,8 @@ fn application_storage(
             "estimated_recoverable_bytes":null,
         }));
     }
-    let saved = history::list();
+    let catalog = history::list()?;
+    let saved = catalog.scans;
     let mut possible = Vec::new();
     for (_, parts) in history::leftovers(scan, apps, &saved, query)
         .into_iter()
@@ -1005,7 +1011,7 @@ fn application_storage(
         scan,
         ids,
         json!({
-            "matched_inventory_records":matched, "observed_applications":observed, "possible_leftovers":possible,
+            "unreadable_saved_scans":catalog.unreadable, "matched_inventory_records":matched, "observed_applications":observed, "possible_leftovers":possible,
             "note":"Exact indexed bundle paths and bundle-identifier candidates. Related components may be valuable. The assistant cannot approve or perform uninstallation."
         }),
     ))

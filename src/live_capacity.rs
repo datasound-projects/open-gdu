@@ -132,7 +132,7 @@ impl Monitor {
     pub fn startup_sample(&self) -> Option<(i64, Arc<Volume>)> {
         let state = self.signal.state.lock().unwrap();
         let value = state.value.as_ref()?;
-        if !matches!(value.mount.to_str(), Some("/" | "/System/Volumes/Data")) {
+        if value.mount != Path::new(open_gdu::growth::STARTUP_DATA_MOUNT) {
             return None;
         }
         Some((state.measured_at?, value.clone()))
@@ -276,6 +276,27 @@ fn display_key(v: &Volume) -> ([u8; 16], u64, u64, u64, u64, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_history_reuses_only_writable_startup_volume_samples() {
+        let monitor = Monitor::new(&Context::default());
+        let data = Path::new(open_gdu::growth::STARTUP_DATA_MOUNT);
+        let sample = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(value) = monitor.select(path, None) {
+                    break value;
+                }
+                assert!(Instant::now() < deadline, "No live volume sample");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let system = sample(Path::new("/"));
+        assert!(monitor.startup_sample().is_none());
+        let writable = sample(data);
+        assert_ne!(system.uuid, writable.uuid);
+        assert_eq!(monitor.startup_sample().unwrap().1.uuid, writable.uuid);
+    }
 
     #[test]
     fn closing_monitors_releases_workers_and_notification_observers() {

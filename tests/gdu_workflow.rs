@@ -950,6 +950,39 @@ fn apfs_reflinks_are_independent_with_cautious_allocation_estimates() {
 }
 
 #[test]
+fn history_combines_same_named_categories_and_handles_legacy_collisions() {
+    use open_gdu::{history::Snapshot, model::CustomCategory};
+    let root = tempdir().unwrap();
+    let dir = platform::canonical(root.path()).unwrap();
+    let mut settings = Settings::default();
+    for (folder, size) in [("one", 65536), ("two", 131072)] {
+        let prefix = dir.join(folder);
+        put(&prefix.join("sample.bin"), &vec![7; size]);
+        settings.categories.push(CustomCategory {
+            prefix,
+            name: "Images".into(),
+        });
+    }
+    let scan = run(&dir, settings);
+    let snapshot = Snapshot::measurement(&scan, &[]);
+    let sum = scan
+        .index
+        .summary
+        .categories
+        .iter()
+        .filter(|(id, _)| scan.index.category(*id) == "Images")
+        .map(|(_, bytes)| bytes)
+        .sum::<u64>();
+    assert!(sum > 0);
+    assert_eq!(snapshot.category_bytes("Images"), Some(sum));
+    let mut old = serde_json::to_value(snapshot).unwrap();
+    old.as_object_mut().unwrap().remove("category_names_summed");
+    let legacy: Snapshot = serde_json::from_value(old).unwrap();
+    assert_eq!(legacy.category_bytes("Images"), None);
+    assert_eq!(legacy.category_bytes("Never observed"), Some(0));
+}
+
+#[test]
 fn measured_snapshot_changes_follow_gdu_allocation() {
     use open_gdu::history::{Snapshot, compare};
     let root = tempdir().unwrap();

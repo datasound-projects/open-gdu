@@ -2,12 +2,16 @@
 """Run compiled test binaries with a disposable home and a write-restricted sandbox."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
+import plistlib
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import time
+import uuid
 
 
 def docker_fixture(sandbox, policy, executable, env):
@@ -51,8 +55,73 @@ def docker_fixture(sandbox, policy, executable, env):
                 raise
 
 
+@contextmanager
+def fixture_volume(root, size, mountpoint=None):
+    label = 'GDU-Fixture-' + uuid.uuid4().hex[:12]
+    image = root / (label + '.sparseimage')
+    volume = mountpoint or Path('/Volumes') / label
+    opts = ['-mountpoint', str(mountpoint)] if mountpoint else []
+    subprocess.run(['hdiutil', 'create', '-quiet', '-size', size, '-type', 'SPARSE',
+                    '-layout', 'GPTSPUD', '-fs', 'APFS', '-volname', label, str(image)], check=True)
+    attached = plistlib.loads(subprocess.check_output(
+        ['hdiutil', 'attach', '-plist', '-nobrowse', *opts, str(image)], timeout=60))['system-entities']
+    detach_target = str(volume)
+    try:
+        detach_target = next(entry['dev-entry'] for entry in attached
+                             if entry.get('content-hint') == 'GUID_partition_scheme')
+        device = next(entry['dev-entry'] for entry in attached if entry.get('mount-point') == str(volume))
+        info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', device]))
+        container = '/dev/' + info['APFSContainerReference']
+        if (container not in {entry['dev-entry'] for entry in attached}
+                or volume.stat().st_dev == root.stat().st_dev):
+            raise RuntimeError('The disposable volume did not mount separately.')
+        (volume / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
+        yield volume, device, container
+    finally:
+        subprocess.run(['hdiutil', 'detach', '-quiet', detach_target], check=True)
+
+
+def shared_pool_check(executable, name, env, root, volume, device, container):
+    # diskutil uses /Volumes for non-administrator mounts. The labels are unique to this disk image.
+    peer = volume.with_name(volume.name + '-peer')
+    if peer.exists():
+        raise RuntimeError('Fixture mountpoint already in use.')
+    subprocess.run(['diskutil', 'apfs', 'addVolume', container, 'APFS', peer.name,
+                    '-reserve', '160m', '-quota', '300m'], check=True, timeout=60)
+    for path in (volume, peer):
+        info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', str(path)]))
+        if (info.get('MountPoint') != str(path)
+                or '/dev/' + info['APFSContainerReference'] != container):
+            raise RuntimeError('Unexpected fixture mount identity.')
+    (peer / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
+    # Extend the test process's existing isolation only to the two verified fixture volumes.
+    executable = list(executable)
+    executable[2] += f'(allow file-write* (subpath "{volume}") (subpath "{peer}"))'
+    env = env | {'OPEN_GDU_TEST_POOL': str(volume), 'OPEN_GDU_TEST_PEER': str(peer),
+                 'OPEN_GDU_TEST_MOUNT_CONTROL': str(root)}
+    with subprocess.Popen([*executable, '--ignored', '--exact', name, '--nocapture'], env=env) as proc:
+        try:
+            for marker, action in [('ready-to-detach', ['unmount', device]),
+                                   ('ready-to-reattach', ['mount', device])]:
+                deadline = time.monotonic() + 40
+                while not (root / marker).is_file():
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError(f'Mount test stopped before {marker}.')
+                    time.sleep(.05)
+                subprocess.run(['diskutil', *action], check=True, timeout=30)
+            if proc.wait(timeout=30):
+                raise RuntimeError('Shared APFS pool test failed.')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def native_volume_checks(command, rust, env, root):
+    pool_test = 'app::live_capacity_tests::shared_pool_activity_and_actual_remount'
     required = {
+        pool_test,
+        'app::live_capacity_tests::live_capacity_follows_the_volume_through_removal_and_wake',
+        'operations::local::tests::checked_basket_can_remove_a_large_scanned_folder',
         'growth::tests::live_capacity_matches_native_blocks_after_a_write',
         'operations::local::tests::native_trash_moves_a_reviewed_disposable_folder',
         'app::navigation_tests::mixed_basket_trashes_reviewed_paths_across_folders_and_keeps_retained_copy',
@@ -70,23 +139,18 @@ def native_volume_checks(command, rust, env, root):
 
     volume = root / 'native-trash-volume'
     volume.mkdir()
-    image = root / 'fixture.dmg'
-    subprocess.run(['hdiutil', 'create', '-quiet', '-size', '256m', '-fs', 'APFS',
-                    '-volname', 'Open-GDU fixture', str(image)], check=True)
-    subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-mountpoint', str(volume),
-                    str(image)], check=True)
-    try:
-        if volume.stat().st_dev == root.stat().st_dev:
-            raise RuntimeError('The disposable volume did not mount.')
-        (volume / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
+    with fixture_volume(root, '256m', volume):
         # Match the per-user Trash directory on a mounted writable volume.
         trash = volume / '.Trashes' / str(os.getuid())
         trash.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pool_executable = tests.pop(pool_test)
         for name, executable in sorted(tests.items()):
             subprocess.run([*executable, '--ignored', '--exact', name, '--nocapture'],
-                           env=env | {'OPEN_GDU_TRASH_TEST_VOLUME': str(volume)}, check=True, timeout=120)
-    finally:
-        subprocess.run(['hdiutil', 'detach', '-quiet', str(volume)], check=True)
+                           env=env | {'OPEN_GDU_TRASH_TEST_VOLUME': str(volume),
+                                      'OPEN_GDU_TEST_CAPACITY_ROOT': str(volume)}, check=True, timeout=180)
+    # Small APFS containers have only one volume slot. Sparse backing allocates the written blocks.
+    with fixture_volume(root, '6g') as (pool, device, container):
+        shared_pool_check(pool_executable, pool_test, env, root, pool, device, container)
 
 
 def run_tests(args):

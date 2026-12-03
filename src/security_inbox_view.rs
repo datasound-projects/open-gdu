@@ -40,6 +40,7 @@ impl Filter {
 pub struct InboxUi {
     pub(crate) model: Inbox,
     initialized: bool,
+    reload_pending: bool,
     load: Option<Job<(Inbox, Option<File>)>>,
     lease: Option<std::sync::Arc<File>>,
     save: Option<Job<()>>,
@@ -92,11 +93,13 @@ impl InboxUi {
                     "Could not open local inbox data. Existing data was preserved.".into()
                 })
             }));
+        } else {
+            self.reload_pending = true;
         }
     }
 
     pub(crate) fn tick(&mut self, ctx: &Context) {
-        if !self.initialized {
+        if !self.initialized && self.load.is_none() {
             self.schedule_load(ctx);
         }
         if let Some(result) = self.load.as_mut().and_then(Job::poll) {
@@ -105,6 +108,9 @@ impl InboxUi {
             match result {
                 Ok((inbox, lease)) => self.apply_loaded(inbox, lease),
                 Err(error) => self.error = error,
+            }
+            if std::mem::take(&mut self.reload_pending) && !self.writable() {
+                self.schedule_load(ctx);
             }
         }
         if let Some(result) = self.save.as_mut().and_then(Job::poll) {
@@ -773,6 +779,36 @@ mod tests {
                 "timeline":[[42,"FirstSeen"]],"reviewed":42
             }]
         })).unwrap()
+    }
+
+    #[test]
+    fn change_during_initial_inbox_read_is_loaded_after_the_stale_result() {
+        let _fixture = std::env::var_os("OPEN_GDU_DATA").expect("Use the disposable test profile");
+        let ctx = Context::default();
+        let (current, lease) = Inbox::load().unwrap();
+        let _writer = lease.expect("fixture writer");
+        let mut stale = current.clone();
+        let expected = current.monitoring;
+        stale.monitoring = !expected;
+        let mut ui = InboxUi {
+            load: Some(Job::spawn(&ctx, "Fixture stale read", move |_, _| {
+                Ok((stale, None))
+            })),
+            ..Default::default()
+        };
+        ui.schedule_load(&ctx);
+        ui.schedule_load(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            ui.tick(&ctx);
+            if ui.ready() && ui.load.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ui.model.monitoring, expected);
+        assert!(!ui.writable() && !ui.reload_pending);
     }
 
     #[test]

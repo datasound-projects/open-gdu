@@ -2,7 +2,7 @@
 use crate::app::{Job, message};
 use crate::{
     app::{App, label},
-    charts::{EDGE, GREEN, MUTED, SILVER, WHITE},
+    charts::{AMBER, EDGE, GREEN, MUTED, SILVER, WHITE},
     visual::{dialog, full_card, line, notice},
 };
 use eframe::egui::{self, Context, ScrollArea, Ui, pos2, vec2};
@@ -58,7 +58,7 @@ impl TimelineMetric {
     fn measurement(&self, sample: &Snapshot, reference: &Snapshot) -> Option<u64> {
         match self {
             Self::Category(name) if reference.settings.categories == sample.settings.categories => {
-                Some(sample.categories.get(name).copied().unwrap_or(0))
+                sample.category_bytes(name)
             }
             Self::Category(_) => None,
             Self::Workspace(name) => sample.workspaces.get(name).copied(),
@@ -344,7 +344,11 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
                     ui.label(&job.label);
                 }
             });
+            if let Some(warning) = &app.snapshot_warning {
+                ui.colored_label(AMBER, warning);
+            }
             if app.snapshots.is_empty() {
+                if app.snapshot_warning.is_some() { return; }
                 notice(ui, "No saved scans", "Save completed scans of the same locations to see when and where storage changed.");
                 return;
             }

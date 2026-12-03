@@ -246,12 +246,12 @@ struct ProfileWatch {
     focused: bool,
     dir: PathBuf,
     generation: u64,
-    stamps: [Option<(u64, u64, i64, i64)>; 5],
+    stamps: [Option<(u64, u64, i64, i64)>; 6],
 }
 
 #[cfg(target_os = "macos")]
 impl ProfileWatch {
-    fn stamps(dir: &std::path::Path) -> [Option<(u64, u64, i64, i64)>; 5] {
+    fn stamps(dir: &std::path::Path) -> [Option<(u64, u64, i64, i64)>; 6] {
         use std::os::unix::fs::MetadataExt;
         [
             history::BASKET_FILE,
@@ -259,6 +259,7 @@ impl ProfileWatch {
             "snapshots",
             "settings.json",
             open_gdu::security::inbox::FILE,
+            "security.json",
         ]
         .map(|name| {
             let m = std::fs::symlink_metadata(dir.join(name)).ok()?;
@@ -286,12 +287,12 @@ impl ProfileWatch {
         })
     }
 
-    fn changes(&mut self, focused: bool) -> [bool; 5] {
+    fn changes(&mut self, focused: bool) -> [bool; 6] {
         let gained_focus = focused && !self.focused;
         self.focused = focused;
         let next = self.stream.as_ref().map_or(0, |w| w.generation());
         if self.generation == next && !gained_focus {
-            return [false; 5];
+            return [false; 6];
         }
         self.generation = next;
         let stamps = Self::stamps(&self.dir);
@@ -301,7 +302,7 @@ impl ProfileWatch {
 }
 
 struct LocalHistory {
-    snapshots: Option<Vec<Snapshot>>,
+    snapshots: Option<Result<history::SnapshotCatalog, String>>,
     outcomes: Option<Result<Vec<Outcome>, String>>,
     basket: Option<Result<selection::Basket, String>>,
     maintenance_error: Option<String>,
@@ -369,6 +370,7 @@ pub struct CleanupReview {
     pub basket_order: usize,
     pub sorted_basket: Option<(u64, usize, Vec<usize>)>,
     pub suggestion_filter: usize,
+    pub recovery_confirmation: Option<(String, PathBuf)>,
     pub journal_filter: usize,
     pub journal_method: usize,
     pub journal_days: i64,
@@ -543,6 +545,7 @@ pub struct App {
     pub impact: Option<Impact>,
     pending_impact: Option<(Arc<Scan>, usize)>,
     pub snapshots: Vec<Snapshot>,
+    pub snapshot_warning: Option<String>,
     pub intelligence: crate::intelligence_view::Intelligence,
     #[cfg(target_os = "macos")]
     profile_watch: Option<ProfileWatch>,
@@ -701,6 +704,7 @@ impl App {
             impact: history::read("last-impact.json"),
             pending_impact: None,
             snapshots: Vec::new(),
+            snapshot_warning: None,
             intelligence: Default::default(),
             #[cfg(target_os = "macos")]
             profile_watch,
@@ -784,7 +788,7 @@ impl App {
                     .map_err(message)
             });
             Ok(LocalHistory {
-                snapshots: Some(history::list()),
+                snapshots: Some(history::list().map_err(message)),
                 outcomes: Some(outcomes),
                 basket,
                 maintenance_error,
@@ -2010,6 +2014,8 @@ impl App {
                         result: "Review approved. Verify the outcome at the original path.".into(),
                         verified: false,
                         finder_witness: Some(item.witness()),
+                        recovery_reviewed_at: None,
+                        journal_key: None,
                     };
                     history::record(&key, &outcome).map_err(message)?;
                     logs.push((key, outcome));
@@ -2315,6 +2321,22 @@ impl App {
             && self.cleanup_review.staging.is_none()
     }
 
+    pub fn acknowledge_local_recovery(&mut self, ctx: &Context, key: String) {
+        if self.history_job.is_some() {
+            self.status = "Local history is updating. Try again when it finishes.".into();
+            return;
+        }
+        self.history_job = Some(Job::spawn(ctx, "Recording recovery review", move |_, _| {
+            history::acknowledge_local_recovery(&key).map_err(message)?;
+            Ok(LocalHistory {
+                snapshots: None,
+                outcomes: Some(history::operations().map_err(message)),
+                basket: None,
+                maintenance_error: None,
+            })
+        }));
+    }
+
     pub fn clear_stored_data(&mut self, ctx: &Context, kind: history::StoredData) {
         if !self.stored_data_idle() {
             return;
@@ -2413,7 +2435,7 @@ impl App {
         if !self.history_loaded && self.history_job.is_none() {
             self.history_job = Some(Job::spawn(ctx, "Loading local history", |_, _| {
                 Ok(LocalHistory {
-                    snapshots: Some(history::list()),
+                    snapshots: Some(history::list().map_err(message)),
                     outcomes: Some(history::operations().map_err(message)),
                     basket: None,
                     maintenance_error: None,
@@ -2605,15 +2627,25 @@ impl App {
             && self.history_job.is_none()
             && self.privacy_job.is_none()
             && self.cleanup_review.saving.is_none()
-            && !self.cleanup_review.dirty
+            && (!self.cleanup_review.dirty || self.settings_error.is_some())
         {
             #[cfg(target_os = "macos")]
-            let [basket, journal, snapshots, preferences, inbox] =
-                self.profile_watch.as_mut().map_or([false; 5], |watch| {
-                    watch.changes(ctx.input(|i| i.viewport().focused == Some(true)))
-                });
+            let [
+                basket,
+                journal,
+                snapshots,
+                preferences,
+                inbox,
+                security_settings,
+            ] = self.profile_watch.as_mut().map_or([false; 6], |watch| {
+                watch.changes(ctx.input(|i| i.viewport().focused == Some(true)))
+            });
             #[cfg(not(target_os = "macos"))]
             let [basket, journal, snapshots, preferences] = [false; 4];
+            #[cfg(target_os = "macos")]
+            if security_settings {
+                self.security.refresh_preferences();
+            }
             #[cfg(target_os = "macos")]
             if inbox {
                 self.security.refresh_shared_inbox(ctx);
@@ -2648,7 +2680,7 @@ impl App {
             if basket || journal || snapshots {
                 self.history_job = Some(Job::spawn(ctx, "Updating shared records", move |_, _| {
                     Ok(LocalHistory {
-                        snapshots: snapshots.then(history::list),
+                        snapshots: snapshots.then(|| history::list().map_err(message)),
                         outcomes: journal.then(|| history::operations().map_err(message)),
                         basket: basket.then(|| {
                             history::read_basket()
@@ -2686,15 +2718,30 @@ impl App {
                         Some(Err(error)) => self.cleanup_review.save_error = Some(error),
                         _ => (),
                     }
-                    if let Some(snapshots) = saved.snapshots
-                        && (snapshots.len() != self.snapshots.len()
-                            || snapshots
-                                .iter()
-                                .zip(&self.snapshots)
-                                .any(|(a, b)| a.exports != b.exports))
-                    {
-                        self.snapshots = snapshots;
-                        self.snapshot_list_changed();
+                    match saved.snapshots {
+                        Some(Ok(catalog)) => {
+                            self.snapshot_warning = (catalog.unreadable > 0).then(|| {
+                                format!(
+                                    "Unreadable saved scans: {}. Their files are still on disk.",
+                                    catalog.unreadable
+                                )
+                            });
+                            let snapshots = catalog.scans;
+                            if snapshots.len() != self.snapshots.len()
+                                || snapshots
+                                    .iter()
+                                    .zip(&self.snapshots)
+                                    .any(|(a, b)| a.exports != b.exports)
+                            {
+                                self.snapshots = snapshots;
+                                self.snapshot_list_changed();
+                            }
+                        }
+                        Some(Err(error)) => {
+                            self.snapshot_warning =
+                                Some(format!("Could not load saved scans. {error}"))
+                        }
+                        None => (),
                     }
                     match saved.outcomes {
                         Some(Ok(outcomes)) => {
@@ -3424,10 +3471,9 @@ impl App {
         // Reviewed paths are checked live. Keep the dated index for the next
         // selection; refresh totals only when the user explicitly scans again.
         self.stale = false;
-        if !changed {
+        if count == 0 {
             self.status = "No removals were verified. Review the operation results.".into();
-        }
-        if changed && let Some(scan) = &self.scan {
+        } else if let Some(scan) = &self.scan {
             let (_, verified) = self.pending_impact.get_or_insert_with(|| (scan.clone(), 0));
             *verified += count;
             self.status = format!("{count} removals verified · File sizes are from the last scan");
@@ -3833,7 +3879,7 @@ impl eframe::App for App {
         {
             eprintln!("Saving cleanup basket: {error}");
         }
-        if let Err(error) = self.security.finish_inbox_saves() {
+        if let Err(error) = self.security.finish_saves() {
             eprintln!("{error}");
         }
     }
@@ -3946,6 +3992,72 @@ pub(crate) mod navigation_tests {
             "fixture UI did not reach the expected state: {}, scan error: {:?}",
             app.status, app.scan_error
         );
+    }
+
+    #[test]
+    fn settings_repair_preserves_pending_basket_edits() {
+        const CHILD: &str = "OPEN_GDU_TEST_BASKET_REPAIR";
+        if std::env::var_os(CHILD).is_none() {
+            let fixture = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::navigation_tests::settings_repair_preserves_pending_basket_edits",
+                ])
+                .env(CHILD, "1")
+                .env("OPEN_GDU_DATA", fixture.path().canonicalize().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = history::data_dir().unwrap();
+        let settings_file = dir.join("settings.json");
+        std::fs::write(dir.join("setup.json"), b"true").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![], View::Overview, None);
+        let fixture = tempfile::tempdir().unwrap();
+        let remove = fixture.path().join("Remove.app");
+        let keep = fixture.path().join("Keep.app");
+        let observe = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                // Deliver a profile change independently of the OS coalescing interval.
+                app.profile_watch.as_mut().unwrap().generation = u64::MAX;
+                app.collect(&ctx);
+                if ready(app) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}", app.status);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        observe(&mut app, &|app| app.history_loaded);
+        let original = serde_json::to_vec(&app.settings).unwrap();
+        app.bookmark_applications(
+            &ctx,
+            vec![(remove.clone(), Some(32)), (keep.clone(), Some(64))],
+        );
+        observe(&mut app, &|app| {
+            app.cleanup_review.basket.len() == 2
+                && !app.cleanup_review.dirty
+                && app.cleanup_review.saving.is_none()
+        });
+        std::fs::write(&settings_file, b"broken fixture").unwrap();
+        observe(&mut app, &|app| app.settings_error.is_some());
+        app.remove_from_basket(&remove);
+        app.collect(&ctx);
+        assert!(app.settings_error.is_some() && app.cleanup_review.dirty);
+        assert_eq!(history::read_basket().unwrap().len(), 2);
+        std::fs::write(settings_file, original).unwrap();
+        observe(&mut app, &|app| {
+            app.settings_error.is_none()
+                && !app.cleanup_review.dirty
+                && app.cleanup_review.saving.is_none()
+        });
+        let saved = history::read_basket().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].path, keep);
     }
 
     #[test]
@@ -4407,6 +4519,34 @@ pub(crate) mod navigation_tests {
             assert!(app.scan_job.is_none() && Arc::ptr_eq(app.scan.as_ref().unwrap(), &restored));
             assert!(app.finder_review_ready());
         }
+    }
+
+    #[test]
+    fn restored_item_does_not_start_a_cleanup_impact_comparison() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let item = root.join("restored.txt");
+        std::fs::write(&item, b"preserved").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Cleanup, None);
+        wait(&mut app, &ctx, 1120.0, App::results_current);
+        app.apply_removal_outcomes(
+            &ctx,
+            vec![Outcome {
+                at: 1,
+                path: item.clone(),
+                action: "Move to Trash".into(),
+                result: "Removal stopped. The item was restored".into(),
+                verified: false,
+                finder_witness: None,
+                recovery_reviewed_at: None,
+                journal_key: None,
+            }],
+            true,
+        );
+        assert!(app.pending_impact.is_none());
+        assert!(app.status.contains("No removals were verified"));
+        assert!(item.is_file());
     }
 
     #[test]

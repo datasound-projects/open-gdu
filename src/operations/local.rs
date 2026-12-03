@@ -100,6 +100,8 @@ impl FinderBatch {
                 result: String::new(),
                 verified: false,
                 finder_witness: None,
+                recovery_reviewed_at: None,
+                journal_key: None,
             };
             let key = crate::history::journal_key();
             let mut operation = || -> Result<PathBuf> {

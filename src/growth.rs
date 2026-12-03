@@ -24,6 +24,10 @@ pub struct Volume {
     pub important: Option<u64>,
 }
 
+/// The writable startup APFS volume on supported versions of macOS.
+#[cfg(target_os = "macos")]
+pub const STARTUP_DATA_MOUNT: &str = "/System/Volumes/Data";
+
 impl Volume {
     pub fn same_root(&self, other: &Self) -> bool {
         self.uuid == other.uuid && self.inode == other.inode && self.birth == other.birth
@@ -325,26 +329,38 @@ fn median_and_deviation(values: &[f64]) -> (f64, f64) {
 }
 
 fn forecast(points: &[&Snapshot], volume_index: usize, threshold: u64) -> Option<Forecast> {
+    // A long gap starts a new observation period. Never project a stale decline.
+    let start = points
+        .windows(2)
+        .rposition(|pair| days_between(pair[0].time, pair[1].time) > 45.0)
+        .map_or(0, |i| i + 1);
+    let points = &points[start..];
     let first = *points.first()?;
     let last = *points.last()?;
     let original = first.capacity.get(volume_index)?.as_ref()?;
     let metric = |s: &Snapshot| {
         let volume = s.capacity.get(volume_index)?.as_ref()?;
-        original.same_root(volume).then_some(volume.available)
+        (original.same_root(volume) && original.total == volume.total).then_some(volume.available)
     };
     let remaining = metric(last)?.checked_sub(threshold)?;
-    let span = days_between(first.time, last.time);
-    if span < 7.0
-        || remaining == 0
-        || points.iter().any(|sample| metric(sample).is_none())
-        || points
-            .last_chunk::<2>()
-            .is_some_and(|[old, new]| days_between(old.time, new.time) > 45.0)
-    {
+    if remaining == 0 || points.iter().any(|sample| metric(sample).is_none()) {
         return None;
     }
-    let declines = rates(points, metric, -1.0);
-    if declines.len() < 5 || declines.iter().filter(|&&r| r > 0.0).count() * 4 < declines.len() * 3
+    // Combine closely spaced observations until a rate can be measured.
+    let mut previous = first;
+    let mut declines = Vec::new();
+    for &sample in &points[1..] {
+        let days = days_between(previous.time, sample.time);
+        if days >= 0.25 {
+            declines
+                .push((i128::from(metric(previous)?) - i128::from(metric(sample)?)) as f64 / days);
+            previous = sample;
+        }
+    }
+    let span = days_between(first.time, previous.time);
+    if span < 7.0
+        || declines.len() < 5
+        || declines.iter().filter(|&&r| r > 0.0).count() * 4 < declines.len() * 3
     {
         return None;
     }
@@ -450,6 +466,24 @@ mod tests {
         let trend = analyse(&[&candidates[4], &reference], 0, 5 << 30).unwrap();
         assert_eq!(trend.windows[0].days, 30);
         assert_eq!(trend.windows[0].percent, Some(0.0));
+    }
+
+    #[test]
+    fn forecast_requires_recent_contiguous_observations() {
+        let mut points = (0..=5)
+            .map(|d| point(d, 1, (45 - d as u64) << 30))
+            .collect::<Vec<_>>();
+        let current = point(370, 1, 22 << 30);
+        let mut shortly_after = current.clone();
+        shortly_after.time += 60;
+        points.extend([current, shortly_after]);
+        assert!(forecast(&points.iter().collect::<Vec<_>>(), 0, 5 << 30).is_none());
+        for d in 1..=7 {
+            points.push(point(370 + d, 1, (22 - d as u64) << 30));
+        }
+        let estimate = forecast(&points.iter().collect::<Vec<_>>(), 0, 5 << 30).unwrap();
+        assert_eq!(estimate.samples, 8);
+        assert_eq!(estimate.central_days, 10.0);
     }
 
     #[test]
