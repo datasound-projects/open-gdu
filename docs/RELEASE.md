@@ -1,3 +1,7 @@
+## Open-GDU 0.10.5 source release
+
+Use **Preferences → Permissions and AI connection → Recheck access** at any time. macOS controls Full Disk Access. Open-GDU remembers the last conclusive check and checks again when you return from System Settings. Multi-location scans report inaccessible roots in **Scan coverage** and retain results from readable roots. The assistant restores its saved connection silently when Keychain allows access. A locally rebuilt app can require renewed approval in System Settings or a new browser sign-in.
+
 ## Open-GDU 0.10.4 source release
 
 Install the [tagged source ZIP](../README.md#run-on-macos) on macOS 13 or later. Open **Cleanup → Review basket**, check the paths you want to remove and choose **Move to Trash…** or **Delete permanently…**. Both actions support folders, third-party applications and files of any extension on writable local APFS and Mac OS Extended volumes. The review checks the saved scan against the current files and lists individual exclusions. Permanent deletion requires typing **DELETE**.

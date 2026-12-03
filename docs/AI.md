@@ -4,6 +4,8 @@ Choose **Connect AI** during setup, in **Preferences → Permissions and AI conn
 
 The assistant reconnects to the last active account when you reopen the app. Open-GDU keeps each account’s credentials in the local macOS Keychain for up to 60 days from sign-in. OpenAI gives each refresh token 30 days from issuance or renewal. After that much inactivity, sign in again. **Disconnect** clears the remembered connection. Upgrading from a version that kept tokens in memory requires one browser sign-in. [OpenAI token lifetimes](https://developers.openai.com/siwc/token-sharing-open-source/token-reference)
 
+Open-GDU accesses its login Keychain entries silently. If macOS locks the Keychain or an update loses access to an older entry, you can continue scanning. To use AI again, unlock the Keychain in macOS or choose **Connect AI** and sign in through the browser.
+
 ## Investigate storage
 
 - Scan a location and ask a question such as “Find files over 2 GiB modified more than six months ago” or “What changed since my last scan?”

@@ -625,28 +625,53 @@ fn scan_scope(
     let start = Instant::now();
     let started_at = SystemTime::now();
     ensure!(!roots.is_empty(), "Choose at least one directory or drive.");
-    let mut canonical = roots
-        .iter()
-        .map(|p| {
-            platform::canonical(p).with_context(|| format!("Opening scan location {}", p.display()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    canonical.sort_unstable();
-    canonical.dedup();
-    #[cfg(unix)]
-    if inventory.is_some() {
-        use std::{collections::HashSet, os::unix::fs::MetadataExt};
-        let mut devices = HashSet::new();
-        let mut unique = Vec::with_capacity(canonical.len());
-        for path in canonical {
-            if devices.insert(fs::metadata(&path)?.dev()) {
-                unique.push(path);
+    let allow_partial = entire_system || roots.len() > 1;
+    let mut warnings = Vec::new();
+    let mut skipped_mounts = Vec::new();
+    let mut candidates = Vec::new();
+    for root in &roots {
+        let accessible = platform::canonical(root).and_then(|path| {
+            let metadata = fs::metadata(&path)?;
+            ensure!(metadata.is_dir(), "{} is not a directory", path.display());
+            Ok((path, metadata))
+        });
+        match accessible {
+            Ok(candidate) => candidates.push(candidate),
+            Err(error)
+                if allow_partial
+                    && error.downcast_ref::<io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            io::ErrorKind::PermissionDenied
+                                | io::ErrorKind::NotFound
+                                | io::ErrorKind::NotADirectory
+                        )
+                    }) =>
+            {
+                skipped_mounts.push(root.clone());
+                warnings.push(format!("Skipped {} · {error}", root.display()));
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Opening scan location {}", root.display()));
             }
         }
-        canonical = unique;
     }
+    ensure!(
+        !candidates.is_empty(),
+        "No scan location could be opened. {}",
+        warnings.join("\n")
+    );
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    candidates.dedup_by(|a, b| a.0 == b.0);
+    #[cfg(unix)]
+    if entire_system {
+        use std::{collections::HashSet, os::unix::fs::MetadataExt};
+        let mut devices = HashSet::new();
+        candidates.retain(|(_, meta)| devices.insert(meta.dev()));
+    }
+    let mut canonical: Vec<_> = candidates.into_iter().map(|(path, _)| path).collect();
     for (i, p) in canonical.iter().enumerate() {
-        ensure!(p.is_dir(), "{} is not a directory", p.display());
         if inventory.is_some() {
             continue;
         }
@@ -683,12 +708,11 @@ fn scan_scope(
     );
     let classifier = classifier()?;
     let scratch = Scratch::new().context("Preparing private scan storage")?;
-    let mut warnings = Vec::new();
+    let mut completed_roots = Vec::with_capacity(canonical.len());
     let mut exports = Vec::new();
     #[cfg(unix)]
     let mut root_identities = Vec::with_capacity(canonical.len());
     let mut capacity = Vec::with_capacity(canonical.len());
-    let mut skipped_mounts = Vec::new();
     let mut engine_time = Duration::ZERO;
     let mut classification_time = Duration::ZERO;
     let drives = inventory
@@ -766,20 +790,20 @@ fn scan_scope(
         )
         .with_context(|| format!("Scan of {}", root.display()))?;
         #[cfg(unix)]
+        if let Some(identity) = &original_identity
+            && !platform::capture_directory(root).is_ok_and(|end| end.identity == *identity)
         {
-            if let Some(identity) = &original_identity {
-                ensure!(
-                    platform::capture_directory(root).is_ok_and(|end| end.identity == *identity),
-                    "A scan location moved or disconnected during the scan. Reconnect it or choose it again."
-                );
+            let reason = format!(
+                "A scan location moved or disconnected during the scan: {}",
+                root.display()
+            );
+            if !allow_partial {
+                bail!(reason);
             }
-            root_identities.push(original_identity);
+            warnings.push(reason);
+            skipped_mounts.push(root.clone());
+            continue;
         }
-        capacity.push(crate::growth::volume(root).filter(|end| {
-            original_volume
-                .as_ref()
-                .is_some_and(|start| start.same_root(end))
-        }));
         let current = summary
             .policy
             .context("GDU did not report its review policy")?;
@@ -794,15 +818,29 @@ fn scan_scope(
             .ingest_export(File::open(&export)?, root, cancel)
             .with_context(|| format!("Reading GDU export for {}", root.display()))?;
         ensure!(
-            !index.get(root_id).a.read_error || index.get(root_id).end > root_id + 1,
-            "GDU could not read {}",
-            root.display()
-        );
-        ensure!(
             index.get(root_id).a.items == summary.items
                 && u64::from(index.get(root_id).end - root_id) == summary.items,
             "GDU item count disagrees with the completed scan"
         );
+        if index.get(root_id).a.read_error && index.get(root_id).end == root_id + 1 {
+            let reason = format!("GDU could not read {}", root.display());
+            if !allow_partial {
+                bail!(reason);
+            }
+            index.nodes.truncate(root_id as usize);
+            index.roots.pop();
+            warnings.push(reason);
+            skipped_mounts.push(root.clone());
+            continue;
+        }
+        completed_roots.push(root.clone());
+        #[cfg(unix)]
+        root_identities.push(original_identity);
+        capacity.push(crate::growth::volume(root).filter(|end| {
+            original_volume
+                .as_ref()
+                .is_some_and(|start| start.same_root(end))
+        }));
         let compressed = MultiGzDecoder::new(File::open(&match_file)?);
         for (i, line) in BufReader::new(compressed).lines().enumerate() {
             if i % 2048 == 0 {
@@ -821,6 +859,11 @@ fn scan_scope(
     if cancel.load(Ordering::Relaxed) {
         bail!("Cancelled");
     }
+    ensure!(
+        !completed_roots.is_empty(),
+        "No scan location could be indexed. {}",
+        warnings.join("\n")
+    );
     progress(ScanProgress {
         discovered: Some(index.nodes.len() as u64),
         ..ScanProgress::new(Stage::Summaries)
@@ -836,7 +879,7 @@ fn scan_scope(
         restored: false,
         entire_system,
         index: Arc::new(index),
-        roots: canonical,
+        roots: completed_roots,
         #[cfg(unix)]
         root_identities,
         drives,

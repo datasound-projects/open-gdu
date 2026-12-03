@@ -83,21 +83,41 @@ pub(crate) fn permissions(app: &mut App, ui: &mut Ui) {
             });
         });
     }
-    if report.status() != Access::Verified {
-        if ui
-            .add(visual::command(true, "Grant All Permissions"))
-            .on_hover_text("Open Full Disk Access in macOS System Settings")
-            .clicked()
-            && app.scan_access.open_settings(ui.ctx()).is_err()
-        {
-            app.status = "Open System Settings → Privacy & Security → Full Disk Access.".into();
-        }
+    if report.status() == Access::Unknown
+        && app.scan_access.last_known == Access::Verified
+        && !app.scan_access.checking()
+    {
         ui.label(label(
-            "In Full Disk Access, enable open-gdu. Use + to add it from Applications if needed.",
+            "Previously verified. The current check is inconclusive.",
             MUTED,
             11.5,
         ));
     }
+    let verified = report.status() == Access::Verified;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!app.scan_access.checking(), Button::new("Recheck access"))
+            .clicked()
+        {
+            app.scan_access.refresh(ui.ctx());
+        }
+        let title = if verified {
+            "Open Full Disk Access"
+        } else {
+            "Grant All Permissions"
+        };
+        if ui.add(visual::command(!verified, title)).clicked()
+            && app.scan_access.open_settings(ui.ctx()).is_err()
+        {
+            app.status = "Open System Settings → Privacy & Security → Full Disk Access.".into();
+        }
+    });
+    let hint = if verified {
+        "Both processes can read the sample locations. Individual folders may have additional restrictions."
+    } else {
+        "In System Settings, enable open-gdu under Full Disk Access. Access is checked again when you return."
+    };
+    ui.label(label(hint, MUTED, 11.5));
 }
 
 #[cfg(target_os = "macos")]
@@ -122,8 +142,8 @@ pub(crate) fn selection(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 9.0;
         ui.heading(label("Scan your storage", WHITE, 28.0));
         ui.add_space(6.0);
-        if let Some(error) = &app.scan_error {
-            visual::full_card(ui, |ui| views::scan_failure(ui, error, false));
+        if app.scan_error.is_some() {
+            visual::full_card(ui, |ui| views::scan_failure(ui, app, false));
         }
         #[cfg(target_os = "macos")]
         {
@@ -381,6 +401,52 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn verified_access_keeps_settings_and_manual_recheck_available() {
+        use open_gdu::scan_access::{Access, Report};
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![], View::Overview, None);
+        let until = Instant::now() + Duration::from_secs(5);
+        while app.scan_access.checking() && Instant::now() < until {
+            app.scan_access.tick(&ctx, true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.scan_access.checking());
+        app.scan_access.report = Report {
+            app: Access::Verified,
+            helper: Access::Verified,
+        };
+        let draw = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| permissions(app, ui),
+            )
+        };
+        let _ = draw(&mut app, vec![]);
+        let frame = draw(&mut app, vec![]);
+        assert!(text_rect(&frame, "Open Full Disk Access").is_some());
+        let pos = text_rect(&frame, "Recheck access").unwrap().center();
+        for pressed in [true, false] {
+            let _ = draw(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(app.scan_access.checking());
+        assert!(!app.scan_access.requested());
     }
 
     #[test]

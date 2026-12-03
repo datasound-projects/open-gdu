@@ -8,7 +8,11 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature,
 };
-use security_framework::passwords::{self, PasswordOptions};
+use security_framework::{
+    base,
+    os::macos::keychain::SecKeychain,
+    passwords::{self, PasswordOptions},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -56,6 +60,8 @@ pub struct Account {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_started: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
     #[serde(skip)]
     pub tokens: Option<Tokens>,
 }
@@ -129,9 +135,24 @@ impl Tokens {
     }
 }
 
+// The assistant worker serializes all login Keychain calls. A denied operation
+// must return to the assistant without asking for the user's login password.
+fn quiet_keychain<T>(call: impl FnOnce() -> base::Result<T>) -> base::Result<T> {
+    let _guard = if SecKeychain::user_interaction_allowed()? {
+        Some(SecKeychain::disable_user_interaction()?)
+    } else {
+        None
+    };
+    call()
+}
+
 impl Account {
     fn keychain(&self, host: &str) -> PasswordOptions {
-        let identity = format!("{}:{}", self.client_id, self.subject);
+        let mut identity = format!("{}:{}", self.client_id, self.subject);
+        if let Some(id) = &self.key_id {
+            identity.push_str(":session:");
+            identity.push_str(id);
+        }
         let mut key =
             PasswordOptions::new_generic_password(&format!("Open-GDU ChatGPT {host}"), &identity);
         key.set_access_synchronized(Some(false));
@@ -139,12 +160,13 @@ impl Account {
     }
 
     fn store_tokens(&self, host: &str, tokens: &Tokens) -> Result<()> {
-        passwords::set_generic_password_options(&serde_json::to_vec(tokens)?, self.keychain(host))
+        let data = serde_json::to_vec(tokens)?;
+        quiet_keychain(|| passwords::set_generic_password_options(&data, self.keychain(host)))
             .context("Unlock the macOS login keychain to remember this ChatGPT connection")
     }
 
     fn forget_tokens(&self, host: &str) -> Result<()> {
-        match passwords::delete_generic_password_options(self.keychain(host)) {
+        match quiet_keychain(|| passwords::delete_generic_password_options(self.keychain(host))) {
             Err(e) if e.code() == ITEM_NOT_FOUND => Ok(()),
             result => {
                 result.context("Could not clear the remembered ChatGPT connection from Keychain")
@@ -265,6 +287,12 @@ impl Vault {
                 && registered.accounts.iter().all(|account| {
                     valid_client_id(&account.client_id)
                         && clients.insert(&account.client_id)
+                        && account.key_id.as_deref().is_none_or(|id| {
+                            id.len() == 22
+                                && id
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                        })
                         && !account.subject.is_empty()
                         && account.subject.len() <= 512
                         && account.email.as_deref().is_none_or(valid_email_hint)
@@ -280,7 +308,8 @@ impl Vault {
             if account.session_started.is_none() {
                 continue;
             }
-            match passwords::generic_password(account.keychain(&self.host)) {
+            account.tokens = None;
+            match quiet_keychain(|| passwords::generic_password(account.keychain(&self.host))) {
                 Ok(bytes) => {
                     let tokens: Tokens = serde_json::from_slice(&bytes)
                         .context("Invalid ChatGPT Keychain record")?;
@@ -290,6 +319,9 @@ impl Vault {
                     }
                     account.forget_tokens(&self.host)?;
                 }
+                // Interaction required or ACL denied. Keep the saved registration
+                // for a later unlocked launch or an explicit browser reconnect.
+                Err(e) if matches!(e.code(), -25308 | -25293 | -128) => continue,
                 Err(e) if e.code() == ITEM_NOT_FOUND => {}
                 Err(e) => {
                     return Err(e).context(
@@ -301,7 +333,7 @@ impl Vault {
             account.session_started = None;
             changed = true;
         }
-        if self.active.is_some() && self.account().is_none_or(|a| a.tokens.is_none()) {
+        if self.active.is_some() && self.account().is_none_or(|a| a.session_started.is_none()) {
             self.active = None;
             changed = true;
         }
@@ -448,6 +480,7 @@ impl Vault {
             client_id: code.client_id.clone(),
             subject: identity.sub,
             email: identity.email.filter(|email| valid_email_hint(email)),
+            key_id: Some(BASE64.encode(random::<16>()?)),
             session_started: Some(tokens.started_at),
             tokens: Some(tokens),
         };
@@ -473,19 +506,18 @@ impl Vault {
         if let Err(error) = self.save() {
             self.active = previous_active;
             let current = &self.accounts[index.unwrap_or(self.accounts.len() - 1)];
-            let restored =
-                if let Some(previous) = old.as_ref().and_then(|account| account.tokens.as_ref()) {
-                    current.store_tokens(&self.host, previous)
-                } else {
-                    current.forget_tokens(&self.host)
-                };
+            let removed = current.forget_tokens(&self.host);
             if let Some((i, old)) = index.zip(old) {
                 self.accounts[i] = old;
             } else {
                 self.accounts.pop();
             }
-            restored.context("Could not restore the previous ChatGPT Keychain record")?;
+            removed.context("Could not remove the uncommitted ChatGPT Keychain record")?;
             return Err(error);
+        }
+        if let Some(old) = old {
+            // An earlier installation may own this entry. Its ACL remains intact.
+            let _ = old.forget_tokens(&self.host);
         }
         Ok(())
     }
@@ -859,6 +891,7 @@ mod tests {
                 client_id: "oaiapp_test".into(),
                 subject: "fixture-subject".into(),
                 email: Some("fixture@example.invalid".into()),
+                key_id: None,
                 session_started: Some(1000),
                 tokens: Some(Tokens {
                     started_at: 1000,
@@ -1047,6 +1080,63 @@ mod tests {
     }
 
     #[test]
+    fn keychain_calls_are_silent_and_restore_prior_interaction_state() {
+        let before = SecKeychain::user_interaction_allowed().unwrap();
+        let result = quiet_keychain(|| {
+            assert!(!SecKeychain::user_interaction_allowed()?);
+            quiet_keychain(|| Err::<(), _>(base::Error::from_code(-25308)))
+        });
+        assert_eq!(result.unwrap_err().code(), -25308);
+        assert_eq!(SecKeychain::user_interaction_allowed().unwrap(), before);
+    }
+
+    #[test]
+    #[ignore = "uses a disposable synthetic item owned by the security tool"]
+    fn inaccessible_legacy_credential_does_not_prompt_or_block_a_new_session() {
+        let dir = open_gdu::history::data_dir().unwrap();
+        assert!(dir.starts_with("/private/tmp") && dir.join("keychain-fixture").is_file());
+        let mut vault = Vault::load().unwrap();
+        assert!(vault.host.starts_with("urn:uuid:cdfa3102-346f-4f01-803c-"));
+        assert_eq!(vault.accounts.len(), 1);
+        assert_eq!(vault.accounts[0].client_id, "oaiapp_acl_fixture");
+        assert_eq!(vault.accounts[0].subject, "synthetic-only");
+        assert!(vault.accounts[0].key_id.is_none());
+        let initial = std::fs::read(dir.join(REGISTRATIONS)).unwrap();
+        let error =
+            quiet_keychain(|| passwords::generic_password(vault.accounts[0].keychain(&vault.host)))
+                .unwrap_err();
+        assert!(matches!(error.code(), -25308 | -25293 | -128), "{error}");
+        vault.restore().unwrap();
+        assert!(vault.accounts[0].tokens.is_none());
+        assert_eq!(std::fs::read(dir.join(REGISTRATIONS)).unwrap(), initial);
+
+        let account = &mut vault.accounts[0];
+        let start = now();
+        account.key_id = Some(BASE64.encode(random::<16>().unwrap()));
+        account.session_started = Some(start);
+        let tokens = Tokens {
+            started_at: start,
+            renewed_at: start,
+            expires_at: start + 3600,
+            scope: SCOPES.into(),
+            access: "synthetic".into(),
+            refresh: "synthetic".into(),
+            id: "synthetic".into(),
+        };
+        account.store_tokens(&vault.host, &tokens).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.save().unwrap();
+            let mut reopened = Vault::load().unwrap();
+            reopened.restore().unwrap();
+            assert!(reopened.account().unwrap().tokens.is_some());
+        }));
+        vault.forget(0).unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
     #[ignore = "writes one random synthetic Keychain record; requires an empty temporary Open-GDU profile"]
     fn remembers_rotated_credentials_across_worker_restarts_and_forgets_on_logout() {
         let dir = open_gdu::history::data_dir().unwrap();
@@ -1062,6 +1152,7 @@ mod tests {
             client_id: id.into(),
             subject: "synthetic-only".into(),
             email: None,
+            key_id: None,
             session_started: Some(start),
             tokens: None,
         };

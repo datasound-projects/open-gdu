@@ -157,9 +157,7 @@ pub fn render(app: &mut App, ui: &mut Ui) {
                         11.0,
                     ));
                 }
-                if let Some(error) = &app.scan_error
-                    && full_card(ui, |ui| scan_failure(ui, error, true))
-                {
+                if app.scan_error.is_some() && full_card(ui, |ui| scan_failure(ui, app, true)) {
                     app.scan_error = None;
                 }
                 let current = app.results_current();
@@ -793,8 +791,7 @@ fn status(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
             .on_hover_text("Review Open-GDU and the bundled GDU helper’s protected-location access")
             .clicked()
         {
-            app.scan_access.show = true;
-            app.scan_access.refresh(ui.ctx());
+            app.scan_access.review(ui.ctx());
         }
         if let Some(scan) = scan {
             let errors = scan.index.summary.errors.len();
@@ -900,7 +897,10 @@ fn scan_failure_hint(details: &str) -> &'static str {
     }
 }
 
-pub(crate) fn scan_failure(ui: &mut Ui, error: &str, previous: bool) -> bool {
+pub(crate) fn scan_failure(ui: &mut Ui, app: &mut App, previous: bool) -> bool {
+    let Some(error) = app.scan_error.as_deref() else {
+        return false;
+    };
     let mut dismissed = false;
     visual::trailing(ui, |ui| {
         dismissed = previous && ui.small_button("Dismiss").clicked();
@@ -921,6 +921,10 @@ pub(crate) fn scan_failure(ui: &mut Ui, error: &str, previous: bool) -> bool {
             ui.add(egui::Label::new(label(error, SILVER, 10.5)).selectable(true));
         });
     });
+    #[cfg(target_os = "macos")]
+    if ui.button("Review scan access…").clicked() {
+        app.scan_access.review(ui.ctx());
+    }
     dismissed
 }
 
@@ -4429,50 +4433,16 @@ fn scan_access_status(app: &App, font_size: f32) -> egui::RichText {
 
 #[cfg(target_os = "macos")]
 fn scan_access_dialog(app: &mut App, ctx: &Context) {
-    use open_gdu::scan_access::Access;
     let mut open = app.scan_access.show;
     let mut close = false;
     let busy = app.scan_job.is_some() || app.snapshot_job.is_some();
     dialog(ctx, "Scan access", 550.0)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.label(scan_access_status(app, 15.0).strong());
-            let report = app.scan_access.report;
-            match report.status() {
-                Access::Verified => {
-                    ui.label("Open-GDU and its bundled GDU helper passed the protected-location checks. See Scan coverage for any locations macOS still restricts.");
-                }
-                Access::Restricted => {
-                    ui.label(if report.helper == Access::Restricted {
-                        "The bundled GDU helper cannot access some protected locations."
-                    } else {
-                        "Open-GDU cannot access some protected locations."
-                    });
-                }
-                Access::Unknown => {
-                    ui.label(if app.scan_access.last_known == Access::Verified {
-                        "Access was verified previously. The current check could not confirm it."
-                    } else {
-                        "Open-GDU could not verify access to protected locations."
-                    });
-                }
-            }
+            crate::launch::permissions(app, ui);
             if app.scan_access.waiting() {
-                ui.label("Open-GDU will recheck when you return and start the requested scan once access is verified. If macOS asks, quit and reopen Open-GDU.");
-            } else if report.status() != Access::Verified {
-                ui.label("For broader coverage, enable open-gdu.app in macOS Full Disk Access.");
+                ui.label("The requested scan will start when access is verified. If macOS asks, quit and reopen Open-GDU.");
             }
-            ui.horizontal_wrapped(|ui| {
-                if report.status() != Access::Verified
-                    && ui.add(primary("Open Full Disk Access")).clicked()
-                    && app.scan_access.open_settings(ctx).is_err()
-                {
-                    app.status = "Open System Settings → Privacy & Security → Full Disk Access.".into();
-                }
-                if ui.add_enabled(!app.scan_access.checking(), Button::new("Recheck access")).clicked() {
-                    app.scan_access.refresh(ctx);
-                }
-            });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, Button::new("Choose folders…")).clicked() {
@@ -4886,6 +4856,10 @@ fn privacy_panel(app: &mut App, ui: &mut Ui) {
 
 fn coverage(app: &mut App, ctx: &Context, scan: &Scan) {
     let mut open = app.show_coverage;
+    #[cfg(target_os = "macos")]
+    let mut review_access = false;
+    #[cfg(not(target_os = "macos"))]
+    let review_access = false;
     let index = &scan.index;
     dialog(ctx, "Scan coverage", 670.0).open(&mut open).show(ctx, |ui| {
         section(ui, "Indexed locations", &format!("{} entries · {:.2}s end to end · GDU {} · scan {:.2}s · classification {:.2}s", commas(index.nodes.len()), scan.duration.as_secs_f64(), open_gdu::gdu::VERSION, scan.engine_time.as_secs_f64(), scan.classification_time.as_secs_f64()));
@@ -4904,13 +4878,14 @@ fn coverage(app: &mut App, ctx: &Context, scan: &Scan) {
             }
         }); }
         ui.separator();
-        if cfg!(target_os = "macos") { ui.label("Review selected paths before moving items to Trash or deleting them permanently."); }
+        #[cfg(target_os = "macos")]
+        if ui.button("Review scan access…").clicked() { app.scan_access.review(ctx); review_access = true; }
         ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
             for warning in &scan.warnings { ui.label(label(warning, WHITE, 11.0)); }
             if scan.no_delete { ui.label("GDU policy disables changes or could not be verified."); }
             if index.summary.errors.is_empty() { ui.label(label("GDU exported no directory read errors for the selected locations.", MUTED, 11.0)); }
             else {
-                visual::notice(ui, "Some directories could not be read", "The totals cover accessible paths. On macOS, check Full Disk Access for the app or choose a different location.");
+                visual::notice(ui, "Some directories could not be read", "The scan completed. Its totals cover the locations GDU could read. Individual folders can remain restricted even with Full Disk Access.");
                 ui.label(counted(index.summary.errors.len(), "directory reported a read error", "directories reported read errors"));
                 ScrollArea::vertical().id_salt("coverage-errors").max_height(210.0)
                     .show_rows(ui, 18.0, index.summary.errors.len(), |ui, rows| {
@@ -4929,5 +4904,5 @@ fn coverage(app: &mut App, ctx: &Context, scan: &Scan) {
             }
         });
     });
-    app.show_coverage = open;
+    app.show_coverage = open && !review_access;
 }
