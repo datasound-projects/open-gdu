@@ -10,6 +10,7 @@ import plistlib
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -56,6 +57,51 @@ def docker_fixture(sandbox, policy, executable, env):
                 raise
 
 
+def detach_fixture_image(image, disk, container, volume, label):
+    # APFS may keep the backing disk busy while any synthesized volume is mounted.
+    # Recheck the attachment before each retry in case Disk Arbitration released it already.
+    mounts = (volume.with_name(label + '-peer'), volume)
+    image = image.resolve()
+    for attempt in range(5):
+        images = plistlib.loads(subprocess.check_output(['hdiutil', 'info', '-plist'], timeout=15))['images']
+        attachment = next((entry for entry in images if entry.get('image-path')
+                           and Path(entry['image-path']).resolve() == image), None)
+        if attachment is None:
+            if Path(disk).exists() or any(os.path.ismount(path) for path in mounts):
+                raise RuntimeError(f'Cannot verify the attachment for {image.name}; {disk} or its mount still exists.')
+            return
+        devices = {part['dev-entry'] for part in attachment['system-entities'] if 'dev-entry' in part}
+        if disk not in devices or (container and container not in devices):
+            raise RuntimeError(f'Unexpected device for disposable image {image.name}.')
+        for path in mounts if container else ():
+            if not os.path.ismount(path):
+                continue
+            info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', str(path)], timeout=15))
+            if (info.get('MountPoint') != str(path) or '/dev/' + info['APFSContainerReference'] != container
+                    or info.get('VolumeName') != (label if path == volume else path.name)):
+                raise RuntimeError(f'Refusing to unmount unexpected fixture volume at {path}.')
+            result = subprocess.run(['diskutil', 'unmount', info['DeviceIdentifier']], timeout=30)
+            if result.returncode:
+                diagnostic_targets = ['+f', '--', str(path)]
+                break
+        else:
+            diagnostic_targets = ['--', str(image), disk]
+            result = subprocess.run(['hdiutil', 'detach', disk], timeout=30)
+            if result.returncode == 0:
+                return
+            if result.returncode != errno.EBUSY:
+                result.check_returncode()
+        if attempt < 4:
+            time.sleep(attempt + 1)
+    print(f'Could not detach fixture {image.name}: backing {disk}, container {container}.', file=sys.stderr)
+    # Report only process IDs/commands for the affected mount or image and its own partition map.
+    try:
+        subprocess.run(['lsof', '-nP', '-Fpc', *diagnostic_targets], timeout=10)
+        subprocess.run(['diskutil', 'list', disk], timeout=15)
+    finally:
+        result.check_returncode()
+
+
 @contextmanager
 def fixture_volume(root, size, mountpoint=None):
     label = 'GDU-Fixture-' + uuid.uuid4().hex[:12]
@@ -66,26 +112,20 @@ def fixture_volume(root, size, mountpoint=None):
                     '-layout', 'GPTSPUD', '-fs', 'APFS', '-volname', label, str(image)], check=True)
     attached = plistlib.loads(subprocess.check_output(
         ['hdiutil', 'attach', '-plist', '-nobrowse', *opts, str(image)], timeout=60))['system-entities']
-    detach_target = str(volume)
+    disk = next(entry['dev-entry'] for entry in attached if entry.get('content-hint') == 'GUID_partition_scheme')
+    container = None
     try:
-        detach_target = next(entry['dev-entry'] for entry in attached
-                             if entry.get('content-hint') == 'GUID_partition_scheme')
         device = next(entry['dev-entry'] for entry in attached if entry.get('mount-point') == str(volume))
         info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', device]))
-        container = '/dev/' + info['APFSContainerReference']
-        if (container not in {entry['dev-entry'] for entry in attached}
+        candidate = '/dev/' + info['APFSContainerReference']
+        if (candidate not in {entry['dev-entry'] for entry in attached}
                 or volume.stat().st_dev == root.stat().st_dev):
             raise RuntimeError('The disposable volume did not mount separately.')
+        container = candidate
         (volume / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
         yield volume, device, container
     finally:
-        # macOS can briefly hold the Trash volume after the last removal completes.
-        for attempt in range(5):
-            result = subprocess.run(['hdiutil', 'detach', detach_target], timeout=30)
-            if result.returncode != errno.EBUSY or attempt == 4:
-                result.check_returncode()
-                break
-            time.sleep(attempt + 1)
+        detach_fixture_image(image, disk, container, volume, label)
 
 
 def shared_pool_check(executable, name, env, root, volume, device, container):
