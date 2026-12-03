@@ -1,5 +1,35 @@
 # Validation and known limits
 
+## v0.10.6 live volume capacity
+
+An Apple Silicon Mac running macOS 26.6.2 restored its existing scan after the production installation. The installed Overview and System Settings → General → Storage were read in the same second. Both showed **245.11 GB** total. Open-GDU showed **12.20 GB available now** and **232.91 GB physically occupied**. Foundation returned **12.20 GB** for ordinary capacity and **12.41 GB** estimated for important writes. Settings showed **12.55 GB available** and **232.56 GB used**.
+
+A diagnostic APFS container inventory reported about **0.14 GB** between the container’s physically occupied bytes and the sum attributed to its volumes. Foundation’s important-write estimate added another **0.22 GB** to ordinary availability. These independently measured differences are consistent with the panel reading at its precision. Apple documents write-capacity policies and shared APFS storage. The panel’s precise accounting and refresh schedule are undocumented. The production monitor uses the native counters directly. [Foundation volume capacity](https://developer.apple.com/documentation/foundation/checking-volume-storage-capacity) · [APFS volumes](https://support.apple.com/guide/disk-utility/dskua9e6a110/mac)
+
+| Disposable APFS check | Observed result |
+| --- | --- |
+| App moves a file to Trash | Refreshed in 14 ms. Its allocated blocks remained occupied. |
+| App permanently deletes one APFS clone | Refreshed in 15 ms. The retained clone kept the shared blocks. |
+| External write and later removal from Trash | 1.95 s and 1.99 s respectively. |
+| Foreground and native workspace wake notification | 15 ms and 14 ms respectively. The wake test delivered the macOS notification in process. |
+| Two volumes in one APFS container | A sibling write beyond its reservation updated the displayed volume in 1.56 s. A 900 MB quota limited the peer’s reported capacity. |
+| Burst of filesystem changes | 106,004 create/delete operations in five seconds caused two capacity samples. |
+| Eject and remount | The old reading cleared and the same UUID returned. The full sequence, including both operating-system commands, took 13.06 s. |
+
+The old and new builds displayed the same two-entry scan in independent profiles. Two concurrent 90-second idle intervals were measured with macOS process resource counters. CPU percentages refer to one core. Memory is process physical footprint at the end of the second interval.
+
+| Full app over 180 s | 0.10.5 | 0.10.6 |
+| --- | ---: | ---: |
+| CPU time | 3.86 ms (0.002%) | 106.71 ms (0.059%) |
+| Physical footprint | 140.67 MiB | 141.99 MiB |
+| Interrupt wakeups | 60 | 156 |
+| Package-idle wakeups | 0 | 1 |
+| Disk bytes read / written | 0 / 0 | 0 / 0 |
+
+One coalesced FSEvents stream handles filesystem activity. A quiet volume backs off to a five-minute safety check. A missing stream retries after 30 seconds. Explicit removals, wake, foreground and mount notifications request a fresh sample immediately. Foundation’s policy estimate is requested on opening the capacity details. Repeated monitor teardown released its worker and observers.
+
+The repository-wide simplification audit identified three copies of the descriptor-based filesystem query and an unused empty native exclusion array. The cleanup retained caller-specific volume restrictions and added no dependencies. Correctness and lifecycle checks included saved UUID mismatches, same-volume Trash, shared APFS extents, sibling reservations and mounts. The security review added a cached local-mount check before opening restored locations. Local validation passed 176 isolated Rust test executions, ten Go race-enabled tests, strict Clippy and six packaging regressions. The local DMG passed a mounted install, eject and scan.
+
 ## v0.10.5 scan access and Keychain
 
 On macOS, disposable protected-location fixtures exercised unknown, verified and restricted access for both the app and its scanner. With both probes verified, a scan of two folders retained the readable folder and recorded the denied one. Scanning the denied folder alone returned an error.
