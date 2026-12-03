@@ -36,6 +36,8 @@ struct State {
     target: Option<Target>,
     value: Option<Arc<Volume>>,
     immediate: bool,
+    estimate_requested: bool,
+    estimate_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -70,13 +72,18 @@ impl Monitor {
                 }),
                 value: None,
                 immediate: true,
+                estimate_requested: false,
+                estimate_at: None,
             })),
             tx,
         };
         let worker = {
             let signal = signal.clone();
             let ctx = ctx.clone();
-            thread::spawn(move || observe(&signal, rx, &ctx))
+            thread::Builder::new()
+                .name("Volume capacity".into())
+                .spawn(move || observe(&signal, rx, &ctx))
+                .ok()
         };
         // AppKit delivers these on its workspace center, including wake while still focused.
         let (center, observers) = {
@@ -102,7 +109,7 @@ impl Monitor {
         };
         Self {
             signal,
-            worker: Some(worker),
+            worker,
             center,
             observers,
             focused: false,
@@ -118,6 +125,16 @@ impl Monitor {
 
     pub fn refresh(&self) {
         self.signal.refresh();
+    }
+
+    pub fn request_estimate(&self) {
+        let mut s = self.signal.state.lock().unwrap();
+        if s.estimate_at.is_none_or(|t| t.elapsed() >= ACTIVE) {
+            s.estimate_at = Some(Instant::now());
+            s.estimate_requested = true;
+            s.immediate = true;
+            let _ = self.signal.tx.try_send(());
+        }
     }
 
     pub fn scan_volume(&self, scan: &open_gdu::gdu::Scan, position: usize) -> Option<Arc<Volume>> {
@@ -147,6 +164,8 @@ impl Monitor {
             uuid,
         });
         state.value = None;
+        state.estimate_at = None;
+        state.estimate_requested = false;
         state.immediate = true;
         let _ = self.signal.tx.try_send(());
         None
@@ -172,7 +191,7 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
     let mut earliest = due;
     let mut fallback = ACTIVE;
     loop {
-        let target = {
+        let (target, estimate) = {
             let mut s = signal.state.lock().unwrap();
             let Some(target) = &s.target else { return };
             let now = Instant::now();
@@ -185,7 +204,7 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
             }
             let t = target.clone();
             s.immediate = false;
-            t
+            (t, std::mem::take(&mut s.estimate_requested))
         };
         while rx.try_recv().is_ok() {}
         // A per-host stream rooted at / covers mounted volumes and their shared APFS pool.
@@ -193,13 +212,19 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
         if watch.is_none() {
             watch = Watch::listen(&[PathBuf::from("/")], &[], Some(signal.tx.clone())).ok();
         }
-        let current =
-            live_volume(&target.path).filter(|v| target.uuid.is_none_or(|id| id == v.uuid));
+        let mut current = live_volume(&target.path, estimate)
+            .filter(|v| target.uuid.is_none_or(|id| id == v.uuid));
         let mut s = signal.state.lock().unwrap();
         if s.target.as_ref() != Some(&target) {
             continue;
         }
         let before = s.value.as_deref();
+        if !estimate
+            && let (Some(new), Some(old)) = (&mut current, before)
+            && new.uuid == old.uuid
+        {
+            new.important = old.important;
+        }
         let changed = before.map(display_key) != current.as_ref().map(display_key);
         s.value = current.map(Arc::new);
         drop(s);

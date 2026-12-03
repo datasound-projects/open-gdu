@@ -99,12 +99,55 @@ pub fn volume(path: &Path) -> Option<Volume> {
     })
 }
 
+/// MNT_NOWAIT only reads the kernel's mount table. A restored local path may
+/// now be covered by an offline network mount or an automounter.
+#[cfg(target_os = "macos")]
+fn local_capacity_path(path: &Path) -> bool {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+        ptr,
+    };
+    if path == Path::new("/") || path == Path::new("/System/Volumes/Data") {
+        return true;
+    }
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "getmntinfo_r_np$INODE64")]
+        fn getmntinfo_r_np(mounts: *mut *mut libc::statfs, flags: i32) -> i32;
+    }
+    let mut mounts = ptr::null_mut();
+    let count = unsafe { getmntinfo_r_np(&mut mounts, libc::MNT_NOWAIT) };
+    if count <= 0 || mounts.is_null() {
+        return false;
+    }
+    // macOS returns count initialized records in one caller-owned allocation.
+    let local = unsafe { std::slice::from_raw_parts(mounts, count as usize) }
+        .iter()
+        .filter_map(|s| {
+            let name = unsafe { CStr::from_ptr(s.f_mntonname.as_ptr()) }.to_bytes();
+            let kind = unsafe { CStr::from_ptr(s.f_fstypename.as_ptr()) };
+            let local = s.f_flags & libc::MNT_LOCAL as u32 != 0 && kind != c"autofs";
+            path.starts_with(OsStr::from_bytes(name))
+                .then_some((name.len(), local))
+        })
+        .max_by_key(|(length, _)| *length)
+        .is_some_and(|(_, local)| local);
+    unsafe { libc::free(mounts.cast()) };
+    local
+}
+
 /// Foundation separately estimates what macOS could supply for an important write.
 /// Keep this policy query off scanning, identity checks and historical comparisons.
 #[cfg(target_os = "macos")]
-pub fn live_volume(path: &Path) -> Option<Volume> {
+pub fn live_volume(path: &Path, estimate: bool) -> Option<Volume> {
     use objc2_foundation::{NSNumber, NSURL, NSURLVolumeAvailableCapacityForImportantUsageKey};
+    if !local_capacity_path(path) {
+        return None;
+    }
     let mut v = volume(path)?;
+    if !estimate {
+        return Some(v);
+    }
     v.important = objc2::rc::autoreleasepool(|_| {
         let url = NSURL::from_directory_path(&v.mount)?;
         let mut value = None;

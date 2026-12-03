@@ -141,6 +141,23 @@ pub(crate) fn selection(app: &mut App, ui: &mut Ui) {
     centered_page(ui, "scan-selection", 620.0, 350.0, |ui| {
         ui.spacing_mut().item_spacing.y = 9.0;
         ui.heading(label("Scan your storage", WHITE, 28.0));
+        #[cfg(target_os = "macos")]
+        if let Some(v) = app
+            .capacity
+            .as_ref()
+            .and_then(|m| m.select(std::path::Path::new("/"), None))
+        {
+            use open_gdu::model::disk_gb;
+            ui.label(label(
+                format!(
+                    "Startup disk · {} available of {}",
+                    disk_gb(v.available),
+                    disk_gb(v.total)
+                ),
+                MUTED,
+                12.0,
+            ));
+        }
         ui.add_space(6.0);
         if app.scan_error.is_some() {
             visual::full_card(ui, |ui| views::scan_failure(ui, app, false));

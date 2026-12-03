@@ -1094,12 +1094,16 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
                     disk_gb(available)
                 ));
                 #[cfg(target_os = "macos")]
-                if let Some(estimate) = live.as_ref().and_then(|v| v.important) {
-                    ui.label(format!(
-                        "{} estimated for important writes",
-                        disk_gb(estimate)
-                    ));
-                    ui.label("This estimate can include reclaimable space. APFS quotas and reserves apply to this volume.");
+                if let Some(monitor) = &app.capacity {
+                    monitor.request_estimate();
+                    if let Some(estimate) = live.as_ref().and_then(|v| v.important) {
+                        ui.label(format!(
+                            "{} estimated for important writes",
+                            disk_gb(estimate)
+                        ));
+                        ui.label("The estimate can include reclaimable space.");
+                    }
+                    ui.label("APFS quotas and reservations apply to this volume.");
                 }
             }
         });
