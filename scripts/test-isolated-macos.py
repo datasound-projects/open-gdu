@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+import errno
 import json
 import os
 import plistlib
@@ -78,7 +79,13 @@ def fixture_volume(root, size, mountpoint=None):
         (volume / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
         yield volume, device, container
     finally:
-        subprocess.run(['hdiutil', 'detach', '-quiet', detach_target], check=True)
+        # macOS can briefly hold the Trash volume after the last removal completes.
+        for attempt in range(5):
+            result = subprocess.run(['hdiutil', 'detach', detach_target], timeout=30)
+            if result.returncode != errno.EBUSY or attempt == 4:
+                result.check_returncode()
+                break
+            time.sleep(attempt + 1)
 
 
 def shared_pool_check(executable, name, env, root, volume, device, container):
