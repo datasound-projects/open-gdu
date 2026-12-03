@@ -23,6 +23,7 @@ struct Header {
     classification_time: Duration,
     settings: Settings,
     matches: Vec<Match>,
+    #[serde(deserialize_with = "crate::growth::read_capacities")]
     capacity: Vec<Option<Volume>>,
     mounts: Vec<Option<PathBuf>>,
     skipped_mounts: Vec<PathBuf>,

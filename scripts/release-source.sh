@@ -10,7 +10,7 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && ( -z "$tag" || "$tag" == "v$ve
   exit 1
 fi
 readme=$(git show "$commit:README.md")
-for required in "/releases/download/v$version/Open-GDU.zip" "bash open-gdu-$version/install.sh"; do
+for required in "/releases/latest/download/Open-GDU.zip" 'bash ./open-gdu-*/install.sh'; do
   if [[ "$readme" != *"$required"* ]]; then
     echo "README installation instructions must include $required" >&2
     exit 1

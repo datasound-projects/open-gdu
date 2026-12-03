@@ -28,6 +28,24 @@ pub struct Volume {
 #[cfg(target_os = "macos")]
 pub const STARTUP_DATA_MOUNT: &str = "/System/Volumes/Data";
 
+fn valid_capacity(total: u64, available: u64, free: Option<u64>) -> bool {
+    let free = free.unwrap_or(total);
+    total > 0 && available <= free && free <= total
+}
+
+// Keep the scan and its other volumes when a stored measurement is inconsistent.
+pub(crate) fn read_capacities<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Vec<Option<Volume>>, D::Error> {
+    let mut volumes = Vec::<Option<Volume>>::deserialize(reader)?;
+    for v in &mut volumes {
+        *v = v
+            .take()
+            .filter(|v| valid_capacity(v.total, v.available, v.free));
+    }
+    Ok(volumes)
+}
+
 impl Volume {
     pub fn same_root(&self, other: &Self) -> bool {
         self.uuid == other.uuid && self.inode == other.inode && self.birth == other.birth
@@ -82,8 +100,7 @@ pub fn volume(path: &Path) -> Option<Volume> {
     let total = stat.f_blocks.checked_mul(u64::from(stat.f_bsize))?;
     let free = stat.f_bfree.checked_mul(u64::from(stat.f_bsize))?;
     let available = stat.f_bavail.checked_mul(u64::from(stat.f_bsize))?;
-    if stat.f_flags & libc::MNT_LOCAL as u32 == 0 || total == 0 || free > total || available > free
-    {
+    if stat.f_flags & libc::MNT_LOCAL as u32 == 0 || !valid_capacity(total, available, Some(free)) {
         return None;
     }
     let mount = stat.f_mntonname.map(|ch| ch as u8);
@@ -227,7 +244,23 @@ pub fn series<'a>(reference: &Snapshot, saved: &'a [Snapshot]) -> Vec<(usize, &'
     chosen
 }
 
+/// A live or explicitly selected observation owns its timestamp in the chart and forecast.
+pub fn trend_series<'a>(
+    reference: &'a Snapshot,
+    selected: Option<usize>,
+    saved: &'a [Snapshot],
+) -> Vec<(Option<usize>, &'a Snapshot)> {
+    let mut points = series(reference, saved)
+        .into_iter()
+        .filter(|(_, s)| s.time < reference.time)
+        .map(|(i, s)| (Some(i), s))
+        .collect::<Vec<_>>();
+    points.push((selected, reference));
+    points
+}
+
 /// Prefer verified observations, then the newest compatible earlier scan.
+/// For tied times use the first catalog entry, as the time series does.
 pub fn latest_baseline(reference: &Snapshot, saved: &[Snapshot]) -> Option<usize> {
     saved
         .iter()
@@ -236,10 +269,10 @@ pub fn latest_baseline(reference: &Snapshot, saved: &[Snapshot]) -> Option<usize
         .filter_map(|(i, sample)| {
             reference
                 .same_scope(sample)
-                .map(|verified| (verified, sample.time, i))
+                .map(|verified| (verified, sample.time, std::cmp::Reverse(i)))
         })
         .max()
-        .map(|(_, _, i)| i)
+        .map(|(_, _, i)| i.0)
 }
 
 pub fn analyse(points: &[&Snapshot], volume_index: usize, threshold: u64) -> Option<Trend> {
@@ -340,7 +373,10 @@ fn forecast(points: &[&Snapshot], volume_index: usize, threshold: u64) -> Option
     let original = first.capacity.get(volume_index)?.as_ref()?;
     let metric = |s: &Snapshot| {
         let volume = s.capacity.get(volume_index)?.as_ref()?;
-        (original.same_root(volume) && original.total == volume.total).then_some(volume.available)
+        (original.same_root(volume)
+            && original.total == volume.total
+            && valid_capacity(volume.total, volume.available, volume.free))
+        .then_some(volume.available)
     };
     let remaining = metric(last)?.checked_sub(threshold)?;
     if remaining == 0 || points.iter().any(|sample| metric(sample).is_none()) {
@@ -466,6 +502,72 @@ mod tests {
         let trend = analyse(&[&candidates[4], &reference], 0, 5 << 30).unwrap();
         assert_eq!(trend.windows[0].days, 30);
         assert_eq!(trend.windows[0].percent, Some(0.0));
+    }
+
+    #[test]
+    fn tied_observations_choose_one_baseline_and_honor_the_selected_endpoint() {
+        let sample = |day, bytes| Snapshot {
+            roots: vec!["/scope".into()],
+            configuration: Some("fixture".to_owned()),
+            complete: true,
+            ..point(day, bytes, 6 << 30)
+        };
+        let current = sample(10, 500);
+        let saved = [
+            sample(9, 100),
+            sample(10, 300),
+            sample(9, 200),
+            sample(10, 400),
+        ];
+        assert_eq!(latest_baseline(&current, &saved), Some(0));
+        for (reference, id, expected) in [(&current, None, 500), (&saved[3], Some(3), 400)] {
+            let series = trend_series(reference, id, &saved);
+            assert_eq!(series.len(), 2);
+            assert_eq!((series[0].0, series[0].1.bytes), (Some(0), 100));
+            assert_eq!((series[1].0, series[1].1.bytes), (id, expected));
+        }
+    }
+
+    #[test]
+    fn stored_volumes_preserve_legacy_and_full_readings_and_exclude_contradictions() {
+        let mut sample = point(0, 0, 0);
+        let base = sample.capacity[0].as_ref().unwrap();
+        sample.capacity = [
+            (0, 0, None),
+            (100, 110, None),
+            (100, 5, Some(4)),
+            (100, 0, Some(101)),
+            (100, 0, Some(0)),
+            (100, 0, Some(5)),
+            (100, 70, None),
+        ]
+        .map(|(total, available, free)| {
+            Some(Volume {
+                total,
+                available,
+                free,
+                ..base.clone()
+            })
+        })
+        .to_vec();
+        let restored: Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&sample).unwrap()).unwrap();
+        assert_eq!(restored.capacity.len(), 7);
+        assert!(restored.capacity[..4].iter().all(Option::is_none));
+        assert!(restored.capacity[4..].iter().all(Option::is_some));
+        assert_eq!(restored.capacity[6].as_ref().unwrap().free, None);
+
+        let mut samples = (0..=9)
+            .map(|d| point(d, 1, (20 - d as u64) << 30))
+            .collect::<Vec<_>>();
+        let forecast = |points: &[Snapshot]| {
+            analyse(&points.iter().collect::<Vec<_>>(), 0, 5 << 30)
+                .unwrap()
+                .forecast
+        };
+        assert!(forecast(&samples).is_some());
+        samples[4].capacity[0].as_mut().unwrap().free = Some(0);
+        assert!(forecast(&samples).is_none());
     }
 
     #[test]

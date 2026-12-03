@@ -5,6 +5,7 @@
 - Security settings and investigation history preserve independent edits across windows.
 - Scan history accounts for categories sharing a label, identifies unreadable snapshots, and supports clearing multi-location scans.
 - Storage forecasts require recent, comparable measurements. The menu bar uses a consistent startup-volume identity.
+- History and AI use the same baseline when two scans share a timestamp. An inconsistent saved capacity reading can no longer produce a forecast.
 - Cleanup records verified removals separately from interrupted operations. Reviewing local recovery can resolve a journal entry while preserving its outcome.
 - Source releases require successful installation and native regression checks on Apple Silicon and Intel.
 

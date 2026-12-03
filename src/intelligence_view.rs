@@ -417,11 +417,7 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
             ui.collapsing("Trends and forecasts", |ui| {
             let reference = later.map(|id| &app.snapshots[id]).or(measure.as_deref());
             if let Some(reference) = reference {
-                let mut points = growth::series(reference, &app.snapshots).into_iter()
-                    .map(|(i, snap)| (Some(i), snap)).collect::<Vec<_>>();
-                if later.is_none() && points.last().is_none_or(|(_, last)| reference.time != last.time) {
-                    points.push((None, reference));
-                }
+                let points = growth::trend_series(reference, later, &app.snapshots);
                 let allocation: Vec<_> = points.iter().map(|&(i, sample)| (i, sample, sample.bytes)).collect();
                 if let Some(selected) = dated_series(ui, &allocation, "Scanned allocation", earlier) {
                     earlier = selected;

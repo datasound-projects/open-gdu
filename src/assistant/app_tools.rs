@@ -866,7 +866,6 @@ fn compare(
         !saved.is_empty() || catalog.unreadable == 0,
         "Saved scan history could not be read."
     );
-    let series = growth::series(&current, &saved);
     let snapshot = &saved[growth::latest_baseline(&current, &saved)
         .context("Save an earlier, comparable GDU snapshot first.")?];
     let changes = history::compare_with_apps(scan, snapshot, apps, cancel).map_err(|_| {
@@ -874,10 +873,10 @@ fn compare(
             "The saved scan could not be compared. Check scope, volume identity and coverage."
         )
     })?;
-    let mut points = series.iter().map(|(_, snap)| *snap).collect::<Vec<_>>();
-    if points.last().is_none_or(|last| last.time != current.time) {
-        points.push(&current);
-    }
+    let points = growth::trend_series(&current, None, &saved)
+        .into_iter()
+        .map(|(_, snap)| snap)
+        .collect::<Vec<_>>();
     let threshold = 5 << 30;
     let trend = growth::analyse(&points, 0, threshold);
     let mut ids = Vec::new();

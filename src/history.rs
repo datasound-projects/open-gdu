@@ -354,7 +354,7 @@ pub struct Snapshot {
     pub category_names_summed: bool,
     pub exports: Vec<PathBuf>,
     pub settings: Settings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::growth::read_capacities")]
     pub capacity: Vec<Option<Volume>>,
     #[serde(default)]
     pub configuration: Option<String>,
