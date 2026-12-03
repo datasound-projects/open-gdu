@@ -14,7 +14,32 @@ env:
   MACOSX_DEPLOYMENT_TARGET: '13.0'
 
 jobs:
+  source:
+    name: Prepare source ZIP
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.package.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package the exact checkout
+        id: package
+        shell: bash
+        run: |
+          tag=""
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          bash scripts/release-source.sh "$RUNNER_TEMP/source" "$tag"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-source
+          path: ${{ runner.temp }}/source/
+          if-no-files-found: error
+          compression-level: 0
+
   build:
+    needs: source
     name: Build and test (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -50,7 +75,7 @@ jobs:
           cargo clippy --release --locked --all-targets -- -D warnings
           (cd engine && go mod verify && test -z "$(gofmt -l .)" && go vet ./... && go test -race -c -o "$RUNNER_TEMP/gdu-tests")
           cargo test --release --locked --no-run --message-format=json > "$RUNNER_TEMP/rust-test-build.jsonl"
-          python3 scripts/test-isolated-macos.py --go "$RUNNER_TEMP/gdu-tests" --cargo-artifacts "$RUNNER_TEMP/rust-test-build.jsonl"
+          python3 scripts/test-isolated-macos.py --go "$RUNNER_TEMP/gdu-tests" --cargo-artifacts "$RUNNER_TEMP/rust-test-build.jsonl" --storage-checks --native-volume-checks
       - name: Build and verify package
         env:
           PACKAGE: ${{ matrix.package }}
@@ -60,20 +85,49 @@ jobs:
           python3 scripts/package.py "$PACKAGE" --binary target/release/open-gdu
           scripts/verify-macos.sh "dist/open-gdu-$PACKAGE.zip" "$EXPECTED_ARCH"
           python3 scripts/test-macos-packaging.py "dist/open-gdu-$PACKAGE.zip" "$EXPECTED_ARCH"
-      - name: Install from source and scan disposable files
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-source
+          path: ${{ runner.temp }}/source
+      - name: Install the release ZIP and compare scan results with upstream GDU
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           apps="$RUNNER_TEMP/Install test/Applications"
-          bash install.sh "$apps"
+          (cd "$RUNNER_TEMP/source" && shasum -a 256 -c SHA256SUMS && unzip -q Open-GDU.zip)
+          bash "$RUNNER_TEMP"/source/open-gdu-*/install.sh "$apps"
           codesign --verify --deep --strict "$apps/open-gdu.app"
           mkdir "$RUNNER_TEMP/scan fixture"
-          echo sample > "$RUNNER_TEMP/scan fixture/example"
-          OPEN_GDU_DATA="$RUNNER_TEMP/scan profile" "$apps/open-gdu.app/Contents/MacOS/open-gdu" --benchmark "$RUNNER_TEMP/scan fixture" > "$RUNNER_TEMP/install-check.csv"
-          python3 -c 'import csv, sys; row, = csv.DictReader(open(sys.argv[1])); assert int(row["items"]) == 2 and int(row["read_errors"]) == 0' "$RUNNER_TEMP/install-check.csv"
+          OPEN_GDU_DATA="$RUNNER_TEMP/scan profile" python3 scripts/compare-scans.py \
+            --workspace "$RUNNER_TEMP/scan fixture" --binary "$apps/open-gdu.app/Contents/MacOS/open-gdu" \
+            --engine tools/gdu --files 1001 --repeat 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: open-gdu-${{ matrix.package }}
           path: dist/open-gdu-${{ matrix.package }}.zip
           if-no-files-found: error
           compression-level: 0
+
+  publish:
+    name: Publish verified source release
+    needs: [source, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-source
+      - name: Publish the tested ZIP and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_COMMIT: ${{ needs.source.outputs.commit }}
+        run: |
+          sha256sum --check SHA256SUMS
+          # Refuse a tag that moved after checkout (lightweight or annotated).
+          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}")
+          test "$(echo "$refs" | tail -1 | cut -f1)" = "$TESTED_COMMIT"
+          gh release create "$GITHUB_REF_NAME" Open-GDU.zip SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Open-GDU ${GITHUB_REF_NAME#v}" \
+            --notes "Download Open-GDU.zip and follow the [macOS installation instructions](https://github.com/$GITHUB_REPOSITORY/blob/$TESTED_COMMIT/README.md#run-on-macos) to build the app locally."

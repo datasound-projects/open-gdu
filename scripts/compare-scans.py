@@ -38,6 +38,8 @@ def measured(command):
 
 
 def check(workspace, binary, engine, count, repeat, baseline=None, fixtures=None):
+    if count < 1 or repeat < 1:
+        raise ValueError('The fixture size and repetition count must be positive.')
     root = (fixtures or workspace) / f'fixture-{count}'
     if fixtures:
         if not root.is_dir():
@@ -60,16 +62,23 @@ def check(workspace, binary, engine, count, repeat, baseline=None, fixtures=None
             results = {name: measured(programs[name]) for name in order[first:] + order[:first]}
             with export.open() as file:
                 file.readline()
-                assert file.read(1) == '['
+                if file.read(1) != '[':
+                    raise ValueError('Missing GDU root record.')
                 original, _ = json.JSONDecoder().raw_decode(file.read(8192))
+            expected_items = 1 + count + (count + 999) // 1000
+            if original['items'] != expected_items:
+                raise ValueError(f'Expected {expected_items} fixture entries, found {original["items"]}.')
             report = {'files': count, 'round': iteration + 1, 'export_bytes': export.stat().st_size}
             for name, (output, timing) in results.items():
                 report[name] = timing
                 if name == 'official':
                     continue
                 metrics, = csv.DictReader(output.splitlines())
+                if int(metrics['read_errors']) or int(metrics['uncertain_entries']):
+                    raise ValueError(f'{name} returned incomplete scan results: {metrics}')
                 for column, field in [('items', 'items'), ('allocated_bytes', 'dsize'), ('apparent_bytes', 'asize')]:
-                    assert int(metrics[column]) == original[field], (column, metrics, original)
+                    if int(metrics[column]) != original[field]:
+                        raise ValueError(f'{name} {column}: {metrics[column]} differs from GDU {original[field]}.')
                 report['metrics' if name == 'open_gdu' else 'baseline_metrics'] = metrics
             print(json.dumps(report), flush=True)
 

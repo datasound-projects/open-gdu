@@ -51,6 +51,44 @@ def docker_fixture(sandbox, policy, executable, env):
                 raise
 
 
+def native_volume_checks(command, rust, env, root):
+    required = {
+        'growth::tests::live_capacity_matches_native_blocks_after_a_write',
+        'operations::local::tests::native_trash_moves_a_reviewed_disposable_folder',
+        'app::navigation_tests::mixed_basket_trashes_reviewed_paths_across_folders_and_keeps_retained_copy',
+    }
+    tests = {}
+    for path in rust:
+        if path.name.startswith('open_gdu-'):
+            executable = [*command, str(path.resolve(strict=True))]
+            listing = subprocess.check_output([*executable, '--list', '--ignored'], env=env, text=True)
+            for name in required:
+                if f'{name}: test' in listing.splitlines():
+                    tests[name] = executable
+    if required != tests.keys():
+        raise RuntimeError(f'Missing native regression tests: {sorted(required - tests.keys())}')
+
+    volume = root / 'native-trash-volume'
+    volume.mkdir()
+    image = root / 'fixture.dmg'
+    subprocess.run(['hdiutil', 'create', '-quiet', '-size', '256m', '-fs', 'APFS',
+                    '-volname', 'Open-GDU fixture', str(image)], check=True)
+    subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-mountpoint', str(volume),
+                    str(image)], check=True)
+    try:
+        if volume.stat().st_dev == root.stat().st_dev:
+            raise RuntimeError('The disposable volume did not mount.')
+        (volume / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
+        # Match the per-user Trash directory on a mounted writable volume.
+        trash = volume / '.Trashes' / str(os.getuid())
+        trash.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name, executable in sorted(tests.items()):
+            subprocess.run([*executable, '--ignored', '--exact', name, '--nocapture'],
+                           env=env | {'OPEN_GDU_TRASH_TEST_VOLUME': str(volume)}, check=True, timeout=120)
+    finally:
+        subprocess.run(['hdiutil', 'detach', '-quiet', str(volume)], check=True)
+
+
 def run_tests(args):
     sandbox = Path('/usr/bin/sandbox-exec')
     if not sandbox.is_file() or Path('/etc/gdu.yaml').exists():
@@ -133,6 +171,8 @@ def run_tests(args):
         if args.go:
             subprocess.run([*command, str(args.go.resolve(strict=True)), '-test.v'],
                            env=env, check=True, timeout=180)
+        if args.native_volume_checks:
+            native_volume_checks(command, rust, env, root)
 
 
 if __name__ == '__main__':
@@ -144,4 +184,6 @@ if __name__ == '__main__':
     parser.add_argument('--go', type=Path)
     parser.add_argument('--large-fixture', type=Path, help='disposable, synthetic GDU fixture')
     parser.add_argument('--storage-checks', action='store_true', help='run opt-in native storage checks')
+    parser.add_argument('--native-volume-checks', action='store_true',
+                        help='check live capacity and reviewed Trash operations on a disposable disk image')
     run_tests(parser.parse_args())

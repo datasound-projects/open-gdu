@@ -389,6 +389,47 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "runs on the isolated runner's disposable APFS image"]
+    fn live_capacity_matches_native_blocks_after_a_write() {
+        use std::{fs::File, io::Read, process::Command};
+
+        let mount = PathBuf::from(std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").unwrap());
+        assert_eq!(
+            std::fs::read(mount.join(".open-gdu-test-volume")).unwrap(),
+            b"disposable APFS fixture\n"
+        );
+        let sample = || {
+            let reading = live_volume(&mount, false).unwrap();
+            let native = Command::new("/usr/bin/python3")
+                .args(["-c", "import os,sys; v=os.statvfs(sys.argv[1]); print(*(n*v.f_frsize for n in (v.f_blocks,v.f_bfree,v.f_bavail)))"])
+                .arg(&mount)
+                .output()
+                .unwrap();
+            assert!(native.status.success());
+            let values = String::from_utf8(native.stdout).unwrap();
+            let blocks: Vec<u64> = values
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+            assert_eq!(reading.mount, mount);
+            assert_eq!(reading.total, blocks[0]);
+            // APFS can commit metadata between the two independent samples.
+            assert!(reading.free.unwrap().abs_diff(blocks[1]) <= 1 << 20);
+            assert!(reading.available.abs_diff(blocks[2]) <= 1 << 20);
+            reading
+        };
+        let before = sample();
+        let mut file = tempfile::NamedTempFile::new_in(&mount).unwrap();
+        let mut bytes = File::open("/dev/urandom").unwrap().take(8 << 20);
+        assert_eq!(std::io::copy(&mut bytes, &mut file).unwrap(), 8 << 20);
+        file.as_file().sync_all().unwrap();
+        let after = sample();
+        assert!(after.same_root(&before));
+        assert!(before.available.saturating_sub(after.available) >= 6 << 20);
+    }
+
     #[test]
     fn baseline_is_earlier_and_prefers_verified_scope() {
         let sample = |day| Snapshot {
