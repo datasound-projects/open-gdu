@@ -117,7 +117,6 @@ impl Watch {
             "Watching requires 1–64 local roots"
         );
         let paths = strings(roots)?;
-        let exclusions = strings(excluded)?;
         let state = Arc::new(Signals {
             wake,
             ..Signals::default()
@@ -158,6 +157,7 @@ impl Watch {
         };
         unsafe { FSEventStreamSetDispatchQueue(watch.stream.as_ptr(), watch.queue.as_ptr()) };
         if !excluded.is_empty() {
+            let exclusions = strings(excluded)?;
             ensure!(
                 unsafe {
                     FSEventStreamSetExclusionPaths(

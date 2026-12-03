@@ -34,7 +34,6 @@ impl Volume {
 pub fn volume(path: &Path) -> Option<Volume> {
     use std::{
         ffi::{CStr, OsStr},
-        mem::MaybeUninit,
         os::{
             fd::AsRawFd,
             unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -72,11 +71,10 @@ pub fn volume(path: &Path) -> Option<Volume> {
         return None;
     }
     let uuid: [u8; 16] = result[4..].try_into().ok()?;
-    let mut stat = MaybeUninit::<libc::statfs>::uninit();
-    if uuid == [0; 16] || unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0 {
+    if uuid == [0; 16] {
         return None;
     }
-    let stat = unsafe { stat.assume_init() };
+    let stat = crate::platform::filesystem(&file).ok()?;
     let total = stat.f_blocks.checked_mul(u64::from(stat.f_bsize))?;
     let free = stat.f_bfree.checked_mul(u64::from(stat.f_bsize))?;
     let available = stat.f_bavail.checked_mul(u64::from(stat.f_bsize))?;
