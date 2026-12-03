@@ -74,7 +74,7 @@ pub struct SecurityUi {
     next_poll: Option<Instant>,
     waiting_for_settings: bool,
     settings_unfocused: bool,
-    show_access: bool,
+    pub(crate) show_access: bool,
     show_coverage: bool,
     query: String,
     selected: Option<usize>,
@@ -459,6 +459,7 @@ impl SecurityUi {
                 action = Some(PageAction::Investigate);
             }
             egui::ComboBox::from_id_salt("security-view")
+                .height(320.0)
                 .selected_text(if self.tab == Tab::Inbox {
                     "Findings"
                 } else {
@@ -1295,20 +1296,7 @@ fn contains(haystack: &str, needle: &str) -> bool {
 }
 
 pub(crate) fn timestamp(seconds: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(seconds).map_or_else(
-        |_| "Time unavailable".into(),
-        |t| {
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-                t.year(),
-                u8::from(t.month()),
-                t.day(),
-                t.hour(),
-                t.minute(),
-                t.second()
-            )
-        },
-    )
+    open_gdu::model::utc_second(seconds).unwrap_or_else(|| "Time unavailable".into())
 }
 
 fn severity_color(severity: Severity) -> Color32 {

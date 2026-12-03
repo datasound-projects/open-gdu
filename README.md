@@ -6,9 +6,9 @@ Open-GDU shows what is taking up space on your Mac and helps you decide what to 
 
 ![Open-GDU storage map of a sample workspace, with folder sizes and the largest files](docs/screenshots/dashboard.png)
 
-- **Find large or forgotten files.** Browse by folder, search the scan, or compare file size and modification date on a timeline.
+- **Find large or forgotten files.** Expand a folder tree, rank files across the scan, or select an age band to investigate older storage.
 - **Review before removing.** Inspect files in the cleanup basket, keep one copy of each byte-verified duplicate, and move eligible items to Trash. Permanent deletion requires explicit confirmation.
-- **Track growth.** Save scans and compare them to see which folders, apps or developer tools have grown.
+- **Track growth.** Compare scans of the same locations to see which folders, apps or developer tools have grown.
 
 Scanning works locally. The optional AI assistant asks before sharing scan evidence. [Privacy and AI](docs/AI.md)
 
@@ -18,16 +18,16 @@ Overview shows live volume capacity in decimal GB. File sizes and charts describ
 
 ## Run on macOS
 
-**Open-GDU 0.10.6 · macOS 13 or later · Apple Silicon and Intel**
+**Open-GDU 0.11.0 · macOS 13 or later · Apple Silicon and Intel**
 
 Quit Open-GDU if it’s running. Press **Command–Space**, type **Terminal**, and press **Return**. Paste these two lines together. The first downloads the release ZIP into a fresh folder. The second builds and installs the app.
 
 ```sh
-cd "$(mktemp -d)" && curl -fLO https://github.com/datasound-projects/open-gdu/releases/download/v0.10.6/Open-GDU.zip
-unzip -q Open-GDU.zip && bash open-gdu-0.10.6/install.sh
+cd "$(mktemp -d)" && curl -fLO https://github.com/datasound-projects/open-gdu/releases/download/v0.11.0/Open-GDU.zip
+unzip -q Open-GDU.zip && bash open-gdu-0.11.0/install.sh
 ```
 
-If you prefer Finder, [download the same ZIP](https://github.com/datasound-projects/open-gdu/releases/download/v0.10.6/Open-GDU.zip) and double-click it in Downloads. Then run `bash ~/Downloads/open-gdu-0.10.6/install.sh` in Terminal.
+If you prefer Finder, [download the same ZIP](https://github.com/datasound-projects/open-gdu/releases/download/v0.11.0/Open-GDU.zip) and double-click it in Downloads. Then run `bash ~/Downloads/open-gdu-0.11.0/install.sh` in Terminal.
 
 Keep Terminal open and stay online during the first build. The installer sets up Rust and Go as needed. If macOS asks for **Command Line Tools**, click **Install**, wait for it to finish, then run the installer again. When Terminal says **Installed**, open **open-gdu** in **Applications**. If your account can’t write to the system Applications folder, a new installation goes into your home Applications folder.
 

@@ -165,6 +165,10 @@ impl Default for Assistant {
 }
 
 impl Assistant {
+    pub fn reviewing(&self) -> bool {
+        self.review.is_some()
+    }
+
     pub fn expanded(&self) -> bool {
         self.shown && !self.collapsed
     }
@@ -999,8 +1003,11 @@ impl Assistant {
                 });
             ui.separator();
         }
-        ScrollArea::vertical().id_salt("ai-transcript").stick_to_bottom(true)
-            .auto_shrink([false, false]).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("ai-transcript")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 self.agent.audit_ui(ui);
                 if state.newer_scan_running {
                     line(ui, "GDU scan running · measurements pending", MUTED, 11.0);
@@ -1008,12 +1015,30 @@ impl Assistant {
                     line(ui, "Displayed scan is outdated", MUTED, 11.0);
                 }
                 let chat = &self.chats[self.chat];
-                if chat.turns.is_empty() && self.sent.is_none() && scan.is_some()
-                    && self.selection.is_none() && self.prompt.is_empty()
-                    && ui.button("What is using the most space?").clicked()
+                use crate::app::View;
+                let question = match state.page {
+                    View::Age => "Which old files account for the most storage?",
+                    View::Applications => "Which application bundles are largest in this scan?",
+                    View::Workspace => "Which developer resources should I investigate first?",
+                    View::Duplicates => "How do I compare verified copies and choose a keeper?",
+                    View::Rescue => "How is my available-space target calculated?",
+                    View::Cleanup => "Which cleanup suggestions need closer inspection?",
+                    View::Cybersecurity => "What can a local security observation establish?",
+                    View::Explore => "Which files should I inspect first?",
+                    View::Overview => "What is using the most space?",
+                };
+                if chat.turns.is_empty()
+                    && self.sent.is_none()
+                    && scan.is_some()
+                    && self.selection.is_none()
+                    && self.prompt.is_empty()
+                    && ui.button(question).clicked()
                 {
-                    self.prompt = "What is taking up the most space in this scan, and what should I review first?".into();
-                    self.whole_scan = true;
+                    self.prompt = question.into();
+                    self.whole_scan = !matches!(
+                        state.page,
+                        View::Cybersecurity | View::Rescue | View::Duplicates
+                    );
                 }
                 for turn in &chat.turns {
                     user_message(ui, &turn.question, turn.sent_context);
@@ -1028,11 +1053,17 @@ impl Assistant {
                 if let Some((question, context)) = &self.sent {
                     user_message(ui, question, *context);
                     if self.agent.ongoing() && self.active_job != Some("Generating response") {
-                        if !self.partial.is_empty() { markdown(ui, &self.partial); }
-                        if let Some(action) = self.agent.panel(ui, state) { *event = Some(action); }
+                        if !self.partial.is_empty() {
+                            markdown(ui, &self.partial);
+                        }
+                        if let Some(action) = self.agent.panel(ui, state) {
+                            *event = Some(action);
+                        }
                     } else if let Some(worker) = &self.worker {
                         let text = worker.preview.lock().map(|s| s.clone()).unwrap_or_default();
-                        if !text.is_empty() { markdown(ui, &text); }
+                        if !text.is_empty() {
+                            markdown(ui, &text);
+                        }
                     }
                 } else if !self.partial.is_empty() {
                     ui.label(RichText::new("Unfinished response").color(MUTED));

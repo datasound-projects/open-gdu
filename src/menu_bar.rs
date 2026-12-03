@@ -43,13 +43,16 @@ impl Sample {
     fn current() -> Option<Self> {
         let volume = growth::volume(Path::new("/System/Volumes/Data"))
             .or_else(|| growth::volume(Path::new("/")))?;
-        Some(Self {
-            time: now(),
+        Some(Self::from_volume(now(), &volume))
+    }
+    fn from_volume(time: i64, volume: &growth::Volume) -> Self {
+        Self {
+            time,
             uuid: volume.uuid,
             total: volume.total,
             available: volume.available,
             free: volume.free,
-        })
+        }
     }
 
     fn same_volume(&self, other: &Self) -> bool {
@@ -125,6 +128,8 @@ pub enum Action {
     Show,
     Hide,
     Preferences,
+    Cleanup,
+    History,
     Workspace,
     Rescue,
     Security,
@@ -149,6 +154,10 @@ define_class!(
         fn hide(&self, _: &AnyObject) { self.send(Action::Hide); }
         #[unsafe(method(showStoragePreferences:))]
         fn preferences(&self, _: &AnyObject) { self.send(Action::Preferences); }
+        #[unsafe(method(showCleanup:))]
+        fn cleanup(&self, _: &AnyObject) { self.send(Action::Cleanup); }
+        #[unsafe(method(showScanHistory:))]
+        fn history(&self, _: &AnyObject) { self.send(Action::History); }
         #[unsafe(method(showDeveloperStorage:))]
         fn workspace(&self, _: &AnyObject) { self.send(Action::Workspace); }
         #[unsafe(method(showStorageRescue:))]
@@ -192,7 +201,9 @@ impl Native {
         let target = StatusTarget::new(mtm, ctx.clone());
         let mut inbox = None;
         for (title, selector) in [
-            ("Open Open-GDU", sel!(showStorage:)),
+            ("Storage overview", sel!(showStorage:)),
+            ("Cleanup", sel!(showCleanup:)),
+            ("Scan history", sel!(showScanHistory:)),
             ("Storage Rescue", sel!(showStorageRescue:)),
             ("Developer & AI storage", sel!(showDeveloperStorage:)),
             ("Security Inbox", sel!(showSecurityInbox:)),
@@ -312,7 +323,12 @@ impl Monitor {
         self.native.is_some()
     }
 
-    pub fn tick(&mut self, ctx: &Context, settings: MenuBarSettings) -> Option<Action> {
+    pub fn tick(
+        &mut self,
+        ctx: &Context,
+        settings: MenuBarSettings,
+        monitor: Option<&crate::live_capacity::Monitor>,
+    ) -> Option<Action> {
         let mtm = MainThreadMarker::new()?;
         if !settings.enabled {
             self.native = None;
@@ -368,6 +384,19 @@ impl Monitor {
             }
             self.needs_refresh = true;
         }
+        let live = monitor.and_then(|m| m.startup_sample());
+        if let Some((at, volume)) = &live
+            && self.sample.as_ref().is_none_or(|old| {
+                old.time <= *at
+                    && (old.uuid != volume.uuid
+                        || old.available != volume.available
+                        || old.total != volume.total
+                        || old.free != volume.free)
+            })
+        {
+            self.sample = Some(Sample::from_volume(*at, volume));
+            self.needs_refresh = true;
+        }
         let clock = Instant::now();
         if let Some(next) = self.next_sample
             && clock < next
@@ -377,6 +406,9 @@ impl Monitor {
         if self.job.is_none() && self.next_sample.is_none_or(|next| clock >= next) {
             self.next_sample = Some(clock + SAMPLE_INTERVAL);
             ctx.request_repaint_after(SAMPLE_INTERVAL);
+            let shared = live
+                .filter(|(at, _)| now().abs_diff(*at) <= SAMPLE_INTERVAL.as_secs())
+                .map(|(at, volume)| Sample::from_volume(at, &volume));
             let previous = std::mem::take(&mut self.history);
             let lease = self.lease.clone().expect("attached monitor holds a lease");
             self.job = Some(Job::spawn(
@@ -389,12 +421,16 @@ impl Monitor {
                     } else {
                         previous
                     };
-                    Ok(update_capacity(Sample::current(), samples, |samples| {
-                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        history::write(HISTORY_FILE, &samples)
-                    }))
+                    Ok(update_capacity(
+                        shared.or_else(Sample::current),
+                        samples,
+                        |samples| {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            history::write(HISTORY_FILE, &samples)
+                        },
+                    ))
                 },
             ));
         }
@@ -407,10 +443,20 @@ impl Monitor {
             let title = if let Some(sample) = &self.sample {
                 let low = settings.low_space(sample.available);
                 rows.push(format!(
-                    "{} available · {} total",
+                    "Startup disk · {} available · {} total",
                     disk_gb(sample.available),
                     disk_gb(sample.total)
                 ));
+                if let Some(free) = sample.free
+                    && sample.total > 0
+                {
+                    let occupied = sample.total.saturating_sub(free);
+                    rows.push(format!(
+                        "{} occupied · {:.1}% of capacity",
+                        disk_gb(occupied),
+                        100.0 * occupied as f64 / sample.total as f64
+                    ));
+                }
                 if let Some(free) = sample.free
                     && free != sample.available
                 {

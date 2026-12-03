@@ -6,11 +6,13 @@
 
 The date selector offers GDU modification time and live filesystem creation and last-access times where available. For directories, GDU reports the latest modification in the subtree. Filesystem policies can delay access-time updates. Missing dates appear in the undated count and allocation.
 
-Timeline, Density and Clusters open on **Latest 12 months**, ending on the day of the latest eligible file or folder timestamp in the results. **Reset view** returns to that period. Packages can preserve fixed dates such as January 1, 1970. The chart skips known package stamps and future days when choosing its anchor. If every date is a known stamp or in the future, it opens on **Full history** and explains why. Zooming changes which points are visible. The table keeps all matching items.
+Timeline, Density and Relationship groups open on **Latest 12 months**, ending on the day of the latest eligible file or folder timestamp in the results. **Reset view** returns to that period. Packages can preserve fixed dates such as January 1, 1970. The chart skips known package stamps and future days when choosing its anchor. If every date is a known stamp or in the future, it opens on **Full history** and explains why. Zooming changes which points are visible. The table keeps all matching items.
 
 **Calendar dates** fits a wider range of recorded dates. On scans with at least 100 eligible dates it starts at the first percentile if the oldest date is more than a year earlier. **Full history** includes every representable recorded date, including dates before 1970.
 
-**Clusters** groups the current results by evidence such as an indexed parent, application bundle, project marker or verified duplicate set. Open a group to see its members, attributed bytes and date range. Click a member to select it or double-click to open it in Explore.
+**Relationship groups** groups the current results by evidence such as an indexed parent, application bundle, project marker or verified duplicate set. Open a group to see its members, attributed bytes and date range. Click a member to select it or double-click to open it in Explore.
+
+**Age distribution** splits directly attributed allocation into four age intervals and a separate group for dates after the scan. Choose a bar to select matching items in the table. The chart reports missing dates separately.
 
 **Scan history → Trends and forecasts** shows whole-scope allocation at saved scan times. Only comparable, complete scans contribute observations. Use **Snapshot dates** to limit the historical chart.
 
@@ -20,11 +22,11 @@ Timeline, Density and Clusters open on **Latest 12 months**, ending on the day o
 2. Scan the same scope again. Choose the earlier scan and either the current scan or a second saved scan. Select **Compare scans**.
 3. Expand the directory, file, application or ecosystem changes. Use **Explore** to locate entries that are present in the current scan. Save more scans to build timelines for allocated space, volume availability, categories, application footprints and developer resources.
 
-Timelines require complete scans of the same roots, volumes, mount coverage and settings. Older path-only comparisons are labeled. Category history also requires matching category rules. Application history requires matching bundle identity and indexed coverage. Storage changes in parent and child directories can describe the same files. **Appeared** and **Disappeared** describe paths. The app reports **Relocated** only when sampled large files have matching native identities, sizes, times and allocation on the same volume.
+Timelines require complete scans of the same roots, volumes, mount coverage and settings. The comparison picker requires a verified matching scope. Older snapshots without this evidence remain available to inspect. Category history also requires matching category rules. Application history requires matching bundle identity and indexed coverage. Storage changes in parent and child directories can describe the same files. **Appeared** and **Disappeared** describe paths. The app reports **Relocated** only when sampled large files have matching native identities, sizes, times and allocation on the same volume.
 
 Daily, weekly and monthly windows use nearby observed scans and show how far apart they were. The latest growth rate is compared with the median and median absolute deviation of previous rates. Available-space forecasts need at least five eligible intervals over at least seven days, a consistent decline and a bounded projection. The displayed range reflects changes in the observed rates. APFS snapshots, shared extents and other activity can affect space available. Application and category growth are changes in indexed allocation. They can differ from changes in free space.
 
-In **Preferences → Storage monitoring**, choose **Watch scanned locations** to receive macOS change notifications and sample free capacity while Open-GDU is open. Choose a low-space threshold. **Rescan watched locations** reconciles changes with GDU. Monitoring does not calculate file sizes from events or start unattended full-disk scans. It stops if a watched root or mount changes. The status bar links storage alerts back to history.
+In **Preferences → Storage**, choose **Watch scanned locations** to receive macOS change notifications and sample free capacity while Open-GDU is open. Choose a low-space threshold. **Rescan watched locations** reconciles changes with GDU. Monitoring does not calculate file sizes from events or start unattended full-disk scans. It stops if a watched root or mount changes. The status bar links storage alerts back to history.
 
 ## Review an application for removal
 
@@ -69,6 +71,6 @@ Use **Compare saved scan** after saving a complete scan and rescanning the same 
 
 ## macOS menu bar monitor
 
-Enable it in Preferences. It samples the startup data volume once a minute while the app is running and stores capacity-only observations every 15 minutes. The local history is bounded to 48 hours. The 24-hour figure appears only when a comparable sample is within 30 minutes of the target time. The menu shows the observation time, the free-space threshold, and the separate GDU timestamp for workspace totals and verified directory growth. The monitor performs no periodic GDU scans.
+Enable it in Preferences. The menu reuses a recent live startup-volume measurement from Overview. If Overview is watching another volume or its measurement is stale, the menu takes its own scheduled reading. It stores capacity-only observations every 15 minutes. The local history is bounded to 48 hours. The 24-hour figure appears only when a comparable sample is within 30 minutes of the target time. The menu shows the observation time, the free-space threshold, and the separate GDU timestamp for workspace totals and verified directory growth. The monitor performs no periodic GDU scans.
 
 Optional background mode hides the main window when it closes. The menu can show the window again or quit the app. Login registration uses macOS Login Items through the installed bundle. [Apple background process guidance](https://developer.apple.com/documentation/appkit/managing-ongoing-background-processes-in-your-mac) · [Apple SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice)

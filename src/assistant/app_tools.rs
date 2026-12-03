@@ -69,6 +69,7 @@ pub enum ItemAction {
 }
 
 pub struct State<'a> {
+    pub page: crate::app::View,
     pub scan: Option<&'a Arc<Scan>>,
     pub newer_scan_running: bool,
     pub older_scan: bool,
@@ -91,6 +92,7 @@ impl<'a> State<'a> {
         settings: &'a Settings,
     ) -> Self {
         Self {
+            page: crate::app::View::Overview,
             scan: scan.filter(|_| !stale && !failed_scan && !cancelled_scan && job.is_none()),
             newer_scan_running: job.is_some(),
             older_scan: scan.is_some() && (stale || failed_scan || cancelled_scan || job.is_some()),

@@ -54,6 +54,7 @@ pub struct State {
     rows: Vec<usize>,
     selected: HashSet<Id>,
     group_counts: HashMap<usize, usize>,
+    report_ceiling: u64,
     logical: u64,
     potential: u64,
 }
@@ -92,6 +93,7 @@ impl State {
     pub fn finish_verification(&mut self, report: &Report) {
         let picked = std::mem::take(&mut self.selected);
         self.reset();
+        self.update_estimate(report);
         for id in picked {
             if let Some((group, copy)) = report.non_keeper(id)
                 && !copy.protected
@@ -99,6 +101,12 @@ impl State {
                 self.select(group, copy, true);
             }
         }
+    }
+
+    pub fn update_estimate(&mut self, report: &Report) {
+        self.report_ceiling = report.groups.iter().fold(0u64, |sum, group| {
+            sum.saturating_add(group.allocated_upper_bound)
+        });
     }
 
     pub fn preview_groups(&self) -> &[Arc<Group>] {
@@ -197,6 +205,8 @@ enum Command {
     File(Action),
     Review(Vec<Id>),
     Stage(Vec<Id>),
+    #[cfg(target_os = "macos")]
+    Ask(Vec<Id>),
 }
 
 impl State {
@@ -248,8 +258,10 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Scan) {
                     ui.label(format!("{limit} MiB/s read limit"));
                 }
                 ui.label("Protected locations, hard links and cloud placeholders are excluded.");
+                ui.label("The default keeper favors copies outside Downloads, then the newest modification date. You can choose another keeper.");
                 ui.label("Shared extents and snapshots can reduce actual recovery.");
                 if ui.button("Read limits…").clicked() {
+                    app.preferences_category = 3;
                     app.show_preferences = true;
                     ui.close();
                 }
@@ -283,15 +295,12 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Scan) {
             ui.horizontal_wrapped(|ui| progress(ui, &job.label));
         }
         if !running && let Some(report) = completed.as_deref() {
-            let ceiling = report.groups.iter().fold(0u64, |sum, group| {
-                sum.saturating_add(group.allocated_upper_bound)
-            });
             ui.label(label(
                 format!(
                     "{} verified groups · {} copies · Up to {} allocated",
                     report.groups.len(),
                     report.membership.len(),
-                    size(ceiling)
+                    size(app.duplicates_view.report_ceiling)
                 ),
                 WHITE,
                 12.0,
@@ -352,8 +361,15 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Scan) {
             {
                 let mut command = None;
                 group_contents(ui, &scan.index, &group, i, state, true, &mut command);
-                if let Some(Command::File(action)) = command {
-                    app.action(ui.ctx(), action);
+                match command {
+                    Some(Command::File(action)) => app.action(ui.ctx(), action),
+                    #[cfg(target_os = "macos")]
+                    Some(Command::Ask(ids)) => app.ask_ai(
+                        ui.ctx(),
+                        ids,
+                        "Explain these byte-verified copies and their measured sizes.",
+                    ),
+                    _ => {}
                 }
             }
         }
@@ -451,6 +467,8 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Scan) {
     }
     match command {
         Some(Command::File(action)) => app.action(ui.ctx(), action),
+        #[cfg(target_os = "macos")]
+        Some(Command::Ask(ids)) => app.ask_ai(ui.ctx(), ids, "Compare these byte-verified copies and explain what I should consider when choosing a keeper."),
         Some(Command::Stage(ids)) => app.stage_ids(ui.ctx(), ids, "Verified duplicate"),
         Some(Command::Review(ids)) => {
             app.review_duplicate_items(ui.ctx(), ids, open_gdu::operations::Method::Trash)
@@ -602,6 +620,21 @@ fn group_contents(
                 }
             }
         });
+        #[cfg(target_os = "macos")]
+        if ui
+            .small_button("Ask about these copies…")
+            .on_hover_text("Review the selected file metadata before sharing")
+            .clicked()
+        {
+            *command = Some(Command::Ask(
+                group
+                    .files
+                    .iter()
+                    .take(crate::assistant::MAX_ITEMS)
+                    .map(|copy| copy.id)
+                    .collect(),
+            ));
+        }
         let keeper = &group.files[0];
         let mut inspect = None;
         let mut keeper_panel = |ui: &mut Ui| {

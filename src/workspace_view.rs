@@ -307,8 +307,15 @@ impl State {
         }
         self.page = 0;
         self.rows.clear();
-        self.checked.clear();
-        self.expanded = None;
+        if self.filter.as_ref().is_none_or(|old| {
+            old.module != filter.module
+                || old.provider != filter.provider
+                || old.project != filter.project
+                || old.query != filter.query
+        }) {
+            self.checked.clear();
+            self.expanded = None;
+        }
         self.filter = Some(filter.clone());
         let index = scan.index.clone();
         let data = source.clone();
@@ -426,7 +433,11 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
             .selected_text(provider)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.provider, None, "All providers");
-                for (&id, footprint) in &data.providers {
+                let mut providers: Vec<_> = data.providers.iter().collect();
+                providers.sort_unstable_by_key(|&(&id, footprint)| {
+                    (std::cmp::Reverse(footprint.allocated), id)
+                });
+                for (&id, footprint) in providers {
                     let (provider, module) = data.provider(id);
                     if module == state.module {
                         ui.selectable_value(
@@ -489,18 +500,21 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
         ));
     }
     let module = state.module;
-    let footprint = data.modules[module as usize];
+    let (scope, footprint) = state
+        .provider
+        .and_then(|id| Some((data.provider(id).0, *data.providers.get(&id)?)))
+        .unwrap_or((module.label(), data.modules[module as usize]));
     ui.label(label(
         format!(
-            "{} allocated · {} logical · {} indexed files",
+            "{scope} · {} allocated · {} logical · {} indexed files",
             size(footprint.allocated),
             size(footprint.apparent),
-            footprint.files
+            crate::views::commas(footprint.files as usize)
         ),
         SILVER,
         11.0,
     ))
-    .on_hover_text("Shared extents can reduce the space recovered by removing these files.");
+    .on_hover_text("Scope totals count each classified allocation once. Search and project filters narrow the rows below. Shared blocks may remain in use after removal.");
     if matches!(module, Module::Projects | Module::Data) && !data.projects.is_empty() {
         ui.collapsing("Projects and worktrees", |ui| {
             let query = state.query.trim().to_lowercase();
@@ -600,6 +614,9 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
                 {
                     stage = Some(state.checked.iter().copied().collect::<Vec<_>>());
                 }
+                if count < state.checked.len() {
+                    ui.weak(format!("{} on other pages", state.checked.len() - count));
+                }
                 if ui.button("Clear selection").clicked() {
                     state.checked.clear();
                 }
@@ -677,7 +694,11 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
                 let standalone_model = row.kind == Kind::Weight && Catalog::standalone_model(row.provider)
                     && !node.folder && !node.a.hlnkc && node.a.shared == 0
                     && !open_gdu::platform::protected(&index.path(row.id));
-                if row.kind.private() {
+                if matches!(row.kind, Kind::Build | Kind::Cache) {
+                    ui.weak("The owning tool may rebuild or download this data on its next run.");
+                } else if matches!(row.kind, Kind::Git | Kind::Source | Kind::Dataset | Kind::Experiment) {
+                    ui.weak("May include original work. Inspect the contents and your backups before removal.");
+                } else if row.kind.private() {
                     ui.label(label("May contain history, configuration or credentials. Contents stay unread in this view.", MUTED, 11.0));
                 } else if open_gdu::platform::selected_data_kind(&index.path(row.id)) == Some("Model data") {
                     ui.label(label("Select model data and add it to Cleanup to review it for removal. Other models may share these files.", MUTED, 11.0));
@@ -689,6 +710,10 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Explore").clicked() { action = Some(Action::Explore(row.id)); }
+                    #[cfg(target_os = "macos")]
+                    if !row.kind.private() && ui.small_button("Ask AI…").clicked() {
+                        action = Some(Action::AskAi(row.id, "Explain this resource’s measured footprint, dependencies and what to inspect before removing it."));
+                    }
                     if !node.folder && !row.kind.private() && ui.small_button("Inspect").clicked() {
                         action = Some(Action::Preview(row.id));
                     }
@@ -800,76 +825,78 @@ fn ollama_panel(state: &mut State, ui: &mut Ui) {
     });
 }
 
-fn rules(app: &mut App, ui: &mut Ui) {
-    ui.collapsing("Custom provider folders", |ui| {
-        let state = &mut app.intelligence.catalog;
-        if app.settings_error.is_some() {
-            return;
-        }
-        let mut remove = None;
-        for (i, rule) in app.settings.workspace_rules.iter().enumerate() {
-            ui.push_id(i, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(i);
-                    }
-                    ui.label(format!(
-                        "{} · {} · {}",
-                        rule.provider,
-                        rule.module.label(),
-                        rule.root.display()
-                    ));
-                })
-            });
-        }
-        let mut changed = false;
-        if let Some(i) = remove {
-            app.settings.workspace_rules.remove(i);
-            changed = true;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.rule_name)
-                    .hint_text("Provider name")
-                    .char_limit(96)
-                    .desired_width(150.0),
-            );
-            egui::ComboBox::from_id_salt("custom-workspace-module")
-                .selected_text(state.rule_module.label())
-                .show_ui(ui, |ui| {
-                    for module in Module::ALL {
-                        ui.selectable_value(&mut state.rule_module, module, module.label());
-                    }
+pub(crate) fn rules(app: &mut App, ui: &mut Ui) {
+    egui::CollapsingHeader::new("Custom provider folders")
+        .default_open(app.show_preferences)
+        .show(ui, |ui| {
+            let state = &mut app.intelligence.catalog;
+            if app.settings_error.is_some() {
+                return;
+            }
+            let mut remove = None;
+            for (i, rule) in app.settings.workspace_rules.iter().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.label(format!(
+                            "{} · {} · {}",
+                            rule.provider,
+                            rule.module.label(),
+                            rule.root.display()
+                        ));
+                    })
                 });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.rule_path)
-                    .hint_text("Absolute folder path")
-                    .char_limit(4096)
-                    .desired_width(252.0),
-            );
-            let rule = Rule {
-                root: PathBuf::from(state.rule_path.trim()),
-                provider: state.rule_name.trim().to_owned(),
-                module: state.rule_module,
-            };
-            if ui
-                .add_enabled(
-                    rule.valid() && app.settings.workspace_rules.len() < Rule::LIMIT,
-                    egui::Button::new("Add folder"),
-                )
-                .clicked()
-            {
-                app.settings.workspace_rules.retain(|r| r.root != rule.root);
-                app.settings.workspace_rules.push(rule);
-                state.rule_name.clear();
-                state.rule_path.clear();
+            }
+            let mut changed = false;
+            if let Some(i) = remove {
+                app.settings.workspace_rules.remove(i);
                 changed = true;
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.rule_name)
+                        .hint_text("Provider name")
+                        .char_limit(96)
+                        .desired_width(150.0),
+                );
+                egui::ComboBox::from_id_salt("custom-workspace-module")
+                    .selected_text(state.rule_module.label())
+                    .show_ui(ui, |ui| {
+                        for module in Module::ALL {
+                            ui.selectable_value(&mut state.rule_module, module, module.label());
+                        }
+                    });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.rule_path)
+                        .hint_text("Absolute folder path")
+                        .char_limit(4096)
+                        .desired_width(252.0),
+                );
+                let rule = Rule {
+                    root: PathBuf::from(state.rule_path.trim()),
+                    provider: state.rule_name.trim().to_owned(),
+                    module: state.rule_module,
+                };
+                if ui
+                    .add_enabled(
+                        rule.valid() && app.settings.workspace_rules.len() < Rule::LIMIT,
+                        egui::Button::new("Add folder"),
+                    )
+                    .clicked()
+                {
+                    app.settings.workspace_rules.retain(|r| r.root != rule.root);
+                    app.settings.workspace_rules.push(rule);
+                    state.rule_name.clear();
+                    state.rule_path.clear();
+                    changed = true;
+                }
+            });
+            if changed {
+                app.save_settings();
+            }
         });
-        if changed {
-            app.save_settings();
-        }
-    });
 }

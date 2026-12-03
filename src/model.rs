@@ -275,6 +275,9 @@ pub struct Summary {
     pub top_files: Vec<Id>,
     pub timeline: Vec<((i32, u32), u64)>,
     pub opportunities: Vec<Id>,
+    pub opportunity_bytes: u64,
+    pub inspection_count: usize,
+    pub leading_opportunities: [Vec<Id>; 2],
 }
 
 #[derive(Default)]
@@ -308,6 +311,27 @@ impl Index {
         } else {
             node.a.counted_allocation()
         }
+    }
+
+    /// Largest files and folders inside this subtree, ordered by counted allocation.
+    pub fn ranked_descendants(
+        &self,
+        parent: Id,
+        cancelled: &AtomicBool,
+    ) -> Result<[Vec<Id>; 2], String> {
+        let mut ranked = [Vec::new(), Vec::new()];
+        for id in parent + 1..self.get(parent).end {
+            if id.is_multiple_of(2048) && cancelled.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            retain_top(
+                &mut ranked[usize::from(self.get(id).folder)],
+                id,
+                &self.nodes,
+                14,
+            );
+        }
+        Ok(ranked)
     }
 
     pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
@@ -545,6 +569,7 @@ impl Index {
             }
         }
         let mut branches = Vec::<(Id, Option<u16>)>::new();
+        let mut covered_until = 0;
         for i in 0..self.nodes.len() {
             if i.is_multiple_of(2048) {
                 ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
@@ -622,7 +647,18 @@ impl Index {
                 }
                 retain_top(&mut summary.top_files, id, &self.nodes, 14);
             }
-            if upstream.is_some() && self.nodes[i].parent.is_some() {
+            let node = &self.nodes[i];
+            if let Some(tag) = upstream
+                && node.parent.is_some()
+            {
+                summary.inspection_count +=
+                    usize::from(self.matches[tag as usize].confidence != "safe");
+                if id >= covered_until {
+                    summary.opportunity_bytes = summary
+                        .opportunity_bytes
+                        .saturating_add(node.a.counted_allocation());
+                    covered_until = node.end;
+                }
                 summary.opportunities.push(id);
             }
         }
@@ -653,6 +689,13 @@ impl Index {
         summary
             .opportunities
             .sort_unstable_by_key(|&id| std::cmp::Reverse(self.get(id).a.allocated));
+        for &id in &summary.opportunities {
+            let rule = &self.matches[self.get(id).cleanup.expect("matched entry") as usize];
+            let bucket = &mut summary.leading_opportunities[usize::from(rule.confidence != "safe")];
+            if bucket.len() < CLEANUP_PREVIEW_LIMIT {
+                bucket.push(id);
+            }
+        }
         self.summary = summary;
         Ok(())
     }
@@ -878,6 +921,26 @@ pub fn now() -> i64 {
 
 pub fn age_days(mtime: Option<i64>) -> Option<u64> {
     mtime.map(|n| (now().saturating_sub(n).max(0) / DAY) as u64)
+}
+
+pub const CLEANUP_PREVIEW_LIMIT: usize = 80;
+
+pub fn utc_second(timestamp: i64) -> Option<String> {
+    let time = time::OffsetDateTime::from_unix_timestamp(timestamp).ok()?;
+    Some(format!(
+        "{} {:02}:{:02}:{:02} UTC",
+        time.date(),
+        time.hour(),
+        time.minute(),
+        time.second()
+    ))
+}
+
+pub fn utc_minute(timestamp: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(timestamp).map_or_else(
+        |_| "Unknown time".into(),
+        |t| format!("{} {:02}:{:02} UTC", t.date(), t.hour(), t.minute()),
+    )
 }
 
 pub fn date(mtime: Option<i64>) -> String {

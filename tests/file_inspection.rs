@@ -33,6 +33,42 @@ fn write(path: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn expanded_browse_sorts_siblings_and_scopes_ranked_consumers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = platform::canonical(dir.path()).unwrap();
+    write(&root.join("A/inside.txt"), b"small fixture");
+    write(&root.join("B/outside.txt"), b"outside");
+    let scan = scan(&root);
+    let idx = &scan.index;
+    let a = idx.find(&root.join("A")).unwrap();
+    let b = idx.find(&root.join("B")).unwrap();
+    let inside = idx.find(&root.join("A/inside.txt")).unwrap();
+    let mut filter = Filter {
+        parent: Some(idx.roots[0]),
+        sort: Sort::Name,
+        ..Default::default()
+    };
+    std::sync::Arc::make_mut(&mut filter.expanded).insert(a);
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        analytics::query(idx, &filter, &cancel)
+            .unwrap()
+            .ids
+            .as_slice(),
+        [a, inside, b]
+    );
+    assert_eq!(idx.ranked_descendants(a, &cancel).unwrap()[0], [inside]);
+    std::sync::Arc::make_mut(&mut filter.expanded).clear();
+    assert_eq!(
+        analytics::query(idx, &filter, &cancel)
+            .unwrap()
+            .ids
+            .as_slice(),
+        [a, b]
+    );
+}
+
+#[test]
 fn formats_and_native_inspection_use_only_the_selected_scan_entries() {
     let temp = tempfile::tempdir().unwrap();
     let root = platform::canonical(temp.path()).unwrap();

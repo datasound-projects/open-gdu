@@ -2,7 +2,7 @@
 
 ![Storage Rescue showing available capacity and recovery target controls](screenshots/rescue.png)
 
-Scan a folder or drive and open **Cleanup → Space target**. Set a target in decimal GB, choose a mode and strategy, then generate a plan. Verify duplicates from the same scan to qualify compatible copies for Trash review. Each recommendation shows its GDU allocation and why it was included.
+Scan a folder or drive and open **Cleanup → Space target**. Set the total space you want available in decimal GB, choose a mode and strategy, then generate a plan. Open-GDU subtracts the volume’s available capacity and ranks eligible copies against the remaining shortfall. A volume already above the target needs no suggested removals. Verify duplicates from the same scan to qualify compatible copies for Trash review. Each recommendation shows its GDU allocation and why it was included.
 
 | Mode | What it helps you review |
 | --- | --- |

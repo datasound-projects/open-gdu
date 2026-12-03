@@ -36,7 +36,7 @@ class DockerFixture(socketserver.StreamRequestHandler):
         }).encode()
         self.wfile.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
 
-def test(bundle, scratch, cleanup=False):
+def test(bundle, scratch, cleanup=False, screenshots=None):
     home = scratch / "Home"
     home.mkdir()
     (home / "Preview test.txt").write_text("Open-GDU disposable file\n")
@@ -46,7 +46,11 @@ def test(bundle, scratch, cleanup=False):
         disk.write_bytes(b"synthetic disk" * 250000)
         for folder in (home / ".codex" / "sessions", home / "Copies"):
             folder.mkdir(parents=True)
-            (folder / "test-export.txt").write_bytes(b"fixture data" * 2048)
+            copy = folder / "test-export.txt"
+            copy.write_bytes(b"fixture data" * 2048)
+            # The later copy is the default keeper. The older copy is inside the selected resource.
+            modified = 1700000000 + (3600 if folder.name == "Copies" else 0)
+            os.utime(copy, (modified, modified))
     for folder in ("tmp", "config"):
         (scratch / folder).mkdir()
     preview = sidebar.Preview(scratch)
@@ -60,6 +64,11 @@ def test(bundle, scratch, cleanup=False):
         thread.start()
         sequence = 0
         frame = {}
+        def capture(name, png):
+            if screenshots:
+                screenshots.mkdir(parents=True, exist_ok=True)
+                (screenshots / (name + ".png")).write_bytes(png)
+            return png
 
         def request(path, body=None, headers=None):
             defaults = {"Authorization": "Bearer " + preview.token, "Content-Type": "application/json"}
@@ -74,7 +83,7 @@ def test(bundle, scratch, cleanup=False):
             else:
                 raise AssertionError(f"Expected HTTP {code}")
 
-        def until(label, width=None, reference=False):
+        def until(label, width=None, reference=False, prefix=False, absent=None):
             nonlocal sequence, frame
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
@@ -86,7 +95,9 @@ def test(bundle, scratch, cleanup=False):
                         frame = json.loads(data[4:4+length])
                         png = data[4+length:]
                         assert png.startswith(b"\x89PNG\r\n\x1a\n")
-                        if (any(w["name"] == label for w in frame["widgets"]) and (not width or frame["size"][0] == width)
+                        names = [w["name"] for w in frame["widgets"]]
+                        visible = any(name.startswith(label) for name in names) if prefix else label in names
+                        if (visible and absent not in names and (width is None or frame["size"][0] == width)
                                 and (not reference or frame.get("native_reference"))):
                             return png
             raise AssertionError(f"Missing visible native widget {label!r} among {[w['name'] for w in frame.get('widgets', [])][:100]}")
@@ -108,15 +119,18 @@ def test(bundle, scratch, cleanup=False):
             denied(403, "/input", {}, {"Origin": "https://example.invalid"})
             denied(403, "/frame", headers={"Host": "example.invalid"})
             denied(409, "/input", {"instance": -1,"events": []})
-            until("Continue to scan selection")
+            capture("setup",until("Continue to scan selection"))
             click("Continue to scan selection")
             until("Scan Selected Locations")
             with request("/size", {"width": 454, "height": 780}) as response:
                 assert response.status == 204
-            until("Scan Selected Locations", width=454)
+            capture("scan-selection",until("Scan Selected Locations", width=454))
             click("Scan Selected Locations")
-            until("Home folder")
+            until("Refresh", absent="Finding volumes…")
+            capture("locations", until("Home folder"))
             click("Home folder")
+            until(str(home))
+            assert sum(w["name"] == "Remove" for w in frame["widgets"]) == 1, "Unexpected extra scan root"
             until("Scan selected locations")
             click("Scan selected locations")
             until("Storage overview")
@@ -158,7 +172,7 @@ def test(bundle, scratch, cleanup=False):
                 until("Select all eligible copies in this group")
                 group = next(w["name"] for w in frame["widgets"] if "test-export.txt" in w["name"] and "2 copies" in w["name"])
                 click(group)
-                until("Retained copy")
+                capture("duplicate-comparison",until("Retained copy"))
                 click("Select all eligible")
                 until("Add to cleanup")
                 click("Add to cleanup")
@@ -166,7 +180,8 @@ def test(bundle, scratch, cleanup=False):
                 click("Review basket (2)")
                 until("Inspect")
                 click("Select all")
-                until("2 of 2 selected")
+                capture("basket", until("2 of 2 selected ·", prefix=True))
+                assert any(w["name"] == "1 covered by another selection" for w in frame["widgets"])
                 click("Remove from basket")
                 until("Your review basket is empty")
                 assert all((folder / "test-export.txt").is_file() for folder in (home / ".codex" / "sessions", home / "Copies"))
@@ -199,6 +214,70 @@ def test(bundle, scratch, cleanup=False):
                 until("Storage overview")
                 print("Verified footer navigation, scan badge, small-block labels and all four Docker inventory groups.", flush=True)
                 print("Verified developer selection, duplicate comparison and multi-item basket review on the native controls.", flush=True)
+            if cleanup:
+                def escape():
+                    events([{"kind": "key", "key": "Escape", "down": down, "repeat": False, "mods": 0}
+                            for down in (True, False)])
+                click("Preferences")
+                until("Scanning")
+                for tab, marker in [
+                    ("Scanning", "Sequential scan for rotating drives"),
+                    ("Protection & verification", "Hashing duty cycle (%)"),
+                    ("Developer & AI", "Custom provider folders"),
+                    ("AI assistant", "Connect AI"),
+                    ("Security", "Intelligent Monitoring"),
+                    ("Stored data", "Privacy and stored data"),
+                    ("Storage", "Volume capacity is shown in decimal GB."),
+                    ("About", "License · MIT"),
+                    ("General", "Menu bar storage monitor"),
+                ]:
+                    click(tab)
+                    capture("preferences-" + tab.split()[0].lower(), until(marker, prefix=True))
+                escape()
+                until("Storage overview", absent="General")
+                click("Scan history")
+                capture("history", until("Save current scan"))
+                escape()
+                until("Storage overview", absent="Save current scan")
+                click("Explore")
+                until("Size over time")
+                click("Size over time")
+                until("Timeline")
+                click("Timeline")
+                until("Age distribution")
+                click("Age distribution")
+                capture("age-distribution", until("Allocation by age", prefix=True))
+                click("Cleanup")
+                until("Space target")
+                click("Space target")
+                until("Generate plan")
+                click("Generate plan")
+                capture("target-plan", until("Recovery plan"))
+                click("Past actions")
+                capture("activity", until("All operations"))
+                click("Security Inbox")
+                current = "Findings"
+                until(current)
+                for tab, marker in [
+                    ("Files & Malware", "File security has not been checked"),
+                    ("Network", "No socket snapshot yet"),
+                    ("Applications & Privacy", "No process snapshot yet"),
+                    ("System & Persistence", "No system snapshot yet"),
+                    ("Scan evidence", "Previous security scans"),
+                    ("Findings", "Investigate Now"),
+                ]:
+                    click(current)
+                    until(tab)
+                    click(tab)
+                    capture("security-" + tab.split()[0].lower(), until(marker))
+                    current = tab
+                click("AI Assistant · Disconnected")
+                capture("assistant", until("Connect AI"))
+                click("AI Assistant · Disconnected")
+                until("Investigate Now", absent="Connect AI")
+                click("Overview")
+                until("Storage overview")
+                print("Verified preferences, Escape, history, age bands, target planning, activity, security views and assistant.", flush=True)
             first = preview.instance
             preview.send({"type":"rebuild","confirmed":False})
             with preview.condition:
@@ -232,6 +311,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path, help="Path to the launcher's Open-GDU Preview.app")
     parser.add_argument("--cleanup", action="store_true", help="Exercise cleanup selection with disposable duplicate files.")
+    parser.add_argument("--screenshots", type=Path, help="Save native fixture frames from this journey.")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="open-gdu-sidebar-test-", dir="/private/tmp") as tmp:
         scratch = Path(tmp).resolve()
@@ -242,7 +322,7 @@ if __name__ == "__main__":
             worker = threading.Thread(target=engine.serve_forever, daemon=True)
             worker.start()
             try:
-                test(args.bundle.resolve(strict=True), scratch, args.cleanup)
+                test(args.bundle.resolve(strict=True), scratch, args.cleanup, args.screenshots)
             finally:
                 engine.shutdown()
                 worker.join()

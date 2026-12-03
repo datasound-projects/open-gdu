@@ -107,8 +107,6 @@ pub enum Action {
     ScanFolder(Id),
 }
 
-pub const CLEANUP_PREVIEW_LIMIT: usize = 80;
-
 pub struct Job<T, P = String> {
     rx: Receiver<Result<T, String>>,
     progress: Arc<Mutex<Option<P>>>,
@@ -264,6 +262,7 @@ pub(crate) struct FinderHandoff {
 #[derive(Default)]
 pub struct FileResults {
     pub filter: Filter,
+    parked: Option<(Filter, selection::Selection)>,
     pub rows: Rows,
     requested: Option<Filter>,
     pub job: Option<Job<Rows>>,
@@ -305,6 +304,13 @@ pub struct PresetPreview {
 pub struct CleanupReview {
     pub basket: selection::Basket,
     pub checked: HashSet<PathBuf>,
+    pub selection_summary: Option<selection::BasketTotals>,
+    pub basket_order: usize,
+    pub sorted_basket: Option<(u64, usize, Vec<usize>)>,
+    pub suggestion_filter: usize,
+    pub journal_filter: usize,
+    pub journal_method: usize,
+    pub journal_days: i64,
     staging: Option<Job<StagedTargets>>,
     dirty: bool,
     saving: Option<Job<()>>,
@@ -332,10 +338,12 @@ struct Place {
     category: Option<u16>,
     search: String,
     cleanup_page: usize,
+    file_filter: Filter,
 }
 
 impl Place {
     fn remap(&mut self, before: &Index, after: &Index) {
+        self.file_filter.expanded = Arc::default();
         self.folder = self.folder.and_then(|id| {
             before
                 .path(id)
@@ -362,6 +370,30 @@ pub enum LargestSort {
     Size,
     Name,
     Modified,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AppStorage {
+    #[default]
+    Bundle,
+    Related,
+    Combined,
+}
+impl AppStorage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bundle => "Bundle size",
+            Self::Related => "Related data",
+            Self::Combined => "Bundle + related",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct BundleStorage {
+    pub bundle: Option<u64>,
+    pub related: Option<u64>,
 }
 
 pub struct App {
@@ -398,6 +430,11 @@ pub struct App {
     pub app_rows: Vec<(usize, Option<u64>)>,
     pub app_rows_dirty: bool,
     pub app_sort: (inventory::SortBy, bool),
+    pub app_storage: AppStorage,
+    pub app_footprints: Option<HashMap<PathBuf, BundleStorage>>,
+    app_footprint_job: Option<Job<HashMap<PathBuf, BundleStorage>>>,
+    pub app_measured_summary: (usize, u64),
+    pub running_apps: HashSet<PathBuf>,
     pub app_size_job: Option<Job<inventory::BundleMeasurements>>,
     pub app_sizes: inventory::BundleMeasurements,
     pub projection: Projection,
@@ -434,10 +471,13 @@ pub struct App {
     history_loaded: bool,
     history_job: Option<Job<LocalHistory>>,
     pub snapshot_number: usize,
+    pub(crate) previous_measurement: Option<(i64, u64)>,
     pub snapshot_job: Option<Job<Snapshot>>,
     pub comparison_job: Option<Job<Changes>>,
     pub comparison: Option<Changes>,
     pub cleanup_page: usize,
+    pub(crate) explore_destination: View,
+    pub(crate) cleanup_destination: View,
     pub stale: bool,
     pub status: String,
     pub scan_error: Option<String>,
@@ -453,6 +493,7 @@ pub struct App {
     pub(crate) scan_access: crate::access::State,
     pub scope_add: String,
     pub show_preferences: bool,
+    pub preferences_category: usize,
     #[cfg(target_os = "macos")]
     pub menu_bar: crate::menu_bar::Monitor,
     pub show_coverage: bool,
@@ -535,6 +576,11 @@ impl App {
             app_rows: Vec::new(),
             app_rows_dirty: true,
             app_sort: (inventory::SortBy::Size, true),
+            app_storage: Default::default(),
+            app_footprints: None,
+            app_footprint_job: None,
+            app_measured_summary: (0, 0),
+            running_apps: HashSet::new(),
             app_size_job: None,
             app_sizes: inventory::BundleMeasurements::default(),
             projection: Projection::default(),
@@ -577,10 +623,13 @@ impl App {
             history_loaded: false,
             history_job: None,
             snapshot_number: 0,
+            previous_measurement: None,
             snapshot_job: None,
             comparison_job: None,
             comparison: None,
             cleanup_page: 0,
+            explore_destination: View::Explore,
+            cleanup_destination: View::Cleanup,
             stale: false,
             status: String::new(),
             scan_error: None,
@@ -596,6 +645,7 @@ impl App {
             scan_access: crate::access::State::new(ctx, restore_scan),
             scope_add: String::new(),
             show_preferences: false,
+            preferences_category: if cfg!(target_os = "macos") { 0 } else { 2 },
             #[cfg(target_os = "macos")]
             menu_bar: Default::default(),
             show_coverage: false,
@@ -855,6 +905,7 @@ impl App {
         self.close_finder_review();
         self.close_preview();
         self.clear_visible_selection();
+        self.files.parked = None;
         self.stale = self.scan.is_some();
         self.dup_job = None;
         self.duplicates_view.reset();
@@ -867,12 +918,32 @@ impl App {
 
     pub fn change_view(&mut self, view: View, ctx: &Context) {
         if self.view != view && !(self.view.shows_files() && view.shows_files()) {
+            if self.view.shows_files() && self.rows_current() && !self.selected.is_empty() {
+                self.files.parked = self
+                    .files
+                    .requested
+                    .clone()
+                    .map(|filter| (filter, self.selected.clone()));
+            }
             self.clear_visible_selection();
             if self.files.job.take().is_some() {
                 self.files.requested = None;
             }
         }
+        match view.section() {
+            View::Explore => self.explore_destination = view,
+            View::Cleanup => self.cleanup_destination = view,
+            _ => (),
+        }
         self.view = view;
+        if view.shows_files()
+            && let Some((filter, checks)) = self.files.parked.take()
+            && self.row_filter().as_ref() == Some(&filter)
+            && self.results_current()
+        {
+            self.selected = checks;
+            self.selection_totals = None;
+        }
         if view == View::Applications && self.inventory.is_none() {
             self.load_inventory(ctx);
         }
@@ -886,6 +957,7 @@ impl App {
             category: self.category,
             search: self.search.clone(),
             cleanup_page: self.cleanup_page,
+            file_filter: self.files.filter.clone(),
         }
     }
 
@@ -946,6 +1018,7 @@ impl App {
             self.category = place.category;
             self.search = place.search;
             self.cleanup_page = place.cleanup_page;
+            self.files.filter = place.file_filter;
             self.selection_anchor = None;
             self.reveal_row = place.focus;
             self.navigation.replayed = true;
@@ -1045,6 +1118,49 @@ impl App {
             ctx,
             "Laying out storage map",
             move |cancel, _| directory_map(&index, folder, rings, cancel),
+        ));
+    }
+
+    pub(crate) fn application_footprints(&mut self, ctx: &Context) {
+        if self.app_footprints.is_some()
+            || self.app_footprint_job.is_some()
+            || !self.results_current()
+        {
+            return;
+        }
+        let (Some(scan), Some(apps)) = (&self.scan, &self.inventory) else {
+            return;
+        };
+        let index = scan.index.clone();
+        let apps = apps.clone();
+        self.app_footprint_job = Some(Job::spawn(
+            ctx,
+            "Matching measured application data",
+            move |cancel, _| {
+                let footprints = inventory::footprints_checked(&index, &apps, cancel)?;
+                let mut sizes: HashMap<_, _> = footprints
+                    .into_iter()
+                    .map(|f| {
+                        (
+                            f.bundle,
+                            BundleStorage {
+                                bundle: f.bundle_bytes,
+                                related: Some(f.related_bytes),
+                            },
+                        )
+                    })
+                    .collect();
+                for path in apps.iter().filter_map(|app| app.location.as_ref()) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled".into());
+                    }
+                    sizes.entry(path.clone()).or_insert_with(|| BundleStorage {
+                        bundle: inventory::indexed_bundle_size(&index, path),
+                        related: None,
+                    });
+                }
+                Ok(sizes)
+            },
         ));
     }
 
@@ -1285,6 +1401,8 @@ impl App {
         self.folder = if n.folder { Some(id) } else { n.parent };
         self.focus = Some(id);
         self.reveal_row = (!n.folder).then_some(id);
+        self.files.parked = None;
+        self.explore_destination = View::Explore;
         self.view = View::Explore;
     }
 
@@ -1534,6 +1652,7 @@ impl App {
             }
             let previous = report.groups[group].files[0].id;
             report.set_keeper(group, id);
+            self.duplicates_view.update_estimate(report);
             let retained = Arc::make_mut(&mut self.duplicate_scope.retained);
             if let Ok(position) = retained.binary_search(&previous) {
                 retained.remove(position);
@@ -2076,6 +2195,7 @@ impl App {
     }
 
     pub fn remove_from_basket(&mut self, path: &std::path::Path) {
+        self.cleanup_review.selection_summary = None;
         self.cleanup_review.checked.remove(path);
         self.cleanup_review.dirty |= self.cleanup_review.basket.remove(path);
     }
@@ -2083,6 +2203,7 @@ impl App {
     pub fn empty_basket(&mut self) {
         self.cancel_cleanup_validation();
         self.cleanup_review.basket.clear();
+        self.cleanup_review.selection_summary = None;
         self.cleanup_review.checked.clear();
         self.cleanup_review.dirty = true;
     }
@@ -2218,14 +2339,18 @@ impl App {
     }
 
     fn pick_history_baseline(&mut self) {
-        self.snapshot_number = self
+        let current = self
             .scan
             .as_ref()
-            .and_then(|scan| {
-                let reference = Snapshot::measurement(scan, &[]);
-                open_gdu::growth::latest_baseline(&reference, &self.snapshots)
-            })
-            .unwrap_or(0);
+            .map(|scan| Snapshot::measurement(scan, &[]));
+        let earlier = current
+            .as_ref()
+            .and_then(|current| open_gdu::growth::latest_baseline(current, &self.snapshots));
+        self.snapshot_number = earlier.unwrap_or(0);
+        self.previous_measurement = earlier.and_then(|i| {
+            let saved = &self.snapshots[i];
+            (current.as_ref()?.same_scope(saved) == Some(true)).then_some((saved.time, saved.bytes))
+        });
     }
 
     pub fn compare(&mut self, ctx: &Context) {
@@ -2318,7 +2443,13 @@ impl App {
             job.cancel();
             return;
         }
-        if self.files.requested.is_some() {
+        if self.files.requested.as_ref().is_some_and(|previous| {
+            let mut reordered = previous.clone();
+            reordered.sort = filter.sort;
+            reordered.second = filter.second;
+            reordered.group = filter.group;
+            reordered != filter
+        }) {
             self.clear_selection();
             self.focus = self.reveal_row;
         }
@@ -2354,6 +2485,8 @@ impl App {
                         && !self.cleanup_review.dirty
                         && self.cleanup_review.basket.is_empty()
                     {
+                        self.cleanup_review.selection_summary = None;
+                        self.cleanup_review.sorted_basket = None;
                         self.cleanup_review.basket = basket;
                     }
                     self.snapshots = saved.snapshots;
@@ -2561,15 +2694,20 @@ impl App {
                     self.map_key = None;
                     self.directory_map = None;
                     self.directory_map_job = None;
+                    self.app_footprints = None;
+                    self.app_footprint_job = None;
                     self.app_rows_dirty = true;
                     self.selection_merge = None;
                     self.selection_summary = None;
                     self.selection_totals = Some(selection::Totals::default());
                     self.dup = None;
                     self.duplicate_scope = DuplicateScope::default();
+                    self.files.parked = None;
+                    self.files.filter.expanded = Default::default();
                     self.files.filter.duplicates_only = false;
                     self.observed_categories = Arc::default();
                     self.comparison = None;
+                    self.pick_history_baseline();
                     if self.intelligence.monitoring() {
                         let scan = self.scan.as_deref().expect("completed scan");
                         let current = Snapshot::measurement(scan, &[]);
@@ -2648,6 +2786,17 @@ impl App {
             match result {
                 Ok(apps) => {
                     self.app_sizes = inventory::BundleMeasurements::default();
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.running_apps = objc2_app_kit::NSWorkspace::sharedWorkspace()
+                            .runningApplications()
+                            .iter()
+                            .filter_map(|app| app.bundleURL()?.path())
+                            .map(|p| PathBuf::from(p.to_string()))
+                            .collect();
+                    }
+                    self.app_footprints = None;
+                    self.app_footprint_job = None;
                     self.inventory = Some(apps);
                     self.app_selected = None;
                     self.app_checked.clear();
@@ -2658,6 +2807,17 @@ impl App {
                     self.status = e;
                 }
             }
+        }
+        if let Some(result) = self.app_footprint_job.as_mut().and_then(Job::poll) {
+            self.app_footprint_job = None;
+            match result {
+                Ok(rows) => self.app_footprints = Some(rows),
+                Err(error) => {
+                    self.app_footprints = Some(HashMap::new());
+                    self.status = error;
+                }
+            }
+            self.app_rows_dirty = true;
         }
         if let Some(result) = self.app_size_job.as_mut().and_then(Job::poll) {
             self.app_size_job = None;
@@ -2702,6 +2862,7 @@ impl App {
             self.cleanup_review.staging = None;
             match result {
                 Ok(mut staged) if !cancelled && (self.results_current() || self.scan.is_none()) => {
+                    self.cleanup_review.selection_summary = None;
                     for target in staged.entries {
                         self.cleanup_review.checked.remove(&target.path);
                         if !self.cleanup_review.basket.insert(target) {
@@ -2752,6 +2913,7 @@ impl App {
                 Ok(kind) => {
                     if kind == history::StoredData::Basket {
                         self.cleanup_review.basket.clear();
+                        self.cleanup_review.selection_summary = None;
                         self.cleanup_review.checked.clear();
                         self.cleanup_review.dirty = false;
                     } else if kind == history::StoredData::Journal {
@@ -2928,18 +3090,68 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.setup_pending || self.first_scan {
-            return;
-        }
         if self.finder_review.is_some()
             || self.finder_review_job.is_some()
             || self.finder_approval_job.is_some()
+            || self.privacy_confirmation.is_some()
+            || egui::Popup::is_any_open(ctx)
         {
             return;
         }
-        if self.preview.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.close_preview();
+        #[cfg(target_os = "macos")]
+        if self.assistant.reviewing() {
+            return;
+        }
+        let active = [
+            ("Preferences", self.show_preferences),
+            ("Scan history", self.show_snapshot),
+            ("Choose scan locations", self.show_scope),
+            ("Scan coverage", self.show_coverage),
+            ("Selection", self.show_selection),
+            ("Removal results", self.show_finder_outcomes),
+            ("File inspector", self.preview.is_some()),
+            #[cfg(target_os = "macos")]
+            ("Scan access", self.scan_access.show),
+            #[cfg(target_os = "macos")]
+            ("Security access", self.security.show_access),
+        ];
+        let floating = ctx.memory(|m| {
+            m.layer_ids()
+                .filter(|id| id.order == egui::Order::Middle && m.areas().is_visible(id))
+                .last()
+                .map(|l| l.id)
+        });
+        #[cfg(target_os = "macos")]
+        if floating == Some(egui::Id::unique("assistant-float")) && self.assistant.expanded() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.assistant.toggle(ctx);
+            }
+            return;
+        }
+        if active.iter().any(|(_, open)| *open) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                && let Some((title, _)) = active
+                    .iter()
+                    .find(|(t, open)| *open && Some(egui::Id::unique(t)) == floating)
+            {
+                match *title {
+                    "File inspector" => self.close_preview(),
+                    "Preferences" => self.show_preferences = false,
+                    "Scan history" => self.show_snapshot = false,
+                    "Choose scan locations" => self.show_scope = false,
+                    "Scan coverage" => self.show_coverage = false,
+                    "Selection" => self.show_selection = false,
+                    "Removal results" => self.show_finder_outcomes = false,
+                    #[cfg(target_os = "macos")]
+                    "Scan access" => self.scan_access.dismiss(),
+                    #[cfg(target_os = "macos")]
+                    "Security access" => self.security.show_access = false,
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.setup_pending || self.first_scan {
             return;
         }
         for (i, key) in [
@@ -3195,7 +3407,7 @@ impl eframe::App for App {
             let mut settings = self.settings.menu_bar;
             settings.enabled &= self.settings_error.is_none();
             use crate::menu_bar::Action as MenuAction;
-            if let Some(action) = self.menu_bar.tick(ctx, settings) {
+            if let Some(action) = self.menu_bar.tick(ctx, settings, self.capacity.as_ref()) {
                 match action {
                     MenuAction::Quit => {
                         self.menu_bar.quitting = true;
@@ -3204,21 +3416,30 @@ impl eframe::App for App {
                     MenuAction::Hide => self.menu_bar.hide(ctx),
                     action => {
                         self.menu_bar.reveal(ctx);
-                        if action == MenuAction::Workspace {
+                        let destination = match action {
+                            MenuAction::Show => Some(View::Overview),
+                            MenuAction::Workspace => Some(View::Workspace),
+                            MenuAction::Rescue => Some(View::Rescue),
+                            MenuAction::Cleanup => Some(View::Cleanup),
+                            MenuAction::Security => Some(View::Cybersecurity),
+                            MenuAction::History => {
+                                self.show_snapshot = true;
+                                None
+                            }
+                            MenuAction::Preferences => {
+                                self.preferences_category = 0;
+                                self.show_preferences = true;
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(view) = destination {
                             let place = self.place();
-                            self.change_view(View::Workspace, ctx);
+                            self.change_view(view, ctx);
+                            if view == View::Cybersecurity {
+                                self.security.open_inbox(None);
+                            }
                             self.note_navigation(place);
-                        } else if action == MenuAction::Rescue {
-                            let place = self.place();
-                            self.change_view(View::Rescue, ctx);
-                            self.note_navigation(place);
-                        } else if action == MenuAction::Security {
-                            let place = self.place();
-                            self.change_view(View::Cybersecurity, ctx);
-                            self.security.open_inbox(None);
-                            self.note_navigation(place);
-                        } else if action == MenuAction::Preferences {
-                            self.show_preferences = true;
                         }
                     }
                 }
@@ -3629,8 +3850,19 @@ pub(crate) mod navigation_tests {
                 .can_remove_here()
         );
         app.change_removal_method(Method::Permanent);
-        assert!(app.finder_rescue && app.finder_approval_method == Method::Trash);
-        assert!(copy.exists());
+        assert_eq!(app.finder_approval_method, Method::Permanent);
+        app.approve_finder_review(&ctx, true);
+        assert!(app.finder_approval_job.is_none() && copy.exists() && manual.exists());
+        assert!(
+            app.finder_review
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .rescue_ids
+                .contains(&id)
+        );
+        app.change_removal_method(Method::Trash);
         app.approve_finder_review(&ctx, true);
         wait(&mut app, &ctx, 1120.0, |app| {
             !app.finder_outcomes.is_empty()
@@ -4026,6 +4258,7 @@ pub(crate) mod navigation_tests {
         assert!(app.row_filter().is_none());
         app.show_snapshot = false;
         app.show_preferences = true;
+        app.preferences_category = 2;
         for _ in 0..2 {
             frame(&mut app, &ctx, 840.0, None);
         }
@@ -4041,7 +4274,13 @@ pub(crate) mod navigation_tests {
         );
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Sequential scan for rotating drives"))));
         assert!(app.files.job.is_none());
-        app.show_preferences = false;
+        frame(
+            &mut app,
+            &ctx,
+            840.0,
+            Some(press(Key::Escape, Modifiers::NONE)),
+        );
+        assert!(!app.show_preferences);
         assert!(app.row_filter().unwrap().include_roots);
     }
 

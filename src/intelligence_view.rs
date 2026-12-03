@@ -225,17 +225,8 @@ impl Intelligence {
 }
 
 fn captured(snapshot: &Snapshot) -> String {
-    let capture = time::OffsetDateTime::from_unix_timestamp(snapshot.time)
-        .map(|t| {
-            format!(
-                "{} {:02}:{:02}:{:02} UTC",
-                t.date(),
-                t.hour(),
-                t.minute(),
-                t.second()
-            )
-        })
-        .unwrap_or_else(|_| "Unknown scan time".into());
+    let capture =
+        open_gdu::model::utc_second(snapshot.time).unwrap_or_else(|| "Unknown scan time".into());
     format!("{capture} · {}", size(snapshot.bytes))
 }
 
@@ -381,10 +372,10 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
                         }
                     });
                 let reference = later.map(|id| &app.snapshots[id]).or(measure.as_ref());
-                let available = reference.is_some_and(|end| app.snapshots[earlier].time < end.time);
+                let available = reference.is_some_and(|end| app.snapshots[earlier].time < end.time && app.snapshots[earlier].same_scope(end) == Some(true));
                 compare_requested = ui
                     .add_enabled(available && app.comparison_job.is_none(), egui::Button::new("Compare scans"))
-                    .on_disabled_hover_text("Choose an earlier start and a later scan.")
+                    .on_disabled_hover_text("Choose two different dates with matching locations, settings and volume identities.")
                     .clicked();
                 if let Some(job) = &app.comparison_job {
                     ui.spinner();
@@ -394,10 +385,19 @@ pub fn history(app: &mut App, ctx: &Context, scan: Option<&Scan>) {
             if let Some(reference) = later.map(|id| &app.snapshots[id]).or(measure.as_ref()) {
                 ui.label(label(format!("Scan scope · {}", reference.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")), SILVER, 11.0));
             }
+            if let Some(end) = later.map(|i| &app.snapshots[i]).or(measure.as_ref()) && end.time != app.snapshots[earlier].time {
+                if app.snapshots[earlier].same_scope(end) != Some(true) { ui.weak("These scans have different or unverified scope. Choose two comparable observations."); }
+                else { let days = (end.time - app.snapshots[earlier].time) as f64 / 86400.0; if days > 0. { ui.weak(format!("{days:.1} days between observations")); } }
+            }
             if !compare_requested && earlier == app.snapshot_number && later == app.intelligence.history_to
                 && let Some(changes) = &app.comparison {
                 let percent = changes.percent.map(|p| format!(" · {p:+.1}%")).unwrap_or_default();
                 ui.label(label(format!("Net scanned allocation · {}{percent}", signed_size(changes.allocation)), WHITE, 14.0).strong());
+                #[cfg(target_os = "macos")]
+                if changes.verified_scope && ui.small_button("Ask about this change…").clicked() {
+                    let question = format!("Between two comparable scans, the net change in allocated storage was {}{percent}. Explain what this measures and how I can investigate the change.",signed_size(changes.allocation));
+                    app.assistant.prefill(ctx,&question);
+                }
             }
             if earlier != app.snapshot_number || later != app.intelligence.history_to {
                 app.snapshot_number = earlier;

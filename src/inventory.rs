@@ -276,6 +276,15 @@ pub fn components(
 }
 
 pub fn footprints(index: &Index, apps: &[Application]) -> Vec<Footprint> {
+    footprints_checked(index, apps, &AtomicBool::new(false))
+        .expect("uncancelled footprint measurement")
+}
+
+pub fn footprints_checked(
+    index: &Index,
+    apps: &[Application],
+    cancel: &AtomicBool,
+) -> std::result::Result<Vec<Footprint>, String> {
     let mut identifiers = HashMap::new();
     for app in apps {
         *identifiers.entry(app.identifier.as_str()).or_insert(0usize) += 1;
@@ -284,7 +293,9 @@ pub fn footprints(index: &Index, apps: &[Application]) -> Vec<Footprint> {
     let home = dirs::home_dir();
     #[cfg(not(target_os = "macos"))]
     let home: Option<PathBuf> = None;
-    apps.iter()
+    let rows = apps
+        .iter()
+        .take_while(|_| !cancel.load(Ordering::Relaxed))
         .filter_map(|app| {
             let bundle = app.location.clone()?;
             let (items, coverage) = components(
@@ -315,7 +326,12 @@ pub fn footprints(index: &Index, apps: &[Application]) -> Vec<Footprint> {
                 coverage,
             })
         })
-        .collect()
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        Err("Cancelled".into())
+    } else {
+        Ok(rows)
+    }
 }
 
 #[cfg(target_os = "macos")]
