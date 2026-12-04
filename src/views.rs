@@ -3782,6 +3782,9 @@ fn suggestions(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
                 }
                 line(ui, display_path(index, id), MUTED, 11.)
                     .on_hover_text(index.path(id).display().to_string());
+                #[cfg(target_os = "macos")]
+                let title = open_gdu::operations::safety_classification(index, id).label();
+                #[cfg(not(target_os = "macos"))]
                 let title = if matched.confidence == "safe" {
                     "Rebuildable"
                 } else {
@@ -4168,10 +4171,20 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                     let (status, color) = match indexed {
                         None => ("Outside this scan", AMBER),
                         #[cfg(target_os = "macos")]
-                        Some(_) if open_gdu::operations::basket_protected_location(path) => {
-                            ("Protected location", AMBER)
+                        Some((index, id)) if index.get(id).folder && open_gdu::inventory::review::standalone_location(path, dirs::home_dir().as_deref()) => {
+                            ("Application · verified Trash review required", SILVER)
                         }
-                        Some(_) if platform::cloud_location(path) => ("Synced location", AMBER),
+                        #[cfg(target_os = "macos")]
+                        Some((index, id)) => {
+                            use open_gdu::operations::SafetyClass;
+                            let class = open_gdu::operations::safety_classification(index, id);
+                            let color = match class {
+                                SafetyClass::Regenerable | SafetyClass::UserManaged => SILVER,
+                                _ => AMBER,
+                            };
+                            (class.label(), color)
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         Some((index, id))
                             if index.get(id).folder
                                 && path
@@ -4180,13 +4193,17 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                         {
                             ("Application bundle", SILVER)
                         }
+                        #[cfg(not(target_os = "macos"))]
                         Some(_) if let Some(kind) = platform::selected_data_kind(path) => {
                             (kind, SILVER)
                         }
+                        #[cfg(not(target_os = "macos"))]
                         Some((index, id)) if index.get(id).a.notreg => {
                             ("Link or special entry · checked during review", SILVER)
                         }
+                        #[cfg(not(target_os = "macos"))]
                         Some((index, id)) if index.get(id).folder => ("Folder", SILVER),
+                        #[cfg(not(target_os = "macos"))]
                         Some(_) => ("File", SILVER),
                     };
                     ui.horizontal(|ui| {

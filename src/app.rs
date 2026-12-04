@@ -2045,7 +2045,7 @@ impl App {
                             .ok_or_else(|| anyhow::anyhow!("Duplicate evidence is unavailable"))?;
                         batch.revalidate_rescue(report)?;
                     }
-                    batch.revalidate_paths(&settings)?;
+                    batch.revalidate_finder_handoff(&settings, cancel)?;
                     FinderBatch::revalidate_duplicate_keepers(&keepers)?;
                     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Review cancelled");
                     Ok(())

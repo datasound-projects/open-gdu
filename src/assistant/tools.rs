@@ -580,16 +580,7 @@ pub fn can_read_path(scan: &Scan, id: Id, settings: &open_gdu::model::Settings) 
 }
 
 pub fn reviewable_file(scan: &Scan, id: Id, settings: &open_gdu::model::Settings) -> bool {
-    let n = scan.index.get(id);
-    !scan.no_delete
-        && !n.folder
-        && n.parent.is_some()
-        && !n.a.hlnkc
-        && !matches!(n.category, 0 | 1 | 10 | 12 | 18 | 24 | 26)
-        && !scan
-            .index
-            .ancestors(id)
-            .any(|a| scan.index.get(a).a.read_error)
+    open_gdu::operations::restriction(scan, id, settings).is_ok()
         && can_read_path(scan, id, settings)
 }
 

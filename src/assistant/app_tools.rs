@@ -802,20 +802,16 @@ fn retains_duplicate(retained: &[Id], id: Id, end: Id) -> bool {
 
 fn reviewable_directory(scan: &Scan, id: Id, settings: &Settings) -> bool {
     let node = scan.index.get(id);
-    !scan.no_delete
-        && node.parent.is_some()
-        && !matches!(node.category, 0 | 1 | 10 | 12 | 18 | 24 | 26)
+    open_gdu::operations::suggestion_restriction(scan, id, settings).is_ok()
         && tools::can_read_path(scan, id, settings)
         && node.cleanup.is_some_and(|id| {
-            matches!(
-                scan.index.matches[id as usize].category.as_str(),
-                "build-artifact" | "package-cache" | "app-cache"
-            )
+            let rule = &scan.index.matches[id as usize];
+            rule.confidence == "safe"
+                && matches!(
+                    rule.category.as_str(),
+                    "build-artifact" | "package-cache" | "app-cache"
+                )
         })
-        && !scan
-            .index
-            .ancestors(id)
-            .any(|id| scan.index.get(id).a.read_error)
 }
 
 fn cleanup_plan(

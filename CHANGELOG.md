@@ -6,6 +6,8 @@
 - Explore now contains Suggestions and Verified Duplicates. Cleanup opens on the Cleanup Basket, with Space target and Past actions alongside it.
 - The AI Assistant connects to the app through a built-in MCP endpoint and offers question templates for storage, cleanup, AI models, development resources and security. Local tool approval and evidence review still apply.
 - The assistant keeps status and cancellation visible while waiting for browser sign-in, and redraws when the status changes.
+- Cleanup, Explore, Duplicates and assistant recommendations share deletion classifications. Reviews protect credentials, app data and shared dependencies, check active use and mounted images, and require the signed-bundle review for standalone applications.
+- The macOS installer validates an existing bundle’s identity, ownership, signature and running state before replacing it.
 
 ## 0.12.2
 

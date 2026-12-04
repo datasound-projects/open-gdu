@@ -19,7 +19,7 @@ mod basket;
 #[cfg(target_os = "macos")]
 mod local;
 #[cfg(target_os = "macos")]
-pub use basket::protected_location as basket_protected_location;
+pub use basket::SafetyClass;
 #[cfg(target_os = "macos")]
 pub use local::LocalRemoval;
 
@@ -155,26 +155,12 @@ impl FinderWitness {
 enum ReviewKind {
     Standard,
     Basket,
-    SelectedData,
     Application,
 }
 
-impl ReviewKind {
-    fn allows_path(self, path: &Path) -> bool {
-        #[cfg(target_os = "macos")]
-        if self == Self::Basket {
-            return !basket::protected_location(path);
-        }
-        !platform::protected(path)
-            || self == Self::Application
-            || (self == Self::SelectedData && platform::selected_data_kind(path).is_some())
-    }
-
-    fn allows_category(self, category: u16) -> bool {
-        matches!(self, Self::Application | Self::Basket)
-            || !matches!(category, 0 | 1 | 10 | 12 | 18 | 24 | 26)
-            || (self == Self::SelectedData && matches!(category, 10 | 12))
-    }
+#[cfg(target_os = "macos")]
+pub fn safety_classification(index: &Index, id: Id) -> SafetyClass {
+    basket::file_class(index, id, &index.path(id))
 }
 
 fn check_policy(path: &Path, root: &Path, settings: &Settings, kind: ReviewKind) -> Result<()> {
@@ -182,16 +168,21 @@ fn check_policy(path: &Path, root: &Path, settings: &Settings, kind: ReviewKind)
         (path != root || kind == ReviewKind::Basket) && platform::beneath(path, root),
         "Target is outside the scanned root"
     );
+    #[cfg(target_os = "macos")]
+    if let Some(class) = basket::path_class(path, kind == ReviewKind::Application) {
+        class.check()?;
+    }
+    #[cfg(not(target_os = "macos"))]
     ensure!(
-        kind.allows_path(path) && (kind == ReviewKind::Basket || !platform::cloud_location(path)),
-        "Protected system, application, backup, cloud, or dependency location"
+        !platform::protected(path) && !platform::cloud_location(path),
+        "Protected location"
     );
     ensure!(
         !settings
             .protected
             .iter()
             .chain(&settings.exclusions)
-            .chain(managed_workspace_roots(settings).filter(|_| kind != ReviewKind::Basket))
+            .chain(managed_workspace_roots(settings))
             .any(|p| platform::protection_contains(p, path)),
         "Target is in an excluded or protected location"
     );
@@ -203,6 +194,11 @@ pub fn restriction(scan: &Scan, id: Id, settings: &Settings) -> Result<()> {
         !scan.index.get(id).folder,
         "Folder contents require a separate removal review."
     );
+    suggestion_restriction(scan, id, settings)
+}
+
+/// A candidate check. Folder contents, active use and identity still require a review.
+pub fn suggestion_restriction(scan: &Scan, id: Id, settings: &Settings) -> Result<()> {
     indexed_restriction(scan, id, settings, ReviewKind::Standard)
 }
 
@@ -225,10 +221,6 @@ fn indexed_restriction(scan: &Scan, id: Id, settings: &Settings, kind: ReviewKin
         "Hard-linked files are protected"
     );
     ensure!(
-        kind.allows_category(n.category),
-        "Application, system, dependency, environment, or backup item"
-    );
-    ensure!(
         !scan
             .index
             .ancestors(id)
@@ -238,7 +230,17 @@ fn indexed_restriction(scan: &Scan, id: Id, settings: &Settings, kind: ReviewKin
     let path = scan.index.path(id);
     let root = scan.index.path(scan.index.root(id));
     check_policy(&path, &root, &scan.settings, kind)?;
-    check_policy(&path, &root, settings, kind)
+    check_policy(&path, &root, settings, kind)?;
+    if kind != ReviewKind::Application {
+        #[cfg(target_os = "macos")]
+        basket::file_class(&scan.index, id, &path).check()?;
+        #[cfg(not(target_os = "macos"))]
+        ensure!(
+            !matches!(n.category, 0 | 1 | 10 | 12 | 18 | 24 | 25 | 26),
+            "Application, system, dependency, environment, or backup item"
+        );
+    }
+    Ok(())
 }
 
 /// A reviewed item for a Finder handoff. The plan has no filesystem mutation capability.
@@ -254,6 +256,8 @@ pub struct FinderReview {
     subtree: Option<blake3::Hash>,
     scan_root: PathBuf,
     kind: ReviewKind,
+    #[cfg(target_os = "macos")]
+    contains_disk_image: bool,
     #[cfg(target_os = "macos")]
     application: Option<crate::inventory::review::VerifiedBundle>,
 }
@@ -281,12 +285,7 @@ impl FinderReview {
         retained: Option<Id>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        let kind = if platform::selected_data_kind(&scan.index.path(id)).is_some() {
-            ReviewKind::SelectedData
-        } else {
-            ReviewKind::Standard
-        };
-        Self::prepare_scoped(scan, id, settings, retained, kind, cancel)
+        Self::prepare_scoped(scan, id, settings, retained, ReviewKind::Standard, cancel)
     }
 
     fn prepare_scoped(
@@ -309,13 +308,11 @@ impl FinderReview {
             "This selection contains a retained duplicate copy"
         );
         if node.folder {
-            check_folder_policy(&path, settings, kind)?;
-            check_folder_policy(&path, &scan.settings, kind)?;
+            check_folder_policy(&path, settings)?;
+            check_folder_policy(&path, &scan.settings)?;
         }
         #[cfg(target_os = "macos")]
-        if kind == ReviewKind::Basket {
-            basket::check_active_locations(&path)?;
-        }
+        basket::check_active_locations(&path)?;
         let fingerprint = finder_fingerprint(&path, node.folder)?;
         #[cfg(target_os = "macos")]
         let cutoff = {
@@ -358,8 +355,8 @@ impl FinderReview {
             );
         }
         #[cfg(target_os = "macos")]
-        let (subtree, shared) = if node.folder {
-            let (digest, shared) = verify_folder(
+        let (subtree, shared, contains_disk_image) = if node.folder {
+            let (digest, shared, disk_image) = verify_folder(
                 index,
                 id,
                 kind,
@@ -372,12 +369,10 @@ impl FinderReview {
                 },
                 cancel,
             )?;
-            (Some(digest), shared)
+            (Some(digest), shared, disk_image)
         } else {
             let (file, live) = platform::open_removal_entry(&path)?;
-            if kind == ReviewKind::Basket {
-                basket::check_flags(&live)?;
-            }
+            basket::check_flags(&live)?;
             ensure!(
                 live.is_symlink() == node.a.notreg,
                 "The selected file type has changed"
@@ -391,6 +386,7 @@ impl FinderReview {
                 live.is_file()
                     && (fingerprint.links > 1
                         || platform::clone_references(&file).is_some_and(|count| count > 1)),
+                basket::disk_image(&path),
             )
         };
         #[cfg(not(target_os = "macos"))]
@@ -407,20 +403,23 @@ impl FinderReview {
             scan_root,
             kind,
             #[cfg(target_os = "macos")]
+            contains_disk_image,
+            #[cfg(target_os = "macos")]
             application: None,
         })
     }
 
     pub fn revalidate(&self, settings: &Settings) -> Result<()> {
         self.revalidate_saved_policy(settings)?;
+        let parent = self.path.parent().context("Missing parent folder")?;
+        #[cfg(target_os = "macos")]
+        platform::check_finder_permissions(&self.path, parent)?;
         ensure!(
             finder_fingerprint(&self.path, self.folder)? == self.fingerprint,
             "The item changed during review. Rescan before continuing."
         );
         ensure!(
-            finder_fingerprint(self.path.parent().context("Missing parent folder")?, true)?
-                .identity
-                == self.parent,
+            finder_fingerprint(parent, true)?.identity == self.parent,
             "The parent folder moved or changed identity"
         );
         Ok(())
@@ -429,11 +428,9 @@ impl FinderReview {
     fn revalidate_saved_policy(&self, settings: &Settings) -> Result<()> {
         check_policy(&self.path, &self.scan_root, settings, self.kind)?;
         #[cfg(target_os = "macos")]
-        if self.kind == ReviewKind::Basket {
-            basket::check_active_locations(&self.path)?;
-        }
+        basket::check_active_locations(&self.path)?;
         if self.folder {
-            check_folder_policy(&self.path, settings, self.kind)?;
+            check_folder_policy(&self.path, settings)?;
         }
         Ok(())
     }
@@ -503,13 +500,14 @@ fn verify_folder(
     kind: ReviewKind,
     mut check: FolderCheck<'_>,
     cancel: &AtomicBool,
-) -> Result<(blake3::Hash, bool)> {
+) -> Result<(blake3::Hash, bool, bool)> {
     use std::os::unix::fs::MetadataExt;
     let mut digest = blake3::Hasher::new();
     let mut shared = false;
+    let mut disk_image = false;
     let root_path = index.path(root);
     let explicit = kind == ReviewKind::Basket;
-    let cargo = !explicit && cargo_output(index, root, &root_path);
+    let cargo = cargo_output(index, root, &root_path);
     let mut links = std::collections::HashMap::new();
     if cargo {
         let live_root = check
@@ -536,6 +534,7 @@ fn verify_folder(
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let node = index.get(id);
         let path = index.path(id);
+        disk_image |= basket::disk_image(&path);
         if id != root {
             ensure!(
                 !node.a.read_error,
@@ -552,22 +551,29 @@ fn verify_folder(
                 "This folder contains a protected hard-linked file: {}",
                 path.display()
             );
-            let allowed = match kind {
-                ReviewKind::Application => {
-                    crate::inventory::review::content_allowed(&path, &root_path)
+            if kind == ReviewKind::Application || (cargo && cargo_bundle_member(&path, &root_path))
+            {
+                ensure!(
+                    kind != ReviewKind::Application
+                        || crate::inventory::review::content_allowed(&path, &root_path),
+                    "This bundle contains a protected item: {}",
+                    path.display()
+                );
+                if let Some(class) = basket::path_class(&path, true) {
+                    class
+                        .check()
+                        .with_context(|| format!("Protected bundle entry {}", path.display()))?;
                 }
-                _ => {
-                    (kind.allows_category(node.category) && kind.allows_path(&path))
-                        || (cargo
-                            && !matches!(node.category, 1 | 10 | 12 | 18 | 24 | 26)
-                            && cargo_bundle_member(&path, &root_path))
-                }
-            };
-            ensure!(
-                allowed && (explicit || !platform::cloud_location(&path)),
-                "This folder contains a protected item: {}. Review its other contents separately.",
-                path.display()
-            );
+            } else {
+                basket::file_class(index, id, &path)
+                    .check()
+                    .with_context(|| {
+                        format!(
+                            "This folder contains a protected or unverified item: {}",
+                            path.display()
+                        )
+                    })?;
+            }
         }
         let relocated;
         let live = if let Some((source, destination)) = check.relocation {
@@ -582,9 +588,7 @@ fn verify_folder(
             "The file type differs from the scan: {}",
             path.display()
         );
-        if explicit {
-            basket::check_flags(&meta)?;
-        }
+        basket::check_flags(&meta)?;
         platform::check_mutable_flags(&meta)?;
         let current = platform::live_fingerprint(&meta);
         let fp = match check
@@ -679,7 +683,7 @@ fn verify_folder(
             index.path(*id).display()
         );
     }
-    Ok((digest.finalize(), shared))
+    Ok((digest.finalize(), shared, disk_image))
 }
 
 pub const FINDER_BATCH_LIMIT: usize = 256;
@@ -726,14 +730,16 @@ impl FinderBatch {
             .index
             .find_alias(path)
             .context("Scan the folder containing this application before preparing removal")?;
-        Self::prepare_scanned_application(
+        let batch = Self::prepare_scanned_application(
             scan,
             id,
             Some(&app.identifier),
             settings,
             retained,
             cancel,
-        )
+        )?;
+        batch.check_active(cancel)?;
+        Ok(batch)
     }
 
     #[cfg(target_os = "macos")]
@@ -833,9 +839,10 @@ impl FinderBatch {
                 method == Method::Trash,
                 "Application bundles are reviewed for Trash"
             );
-            return Self::prepare_scanned_application(
-                scan, anchor, None, settings, retained, cancel,
-            );
+            let batch =
+                Self::prepare_scanned_application(scan, anchor, None, settings, retained, cancel)?;
+            batch.check_active(cancel)?;
+            return Ok(batch);
         }
         let position = ids.partition_point(|&id| id <= anchor);
         let anchor = ids[..position]
@@ -870,6 +877,8 @@ impl FinderBatch {
             !batch.items.is_empty(),
             "No selected items belong to this folder group"
         );
+        #[cfg(target_os = "macos")]
+        batch.check_active(cancel)?;
         Ok(batch)
     }
 
@@ -916,8 +925,29 @@ impl FinderBatch {
             let kind = ReviewKind::Basket;
             #[cfg(not(target_os = "macos"))]
             let kind = ReviewKind::Standard;
-            let item = FinderReview::prepare_scoped(scan, id, settings, keeper, kind, cancel)
-                .with_context(|| format!("Reviewing {}", path.display()))?;
+            let prepare_item = || -> Result<FinderReview> {
+                #[cfg(target_os = "macos")]
+                if scan.index.get(id).folder
+                    && crate::inventory::review::standalone_location(
+                        &path,
+                        dirs::home_dir().as_deref(),
+                    )
+                {
+                    ensure!(
+                        method == Method::Trash,
+                        "Application bundles are reviewed for Trash"
+                    );
+                    let mut reviewed = Self::prepare_scanned_application(
+                        scan, id, None, settings, retained, cancel,
+                    )?;
+                    return reviewed
+                        .items
+                        .pop()
+                        .context("Application review did not return a bundle");
+                }
+                FinderReview::prepare_scoped(scan, id, settings, keeper, kind, cancel)
+            };
+            let item = prepare_item().with_context(|| format!("Reviewing {}", path.display()))?;
             ensure!(
                 bookmark.matches_review(&item),
                 "A queued file changed. Inspect {} and add it again if appropriate.",
@@ -976,6 +1006,10 @@ impl FinderBatch {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        let active = (!indexed.is_empty())
+            .then(|| basket::ActiveFiles::capture(cancel))
+            .transpose()?;
         let mut accepted: Option<Self> = None;
         while let Some((id, entry)) = indexed.pop_first() {
             ensure!(!cancel.load(Ordering::Relaxed), "Review cancelled");
@@ -998,6 +1032,10 @@ impl FinderBatch {
                 let batch = Self::prepare_basket(scan, &group, settings, retained, method, cancel)?;
                 for item in &batch.items {
                     item.revalidate_saved_policy(&saved)?;
+                    #[cfg(target_os = "macos")]
+                    if let Some(active) = &active {
+                        active.check(&item.path, &item.fingerprint)?;
+                    }
                 }
                 Ok(batch)
             })();
@@ -1035,6 +1073,15 @@ impl FinderBatch {
         })?;
         batch.skipped = skipped;
         Ok(batch)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_active(&self, cancel: &AtomicBool) -> Result<()> {
+        let active = basket::ActiveFiles::capture(cancel)?;
+        for item in &self.items {
+            active.check(&item.path, &item.fingerprint)?;
+        }
+        Ok(())
     }
 
     pub fn finder_compatible(&self) -> bool {
@@ -1203,6 +1250,18 @@ impl FinderBatch {
         Ok(())
     }
 
+    pub fn revalidate_finder_handoff(
+        &self,
+        settings: &Settings,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        self.check_active(cancel)?;
+        #[cfg(not(target_os = "macos"))]
+        ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+        self.revalidate_paths(settings)
+    }
+
     pub fn original_path_absent(item: &FinderReview) -> Result<bool> {
         item.witness().observe(&item.path)
     }
@@ -1224,13 +1283,13 @@ fn managed_workspace_roots(settings: &Settings) -> impl Iterator<Item = &PathBuf
         .map(|rule| &rule.root)
 }
 
-fn check_folder_policy(path: &Path, settings: &Settings, kind: ReviewKind) -> Result<()> {
+fn check_folder_policy(path: &Path, settings: &Settings) -> Result<()> {
     ensure!(
         !settings
             .exclusions
             .iter()
             .chain(&settings.protected)
-            .chain(managed_workspace_roots(settings).filter(|_| kind != ReviewKind::Basket))
+            .chain(managed_workspace_roots(settings))
             .any(|other| {
                 platform::protection_contains(path, other)
                     || platform::canonical(other)

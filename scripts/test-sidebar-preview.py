@@ -44,11 +44,11 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
         disk = home / ".colima" / "_lima" / "colima-team" / "diffdisk"
         disk.parent.mkdir(parents=True)
         disk.write_bytes(b"synthetic disk" * 250000)
-        for folder in (home / ".codex" / "sessions", home / "Copies"):
+        for folder in (home / ".codex" / "sessions", home / "Downloads", home / "Copies"):
             folder.mkdir(parents=True)
             copy = folder / "test-export.txt"
             copy.write_bytes(b"fixture data" * 2048)
-            # The later copy is the default keeper. The older copy is inside the selected resource.
+            # The later copy is the keeper. The app's session copy stays protected.
             modified = 1700000000 + (3600 if folder.name == "Copies" else 0)
             os.utime(copy, (modified, modified))
         # A local finding lets the filter test run without collecting host telemetry.
@@ -216,11 +216,10 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 until("Inspect")
                 click("Select all")
                 capture("basket", until("2 of 2 selected ·", prefix=True))
-                assert any(w["name"] == "1 covered by another selection" for w in frame["widgets"])
                 for action in ("Move to Trash", "Delete permanently"):
                     click(action + "…")
                     until(action)
-                    assert any(w["name"] == "1 nested selection included with its parent."
+                    assert any(w["name"] == "1 selected paths will stay in place"
                                for w in frame["widgets"]), [w["name"] for w in frame["widgets"]]
                     if action == "Delete permanently":
                         assert next(w for w in frame["widgets"] if w["name"] == action)["disabled"]
@@ -230,7 +229,8 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                     until("Remove from basket", absent=action)
                 click("Remove from basket")
                 until("Your Cleanup Basket is empty")
-                assert all((folder / "test-export.txt").is_file() for folder in (home / ".codex" / "sessions", home / "Copies"))
+                assert all((folder / "test-export.txt").is_file() for folder in
+                           (home / ".codex" / "sessions", home / "Downloads", home / "Copies"))
                 click("Overview")
                 with request("/size", {"width": 1272, "height": 977}) as response:
                     assert response.status == 204

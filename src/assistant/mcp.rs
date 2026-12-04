@@ -140,7 +140,15 @@ fn local_protocol_lists_tools_and_only_proposes_approved_capabilities() {
         propose(&call("get_scan_status")).unwrap(),
         Tool::Status
     ));
-    assert!(propose(&call("delete_files")).is_err());
+    for capability in [
+        "delete_files",
+        "remove_application",
+        "apply_cleanup",
+        "execute_shell",
+        "terminate_process",
+    ] {
+        assert!(propose(&call(capability)).is_err(), "{capability}");
+    }
     assert!(propose(&json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_scan_status","arguments":{"path":"/"}}})).is_err());
     assert!(
         list_tools()["tools"]

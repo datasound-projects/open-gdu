@@ -43,6 +43,6 @@ Keep Terminal open and stay online during the first build. The installer sets up
 
 To verify a download manually, place the release’s `SHA256SUMS` beside `Open-GDU.zip` and run `shasum -a 256 -c SHA256SUMS` in that folder. It should report `Open-GDU.zip: OK`.
 
-To clean up, open your last scan or scan a location. Add items to **Cleanup → Cleanup Basket** and select the ones you want to remove. **Move to Trash…** and **Delete permanently…** each open a review. Permanent deletion requires typing `DELETE`. The same actions work for ordinary files of any type, folders and third-party apps on writable local APFS or Mac OS Extended volumes. Quit an app before selecting its bundle. Removing a shortcut removes the link itself. The review explains skipped items, including macOS components and paths you protected in Preferences.
+To clean up, open your last scan or scan a location. Add items to **Cleanup → Cleanup Basket** and select the ones you want to review. **Move to Trash…** is the default. Permanent deletion requires typing `DELETE`. Eligible files and folders can be reviewed on writable local APFS or Mac OS Extended volumes. Standalone third-party apps require a verified Trash review. The review explains skipped items, including protected data, open files and unverified dependencies. [Removal safeguards](docs/INSPECTION.md#removal-review)
 
 [Contributing and local packaging](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
