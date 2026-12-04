@@ -4383,7 +4383,8 @@ pub(crate) mod navigation_tests {
 
     #[track_caller]
     pub(crate) fn wait(app: &mut App, ctx: &Context, width: f32, ready: impl Fn(&App) -> bool) {
-        for _ in 0..300 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
             frame(app, ctx, width, None);
             if ready(app) {
                 return;

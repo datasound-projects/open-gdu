@@ -340,12 +340,15 @@ impl ActiveFiles {
     /// are checked without elevating privileges or reading process arguments.
     pub(super) fn capture(cancel: &AtomicBool) -> Result<Self> {
         let account = unsafe { libc::geteuid() }.to_string();
-        let output = crate::security::macos::run(
+        // The account-wide snapshot can outlast the small read-only security probes
+        // during heavy filesystem activity. Incomplete results still block removal.
+        let output = crate::security::macos::run_with_timeout(
             "/usr/sbin/lsof",
             &["-nP", "-a", "-u", &account, "-F0pDin"],
             cancel,
+            std::time::Duration::from_secs(12),
         )
-        .context("Could not check whether these paths are open")?;
+        .context("Could not check whether these paths are open. Close files or disk-intensive apps, then validate again")?;
         ensure!(
             output.status.success() && output.stderr.is_empty(),
             "macOS did not provide a complete open-file check"

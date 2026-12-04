@@ -80,6 +80,15 @@ fn drain(src: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
 // All callers provide fixed system binaries and arguments. No shell, inherited
 // configuration, command lines, DNS lookups, or network payloads are needed.
 pub(crate) fn run(program: &'static str, args: &[&str], cancel: &AtomicBool) -> Result<Output> {
+    run_with_timeout(program, args, cancel, MAX_TOOL_TIME)
+}
+
+pub(crate) fn run_with_timeout(
+    program: &'static str,
+    args: &[&str],
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Output> {
     checkpoint(cancel)?;
     let mut child = Command::new(program)
         .args(args)
@@ -96,7 +105,7 @@ pub(crate) fn run(program: &'static str, args: &[&str], cancel: &AtomicBool) -> 
         let mut stderr = child.stderr.take().context("Missing error pipe")?;
         nonblocking(&stdout)?;
         nonblocking(&stderr)?;
-        let deadline = Instant::now() + MAX_TOOL_TIME;
+        let deadline = Instant::now() + timeout;
         let mut output = Vec::new();
         let mut errors = Vec::new();
         loop {

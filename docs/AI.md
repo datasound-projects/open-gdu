@@ -1,6 +1,6 @@
 # AI Assistant on macOS
 
-Choose **Connect AI** during setup, in **Preferences → Permissions and AI connection**, or from **AI Assistant** in the upper-right corner. Complete browser sign-in and approve ChatGPT plan usage. The dot beside the assistant shows the connection status. Open the model menu to choose a model, set reasoning or refresh the list. **ChatGPT** manages accounts and usage. **Chats** lets you start or revisit a conversation.
+Choose **Connect AI** during setup, in **Preferences → AI assistant**, or from **AI Assistant** in the upper-right corner. Complete browser sign-in and approve ChatGPT plan usage. The dot beside the assistant shows the connection status. Open the model menu to choose a model, set reasoning or refresh the list. **ChatGPT** manages accounts and usage. **Chats** lets you start or revisit a conversation.
 
 The assistant reconnects to the last active account when you reopen the app. Open-GDU keeps each account’s credentials in the local macOS Keychain for up to 60 days from sign-in. OpenAI gives each refresh token 30 days from issuance or renewal. After that much inactivity, sign in again. **Disconnect** clears the remembered connection. Upgrading from a version that kept tokens in memory requires one browser sign-in. [OpenAI token lifetimes](https://developers.openai.com/siwc/token-sharing-open-source/token-reference)
 
