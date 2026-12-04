@@ -1,3 +1,7 @@
+## Open-GDU 0.11.3 source release
+
+Use the [macOS installation instructions](../README.md#run-on-macos) for a new installation or an upgrade. The source ZIP and its checksum are built from the tagged commit using UTC.
+
 ## Open-GDU 0.11.2 source release
 
 Download the checksummed source ZIP and follow the two commands in the [installation instructions](../README.md#run-on-macos). This release corrects shared security preferences, storage history and cleanup recovery. Existing profiles are preserved by the local installer.

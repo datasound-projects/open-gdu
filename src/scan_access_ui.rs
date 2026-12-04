@@ -6,7 +6,7 @@ use open_gdu::{
 };
 use std::{
     fs::File,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const LAST_ACCESS: &str = "scan-access.json";
@@ -218,10 +218,7 @@ impl State {
 }
 
 fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    open_gdu::model::now() as u64
 }
 
 fn pending_time() -> Option<Duration> {

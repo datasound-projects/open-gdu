@@ -29,7 +29,9 @@ jobs:
         run: |
           tag=""
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
-          bash scripts/release-source.sh "$RUNNER_TEMP/source" "$tag"
+          TZ=America/Los_Angeles bash scripts/release-source.sh "$RUNNER_TEMP/source" "$tag"
+          TZ=Asia/Tokyo bash scripts/release-source.sh "$RUNNER_TEMP/timezone-check" "$tag"
+          cmp "$RUNNER_TEMP/source/Open-GDU.zip" "$RUNNER_TEMP/timezone-check/Open-GDU.zip"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

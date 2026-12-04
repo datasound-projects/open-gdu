@@ -17,5 +17,5 @@ for required in "/releases/latest/download/Open-GDU.zip" 'bash ./open-gdu-*/inst
   fi
 done
 mkdir -- "$out"
-git archive --format=zip --prefix="open-gdu-$version/" --output="$out/Open-GDU.zip" "$commit"
+TZ=UTC git archive --format=zip --prefix="open-gdu-$version/" --output="$out/Open-GDU.zip" "$commit"
 (cd "$out" && shasum -a 256 Open-GDU.zip > SHA256SUMS)

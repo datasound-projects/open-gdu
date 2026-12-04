@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.3
+
+- Source ZIPs now use UTC archive timestamps, so building the release ZIP from the same commit in different time zones produces the same checksum.
+
 ## 0.11.2
 
 - Security settings and investigation history preserve independent edits across windows.

@@ -31,6 +31,8 @@ If you prefer Finder, [download the same ZIP](https://github.com/datasound-proje
 
 Keep Terminal open and stay online during the first build. The installer sets up Rust and Go as needed. If macOS asks for **Command Line Tools**, click **Install**, wait for it to finish, then run the installer again. When Terminal says **Installed**, open **open-gdu** in **Applications**. If your account can’t write to the system Applications folder, a new installation goes into your home Applications folder.
 
+To verify a download manually, place the release’s `SHA256SUMS` beside `Open-GDU.zip` and run `shasum -a 256 -c SHA256SUMS` in that folder. It should report `Open-GDU.zip: OK`.
+
 To clean up, open your last scan or scan a location. Add items to **Cleanup → Review basket** and select the ones you want to remove. **Move to Trash…** and **Delete permanently…** each open a review. Permanent deletion requires typing `DELETE`. The same actions work for ordinary files of any type, folders and third-party apps on writable local APFS or Mac OS Extended volumes. Quit an app before selecting its bundle. Removing a shortcut removes the link itself. The review explains skipped items, including macOS components and paths you protected in Preferences.
 
 [Contributing and local packaging](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
