@@ -100,11 +100,11 @@ def release_busy_image(image, original, disk, container, force):
         source = os.fsdecode(row.partition(b' on ')[0]).rsplit('@', 1)[-1].replace('/dev/rdisk', '/dev/disk', 1)
         if any(source == parent or source.startswith(parent + 's') for parent in (disk, container)):
             raise RuntimeError(f'Refusing to release a mounted fixture device: {source}.')
-    for node in sorted(devices):
-        info = disk_plist('diskutil', 'info', '-plist', node)
-        if (info.get('DeviceIdentifier') != Path(node).name or info.get('MountPoint') or info.get('Mounted')
-                or (node == disk and info.get('VirtualOrPhysical') != 'Virtual')):
-            raise RuntimeError(f'Refusing to release a mounted or unverified fixture device: {node}.')
+    # Querying an unmounted EFI partition can block Disk Arbitration during eject.
+    # The kernel table covers every partition above. Verify the backing device itself.
+    backing = disk_plist('diskutil', 'info', '-plist', disk)
+    if backing.get('DeviceIdentifier') != Path(disk).name or backing.get('VirtualOrPhysical') != 'Virtual':
+        raise RuntimeError(f'Refusing to release an unverified backing device: {disk}.')
     current = attached_devices(image, disk)
     if current != devices or any(part.get('mount-point') for part in current.values()):
         raise RuntimeError(f'Fixture mount state changed for {image.name}.')
