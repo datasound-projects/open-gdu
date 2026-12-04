@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.2
+
+- The macOS release check now measures whether trashed files and retained APFS clones still occupy space while allowing for filesystem metadata changes.
+
 ## 0.12.1
 
 - Overview links directly to recent storage growth, developer projects, AI resources and findings requiring attention in the Security Inbox.

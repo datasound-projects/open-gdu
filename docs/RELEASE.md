@@ -1,4 +1,4 @@
-## Open-GDU 0.12.1 source release
+## Open-GDU 0.12.2 source release
 
 Open the intelligence shortcuts in Overview to investigate recent growth, developer projects, local models and unresolved security findings. This version also includes the interactive macOS storage popover. Follow the [source installation instructions](../README.md#run-on-macos) to build locally on Apple Silicon or Intel.
 

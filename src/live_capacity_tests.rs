@@ -81,8 +81,8 @@ fn live_capacity_follows_the_volume_through_removal_and_wake() {
     };
     write(&path);
     let t = Instant::now();
-    let occupied =
-        wait(|| sample(&mon).filter(|v| v.available + ((bytes / 2) as u64) < before.available));
+    let occupied_limit = before.available - (bytes / 2) as u64;
+    wait(|| sample(&mon).filter(|v| v.available < occupied_limit));
     println!("External write {:.3}s", t.elapsed().as_secs_f64());
     app.capacity = Some(mon);
     let cancel = AtomicBool::new(false);
@@ -108,7 +108,7 @@ fn live_capacity_follows_the_volume_through_removal_and_wake() {
     let trashed =
         wait(|| sample(app.capacity.as_ref().unwrap()).filter(|v| !Arc::ptr_eq(v, &previous)));
     println!("Internal Trash refresh {:.3}s", t.elapsed().as_secs_f64());
-    assert!(occupied.available.abs_diff(trashed.available) < 2 << 20);
+    assert!(trashed.available < occupied_limit);
     // Resolve only the test file inside this image's per-user Trash.
     let trash_dir = mount
         .join(".Trashes")
@@ -117,7 +117,7 @@ fn live_capacity_follows_the_volume_through_removal_and_wake() {
     assert_eq!(fs::metadata(&trash_item).unwrap().len(), bytes as u64);
     fs::remove_file(trash_item).unwrap();
     let t = Instant::now();
-    wait(|| {
+    let emptied = wait(|| {
         sample(app.capacity.as_ref().unwrap())
             .filter(|v| v.available > trashed.available + (bytes / 2) as u64)
     });
@@ -134,10 +134,8 @@ fn live_capacity_follows_the_volume_through_removal_and_wake() {
     );
     let scan = gdu::scan(vec![root.to_owned()], Settings::default(), &cancel, |_| {}).unwrap();
     let id = scan.index.find(&path).unwrap();
-    let used = wait(|| {
-        sample(app.capacity.as_ref().unwrap())
-            .filter(|v| v.available < before.available - (bytes / 2) as u64)
-    });
+    let retained_allocation = emptied.available - (bytes / 2) as u64;
+    wait(|| sample(app.capacity.as_ref().unwrap()).filter(|v| v.available < retained_allocation));
     let delete = FinderBatch::prepare(
         &scan,
         &[id],
@@ -161,7 +159,15 @@ fn live_capacity_follows_the_volume_through_removal_and_wake() {
         "Internal deletion refresh {:.3}s",
         t.elapsed().as_secs_f64()
     );
-    assert!(used.available.abs_diff(remaining.available) < 2 << 20);
+    // APFS can reclaim metadata from earlier operations between samples. The
+    // clone must still occupy data blocks until its own removal releases them.
+    assert_eq!(fs::metadata(&link).unwrap().len(), bytes as u64);
+    assert!(
+        remaining.available < retained_allocation,
+        "removing the original released the clone's allocation: {} bytes available, {} expected upper bound",
+        remaining.available,
+        retained_allocation,
+    );
     let m = app.capacity.as_mut().unwrap();
     fs::remove_file(link).unwrap();
     let t = Instant::now();
