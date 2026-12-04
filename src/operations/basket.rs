@@ -86,6 +86,39 @@ pub(super) fn system_location(path: &Path) -> bool {
     protected_root_relative(path.strip_prefix("/").unwrap_or(path))
 }
 
+fn protected_library_member(path: &Path) -> bool {
+    !["caches", "logs", "developer/xcode/deriveddata"]
+        .iter()
+        .any(|cache| path.starts_with(cache))
+}
+
+fn protected_user_library(path: &Path) -> bool {
+    if !path.iter().any(|name| name == "library") {
+        return false;
+    }
+    let root = path
+        .strip_prefix("/volumes")
+        .ok()
+        .and_then(|volume| {
+            let mut parts = volume.components();
+            parts.next()?;
+            Some(parts.as_path())
+        })
+        .unwrap_or_else(|| path.strip_prefix("/").unwrap_or(path));
+    if let Ok(users) = root.strip_prefix("users") {
+        let mut parts = users.components();
+        if parts.next().is_some()
+            && let Ok(member) = parts.as_path().strip_prefix("library")
+        {
+            return protected_library_member(member);
+        }
+    }
+    dirs::home_dir().is_some_and(|home| {
+        path.strip_prefix(normalized(&home).join("library"))
+            .is_ok_and(protected_library_member)
+    })
+}
+
 /// Hard boundaries are independent of scan labels, user rules and the page that queued a path.
 pub(super) fn path_class(path: &Path, bundle_member: bool) -> Option<SafetyClass> {
     use SafetyClass::*;
@@ -95,6 +128,7 @@ pub(super) fn path_class(path: &Path, bundle_member: bool) -> Option<SafetyClass
     let normalized = normalized(path);
     let parts = || normalized.iter().filter_map(|part| part.to_str());
     if platform::cloud_location(path)
+        || protected_user_library(&normalized)
         || parts().any(|name| {
             matches!(
                 name,
@@ -166,21 +200,6 @@ pub(super) fn path_class(path: &Path, bundle_member: bool) -> Option<SafetyClass
                         )
                     })
                 || (!bundle_member && name.ends_with(".app"))
-        })
-        || [
-            "mail",
-            "messages",
-            "safari",
-            "accounts",
-            "calendars",
-            "identityservices",
-        ]
-        .iter()
-        .any(|name| {
-            normalized
-                .iter()
-                .zip(normalized.iter().skip(1))
-                .any(|(a, b)| a == "library" && b == *name)
         })
     {
         return Some(ApplicationCritical);
@@ -607,6 +626,11 @@ mod tests {
             "/Users/example/Project/.git/HEAD",
             "/Users/example/Library/Application Support/Editor/state.json",
             "/Users/example/Library/CloudStorage/Notes/note.txt",
+            "/Users/example/Library/Trial/Treatments/fixture/model.mlmodel",
+            "/System/Volumes/Data/Users/example/Library/Trial/model.mlmodel",
+            "/Volumes/External/Users/example/Library/Trial/model.mlmodel",
+            "/Users/example/Library/Developer/CoreSimulator/device.plist",
+            "/Users/example/Library",
             "/Volumes/Work/Downloads/editor.sqlite3-wal",
         ] {
             assert_eq!(
@@ -614,6 +638,14 @@ mod tests {
                 Some(ApplicationCritical),
                 "{path}"
             );
+        }
+        for path in [
+            "/Users/example/Library/Caches/Example/file",
+            "/Users/example/Library/Logs/Example/file.log",
+            "/Users/example/Library/Developer/Xcode/DerivedData/Example/object.o",
+            "/Users/example/Documents/Library/ReadingList/book.pdf",
+        ] {
+            assert_eq!(path_class(Path::new(path), false), None, "{path}");
         }
         for path in [
             "/Users/example/Downloads/node_modules/module.js",
