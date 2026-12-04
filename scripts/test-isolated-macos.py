@@ -10,7 +10,6 @@ import plistlib
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import uuid
@@ -57,49 +56,97 @@ def docker_fixture(sandbox, policy, executable, env):
                 raise
 
 
-def detach_fixture_image(image, disk, container, volume, label):
-    # APFS may keep the backing disk busy while any synthesized volume is mounted.
-    # Recheck the attachment before each retry in case Disk Arbitration released it already.
-    mounts = (volume.with_name(label + '-peer'), volume)
-    image = image.resolve()
-    for attempt in range(5):
-        images = plistlib.loads(subprocess.check_output(['hdiutil', 'info', '-plist'], timeout=15))['images']
-        attachment = next((entry for entry in images if entry.get('image-path')
-                           and Path(entry['image-path']).resolve() == image), None)
-        if attachment is None:
-            if Path(disk).exists() or any(os.path.ismount(path) for path in mounts):
-                raise RuntimeError(f'Cannot verify the attachment for {image.name}; {disk} or its mount still exists.')
-            return
-        devices = {part['dev-entry'] for part in attachment['system-entities'] if 'dev-entry' in part}
-        if disk not in devices or (container and container not in devices):
-            raise RuntimeError(f'Unexpected device for disposable image {image.name}.')
-        for path in mounts if container else ():
-            if not os.path.ismount(path):
-                continue
-            info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', str(path)], timeout=15))
-            if (info.get('MountPoint') != str(path) or '/dev/' + info['APFSContainerReference'] != container
+def disk_plist(*args):
+    return plistlib.loads(subprocess.check_output(args, timeout=15))
+
+
+def attached_devices(image, disk):
+    matches = [entry for entry in disk_plist('hdiutil', 'info', '-plist')['images']
+               if entry.get('image-path') and Path(entry['image-path']).resolve() == image]
+    if not matches:
+        if Path(disk).exists():
+            raise RuntimeError(f'Cannot verify the attachment for {image.name}; {disk} still exists.')
+        return {}
+    attachment, = matches
+    devices = {part['dev-entry']: part for part in attachment['system-entities'] if 'dev-entry' in part}
+    if devices.get(disk, {}).get('content-hint') != 'GUID_partition_scheme':
+        raise RuntimeError(f'Unexpected backing device for {image.name}.')
+    return devices
+
+
+def release_busy_image(image, original, disk, container, force):
+    # Only the disposable image can qualify. Inventory both its physical partitions and APFS volumes:
+    # a filesystem can be mounted elsewhere even after our expected mountpoints disappear.
+    if not container or not os.path.samestat(original, image.stat()):
+        raise RuntimeError(f'Cannot verify the original fixture {image.name}.')
+    devices = attached_devices(image, disk)
+    if not devices:
+        return
+    physical = disk_plist('diskutil', 'list', '-plist', disk)
+    pool, = disk_plist('diskutil', 'apfs', 'list', '-plist', container)['Containers']
+    store, = pool['PhysicalStores']
+    if (physical['WholeDisks'] != [Path(disk).name] or pool['ContainerReference'] != Path(container).name
+            or store['DeviceIdentifier'] not in physical['AllDisks'] or not pool['Volumes']):
+        raise RuntimeError(f'Cannot verify every fixture device for {image.name}.')
+    expected = {*physical['AllDisks'], pool['ContainerReference'], *(part['DeviceIdentifier'] for part in pool['Volumes'])}
+    if set(devices) != {'/dev/' + identifier for identifier in expected}:
+        raise RuntimeError(f'Conflicting disk inventory for {image.name}.')
+    # diskutil may omit MountPoint on an unmounted partition. Check the kernel mount table as well,
+    # including a mounted snapshot whose source is a descendant of the synthesized device.
+    rows = subprocess.check_output(['/sbin/mount'], timeout=15).splitlines()
+    if not any(b' on / (' in row for row in rows):
+        raise RuntimeError('Could not verify the macOS mount table.')
+    for row in rows:
+        source = os.fsdecode(row.partition(b' on ')[0]).rsplit('@', 1)[-1].replace('/dev/rdisk', '/dev/disk', 1)
+        if any(source == parent or source.startswith(parent + 's') for parent in (disk, container)):
+            raise RuntimeError(f'Refusing to release a mounted fixture device: {source}.')
+    for node in sorted(devices):
+        info = disk_plist('diskutil', 'info', '-plist', node)
+        if (info.get('DeviceIdentifier') != Path(node).name or info.get('MountPoint') or info.get('Mounted')
+                or (node == disk and info.get('VirtualOrPhysical') != 'Virtual')):
+            raise RuntimeError(f'Refusing to release a mounted or unverified fixture device: {node}.')
+    current = attached_devices(image, disk)
+    if current != devices or any(part.get('mount-point') for part in current.values()):
+        raise RuntimeError(f'Fixture mount state changed for {image.name}.')
+    args = ['hdiutil', 'detach', disk]
+    if force:
+        print(f'Releasing verified unmounted fixture {image.name} from {disk}.', flush=True)
+        args.append('-force')
+    return subprocess.run(args, timeout=30)
+
+
+def detach_fixture_image(image, disk, container, volume, label, original):
+    image = image.resolve(strict=True)
+    if (image.name != label + '.sparseimage' or not label.startswith('GDU-Fixture-')
+            or not any(image.is_relative_to(base.resolve()) for base in (Path('/private/tmp'), Path(tempfile.gettempdir())))
+            or not os.path.samestat(original, image.stat()) or original.st_uid != os.getuid()):
+        raise RuntimeError(f'Refusing to detach an unverified fixture: {image}.')
+    devices = attached_devices(image, disk)
+    if not devices:
+        return
+    if container and container not in devices:
+        raise RuntimeError(f'Unexpected fixture container for {image.name}.')
+    for path in (volume.with_name(label + '-peer'), volume) if container else ():
+        if os.path.ismount(path):
+            info = disk_plist('diskutil', 'info', '-plist', str(path))
+            if (info['DeviceNode'] not in devices or info['MountPoint'] != str(path)
+                    or '/dev/' + info['APFSContainerReference'] != container
                     or info.get('VolumeName') != (label if path == volume else path.name)):
                 raise RuntimeError(f'Refusing to unmount unexpected fixture volume at {path}.')
-            result = subprocess.run(['diskutil', 'unmount', info['DeviceIdentifier']], timeout=30)
-            if result.returncode:
-                diagnostic_targets = ['+f', '--', str(path)]
-                break
-        else:
-            diagnostic_targets = ['--', str(image), disk]
-            result = subprocess.run(['hdiutil', 'detach', disk], timeout=30)
-            if result.returncode == 0:
-                return
-            if result.returncode != errno.EBUSY:
-                result.check_returncode()
-        if attempt < 4:
-            time.sleep(attempt + 1)
-    print(f'Could not detach fixture {image.name}: backing {disk}, container {container}.', file=sys.stderr)
-    # Report only process IDs/commands for the affected mount or image and its own partition map.
-    try:
-        subprocess.run(['lsof', '-nP', '-Fpc', *diagnostic_targets], timeout=10)
-        subprocess.run(['diskutil', 'list', disk], timeout=15)
-    finally:
-        result.check_returncode()
+            subprocess.run(['diskutil', 'unmount', info['DeviceIdentifier']], check=True, timeout=30)
+    result = subprocess.run(['hdiutil', 'detach', disk], timeout=30)
+    # Give Disk Arbitration time to settle on slower runners. Revalidate every device on every retry.
+    settle_delays = (1, 4, 15, 30, 70)
+    for attempt, delay in enumerate(settle_delays, 1):
+        if result.returncode != errno.EBUSY:
+            break
+        time.sleep(delay)
+        result = release_busy_image(image, original, disk, container, force=attempt == len(settle_delays))
+        if result is None:  # The expected attachment and device have already disappeared.
+            return
+    result.check_returncode()
+    if attached_devices(image, disk):
+        raise RuntimeError(f'The disposable image {image.name} remained attached after detach.')
 
 
 @contextmanager
@@ -110,6 +157,7 @@ def fixture_volume(root, size, mountpoint=None):
     opts = ['-mountpoint', str(mountpoint)] if mountpoint else []
     subprocess.run(['hdiutil', 'create', '-quiet', '-size', size, '-type', 'SPARSE',
                     '-layout', 'GPTSPUD', '-fs', 'APFS', '-volname', label, str(image)], check=True)
+    original = image.stat()
     attached = plistlib.loads(subprocess.check_output(
         ['hdiutil', 'attach', '-plist', '-nobrowse', *opts, str(image)], timeout=60))['system-entities']
     disk = next(entry['dev-entry'] for entry in attached if entry.get('content-hint') == 'GUID_partition_scheme')
@@ -125,7 +173,7 @@ def fixture_volume(root, size, mountpoint=None):
         (volume / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
         yield volume, device, container
     finally:
-        detach_fixture_image(image, disk, container, volume, label)
+        detach_fixture_image(image, disk, container, volume, label, original)
 
 
 def shared_pool_check(executable, name, env, root, volume, device, container):
@@ -150,7 +198,8 @@ def shared_pool_check(executable, name, env, root, volume, device, container):
         try:
             for marker, action in [('ready-to-detach', ['unmount', device]),
                                    ('ready-to-reattach', ['mount', device])]:
-                deadline = time.monotonic() + 40
+                # Preparing the event burst can take longer on a contended CI runner.
+                deadline = time.monotonic() + (180 if marker == 'ready-to-detach' else 40)
                 while not (root / marker).is_file():
                     if proc.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError(f'Mount test stopped before {marker}.')
