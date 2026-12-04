@@ -3925,8 +3925,8 @@ fn past_actions(app: &mut App, ui: &mut Ui) {
                     ui.label(label(
                         if entry.recovery_reviewed_at.is_some() {
                             "RECOVERY REVIEWED"
-                        } else if entry.verified {
-                            "VERIFIED"
+                        } else if entry.verified || entry.removal.is_some() {
+                            entry.state().label()
                         } else {
                             "NEEDS REVIEW"
                         },
@@ -4009,8 +4009,28 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         return;
     }
     let mut method: Option<Method> = None;
+    let mut validate = false;
+    let mut reconcile = false;
     full_card(ui, |ui| {
         section(ui, "Selected for cleanup", "");
+        let active = app
+            .cleanup_review
+            .lifecycle
+            .as_ref()
+            .and_then(|batch| batch.try_lock().ok());
+        let counts =
+            open_gdu::operations::BasketCounts::of(app.cleanup_review.basket.entries().iter().map(
+                |item| crate::app::CleanupReview::lifecycle_for(item, active.as_deref()).state,
+            ));
+        drop(active);
+        ui.label(label(
+            format!(
+                "{} in basket · {} ready · {} blocked · {} failed · {} unresolved",
+                counts.total, counts.ready, counts.blocked, counts.failed, counts.unresolved
+            ),
+            SILVER,
+            12.0,
+        ));
         if scan.is_some_and(|s| s.no_delete) {
             ui.label(label(
                 "Removal is unavailable because the scan’s GDU policy could not be verified.",
@@ -4050,7 +4070,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
             let count = app.cleanup_review.checked.len();
             let review = &mut app.cleanup_review;
             let totals = review.selection_summary.get_or_insert_with(|| review.basket.totals(&review.checked));
-            ui.label(label(format!("{count} of {total} selected · {} recorded",size(totals.bytes)),SILVER,12.0))
+            ui.label(label(format!("{count} of {total} selected · Up to {} allocated",size(totals.bytes)),SILVER,12.0))
                 .on_hover_text("Each selected path counts once. Shared blocks, snapshots and Trash can retain the allocation.");
             if totals.covered > 0 { ui.weak(format!("{} covered by another selection",totals.covered)); }
             if totals.unmeasured > 0 { ui.weak(format!("{} unmeasured",totals.unmeasured)); }
@@ -4058,8 +4078,24 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         ui.horizontal_wrapped(|ui| {
             let count = app.cleanup_review.checked.len();
             let total = app.cleanup_review.basket.len();
-            let ready =
-                count != 0 && app.cleanup_job_label().is_none() && app.finder_review_ready();
+            let idle = app.cleanup_job_label().is_none()
+                && app.cleanup_review.reconciling.is_none()
+                && app.finder_review_job.is_none()
+                && app.finder_review_ready();
+            let ready = idle
+                && app.cleanup_review.basket.entries().iter().any(|item| {
+                    app.cleanup_review.checked.contains(&item.path)
+                        && item.lifecycle.state != open_gdu::operations::State::Reconciling
+                });
+            validate = ui
+                .add_enabled(ready, Button::new("Validate selection"))
+                .clicked();
+            reconcile = ui
+                .add_enabled(
+                    app.cleanup_review.reconciling.is_none() && !app.finder_pending(),
+                    Button::new("Recheck paths"),
+                )
+                .clicked();
             if cfg!(target_os = "macos") {
                 if ui
                     .add_enabled(ready, Button::new("Move to Trash…"))
@@ -4094,6 +4130,19 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     });
     if let Some(method) = method {
         app.review_basket_selection(ui.ctx(), method);
+    } else if validate {
+        app.validate_basket_selection(ui.ctx());
+    } else if reconcile {
+        app.reconcile_cleanup_basket(ui.ctx());
+    }
+    if app.cleanup_review.reconciling.is_some() {
+        progress(ui, "Checking original paths");
+    }
+    if app.finder_review_job.is_some()
+        && app.finder_approval_job.is_none()
+        && ui.button("Cancel basket validation").clicked()
+    {
+        app.close_finder_review();
     }
     let mut inspect = None;
     let mut scan_location = None;
@@ -4108,6 +4157,8 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         }
     });
     let items = review.basket.entries();
+    let lifecycle = review.lifecycle.clone();
+    let lifecycle = lifecycle.as_ref().and_then(|batch| batch.try_lock().ok());
     if review
         .sorted_basket
         .as_ref()
@@ -4136,7 +4187,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                 .min(ui.clip_rect().height())
                 .max(128.0),
         )
-        .show_rows(ui, 73.0, review.basket.len(), |ui, visible| {
+        .show_rows(ui, 87.0, review.basket.len(), |ui, visible| {
             for row in visible {
                 let entry = &items[order[row]];
                 let path = &entry.path;
@@ -4206,6 +4257,20 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                         #[cfg(not(target_os = "macos"))]
                         Some(_) => ("File", SILVER),
                     };
+                    let phase = crate::app::CleanupReview::lifecycle_for(entry, lifecycle.as_deref());
+                    ui.horizontal(|ui| {
+                        let phase_color = match phase.state {
+                            open_gdu::operations::State::Ready => GREEN,
+                            open_gdu::operations::State::Blocked | open_gdu::operations::State::Failed
+                            | open_gdu::operations::State::Missing | open_gdu::operations::State::Stale
+                            | open_gdu::operations::State::Reconciling => AMBER,
+                            _ => SILVER,
+                        };
+                        line(ui, phase.state.label(), phase_color, 11.0).on_hover_text(&phase.detail);
+                        if !phase.detail.is_empty() {
+                            line(ui, &phase.detail, SILVER, 11.0).on_hover_text(&phase.detail);
+                        }
+                    });
                     ui.horizontal(|ui| {
                         line(ui, format!("{status}   ·   {}", entry.reasons()), color, 11.0);
                         if indexed.is_none() && ui.small_button("Scan location…").on_hover_text("Choose this location in the scan picker. Your basket stays saved.").clicked() {
@@ -4735,9 +4800,10 @@ fn inspector_content(ui: &mut Ui, content: &Content, height: f32) {
 }
 
 fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
-    if app.finder_review_job.is_none()
-        && app.finder_review.is_none()
-        && app.finder_approval_job.is_none()
+    if app.basket_validation_only()
+        || app.finder_review_job.is_none()
+            && app.finder_review.is_none()
+            && app.finder_approval_job.is_none()
     {
         return;
     }
@@ -4761,6 +4827,10 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(if app.finder_approval_job.is_some() { "Processing the approved selection…" } else { "Checking the selected paths…" });
+                    if let Some(counts) = app.cleanup_review.batch_counts() {
+                        ui.weak(format!("{} processing · {} verifying · {} of {} finished",
+                            counts.processing(), counts.verifying(), counts.finished(), counts.total));
+                    }
                 });
             }
             Some(Err(error)) => {
@@ -4853,7 +4923,11 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(Ok(batch)) = &app.finder_review {
-                let enabled = !permanent || app.finder_confirmation == "DELETE";
+                let saving = app.basket_review_waiting_for_save();
+                let enabled = (!permanent || app.finder_confirmation == "DELETE") && !saving;
+                if saving {
+                    ui.weak("Saving basket changes…");
+                }
                 #[cfg(target_os = "macos")]
                 if batch.can_remove_here() {
                     let caption = if permanent { "Delete permanently" } else { "Move to Trash" };
@@ -4920,8 +4994,11 @@ fn finder_outcomes(app: &mut App, ctx: &Context) {
             if ui.button("Verify original paths").clicked() { verify = true; }
             return;
         }
-        let verified = app.finder_outcomes.iter().filter(|result| result.verified).count();
-        ui.label(label(format!("{verified} of {} original paths verified absent", app.finder_outcomes.len()), WHITE, 13.0));
+        let outcomes = open_gdu::operations::BasketCounts::of(app.finder_outcomes.iter().map(|row| row.state()));
+        let counts = app.cleanup_review.latest_batch.filter(|batch| batch.is_resolved()).unwrap_or(outcomes);
+        ui.label(label(format!("{} · {} completed · {} failed · {} blocked · {} unresolved · {} cancelled",
+            counts.batch_state().label(), counts.completed, counts.failed, counts.blocked, counts.unresolved, counts.cancelled), WHITE, 13.0));
+        ui.weak("Allocated sizes are estimates. Check Overview for current available space.");
         if app.scan_job.is_some() { ui.label("Refreshing the GDU scan…"); }
         ScrollArea::vertical().max_height(270.0).show_rows(ui, 51.0, app.finder_outcomes.len(), |ui, rows| {
             for row in rows {
@@ -4930,7 +5007,7 @@ fn finder_outcomes(app: &mut App, ctx: &Context) {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 ui.add(egui::Label::new(label(name.to_string_lossy().escape_debug().to_string(), WHITE, 11.0)).truncate())
                     .on_hover_text(path.to_string_lossy().escape_debug().to_string());
-                line(ui, &result.result, if result.verified { GREEN } else { AMBER }, 11.0)
+                line(ui, format!("{} · {}", result.state().label(), result.result), if result.verified { GREEN } else { AMBER }, 11.0)
                     .on_hover_text(&result.result);
             }
         });

@@ -210,6 +210,7 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 click("Select all eligible")
                 until("Add to cleanup")
                 click("Add to cleanup")
+                until("2 queued")
                 click("Cleanup")
                 until("Cleanup Basket")
                 click("Cleanup Basket")
@@ -372,7 +373,11 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 proc = preview.process
                 preview.send({"type":"close"})
             if proc:
-                proc.wait(timeout=15)
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=10)
             server.shutdown()
             thread.join()
 

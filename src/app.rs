@@ -10,7 +10,10 @@ use open_gdu::{
     inspection::{self, Inspection, PreviewCopy},
     inventory::{self, Application},
     model::{Id, Index, Settings},
-    operations::{self, FinderBatch, Method, Outcome, Target},
+    operations::{
+        self, BasketBatch, BasketReconciliation, FinderBatch, Method, Outcome,
+        State as BasketState, Target,
+    },
     platform,
 };
 use std::{
@@ -322,7 +325,7 @@ impl ProfileWatch {
 struct LocalHistory {
     snapshots: Option<Result<history::SnapshotCatalog, String>>,
     outcomes: Option<Result<Vec<Outcome>, String>>,
-    basket: Option<Result<selection::Basket, String>>,
+    basket: Option<(u64, Result<selection::Basket, String>)>,
     maintenance_error: Option<String>,
 }
 
@@ -335,6 +338,8 @@ pub(crate) struct FinderHandoff {
     batch: FinderBatch,
     checked_at: Instant,
     logs: Vec<(String, Outcome)>,
+    basket: Vec<Target>,
+    authorization: Vec<Target>,
     left_app: bool,
     removal_lock: std::fs::File,
 }
@@ -395,6 +400,11 @@ pub struct CleanupReview {
     staging: Option<Job<StagedTargets>>,
     dirty: bool,
     edits: history::BasketEdits,
+    states: history::BasketStates,
+    pub lifecycle: Option<Arc<std::sync::Mutex<BasketBatch>>>,
+    pub(crate) latest_batch: Option<operations::BasketCounts>,
+    validating_only: bool,
+    pub reconciling: Option<Job<BasketReconciliation>>,
     saving: Option<BasketSave>,
     pub save_error: Option<String>,
     pub finding: Option<Job<(Vec<Id>, String)>>,
@@ -402,12 +412,55 @@ pub struct CleanupReview {
 }
 
 struct BasketSave {
+    revision: u64,
     edits: Arc<history::BasketEdits>,
+    states: Arc<history::BasketStates>,
     job: Job<Option<Vec<Target>>>,
 }
 
 impl CleanupReview {
-    fn restore_unsaved_edits(&mut self, edits: Arc<history::BasketEdits>) {
+    pub fn lifecycle_for<'a>(
+        item: &'a Target,
+        batch: Option<&'a BasketBatch>,
+    ) -> &'a operations::Lifecycle {
+        batch
+            .and_then(|batch| batch.get(&item.id))
+            .filter(|active| active.lifecycle.at > item.lifecycle.at)
+            .map_or(&item.lifecycle, |active| &active.lifecycle)
+    }
+
+    pub fn batch_counts(&self) -> Option<operations::BasketCounts> {
+        let batch = self.lifecycle.as_ref()?.try_lock().ok()?;
+        Some(operations::BasketCounts::of(
+            batch.members().map(|item| item.lifecycle.state),
+        ))
+    }
+
+    fn replace_basket(&mut self, basket: selection::Basket, revision: u64) -> bool {
+        if self.basket.revision != revision {
+            return false;
+        }
+        // Selection is tied to the bookmarked identity, even when a replacement has the same path.
+        self.checked.retain(|path| {
+            self.basket
+                .get(path)
+                .zip(basket.get(path))
+                .is_some_and(|(previous, current)| previous.id == current.id)
+        });
+        self.basket = basket;
+        self.selection_summary = None;
+        self.sorted_basket = None;
+        true
+    }
+
+    fn restore_unsaved_edits(
+        &mut self,
+        edits: Arc<history::BasketEdits>,
+        states: Arc<history::BasketStates>,
+    ) {
+        for (id, state) in Arc::unwrap_or_clone(states) {
+            self.states.entry(id).or_insert(state);
+        }
         for (path, edit) in Arc::unwrap_or_clone(edits) {
             self.edits.entry(path).or_insert(edit);
         }
@@ -423,7 +476,11 @@ struct StagedTargets {
 pub(crate) enum RemovalApproval {
     Finder(FinderHandoff),
     #[cfg(target_os = "macos")]
-    Local(operations::LocalRemoval),
+    Local(
+        operations::LocalRemoval,
+        BasketReconciliation,
+        Option<operations::BasketCounts>,
+    ),
 }
 
 #[derive(Clone)]
@@ -605,7 +662,7 @@ pub struct App {
     pub finder_confirmation: String,
     pub finder_approval_job: Option<Job<RemovalApproval>>,
     finder_handoff: Option<FinderHandoff>,
-    finder_verify: Option<Job<Vec<Outcome>>>,
+    finder_verify: Option<Job<(Vec<Outcome>, BasketReconciliation)>>,
     pub finder_outcomes: Vec<Outcome>,
     pub show_finder_outcomes: bool,
     pub preview: Option<InspectionUi>,
@@ -790,6 +847,7 @@ impl App {
         }
         let remember =
             app.settings_error.is_none() && app.settings.retention.remember_cleanup_queue;
+        let revision = app.cleanup_review.basket.revision;
         app.history_job = Some(Job::spawn(ctx, "Checking local history", move |_, _| {
             let maintenance_error = [open_gdu::scratch::reclaim(), history::recover_pending_snapshots()]
                 .into_iter()
@@ -799,14 +857,18 @@ impl App {
                 .and_then(|()| history::operations())
                 .map_err(message);
             let basket = remember.then(|| {
-                history::reconcile_basket(outcomes.as_deref().unwrap_or_default())
-                    .map(selection::Basket::from_entries)
-                    .map_err(message)
+                if outcomes.is_ok() {
+                    history::reconcile_basket()
+                } else {
+                    history::read_basket()
+                }
+                .map(selection::Basket::from_entries)
+                .map_err(message)
             });
             Ok(LocalHistory {
                 snapshots: Some(history::list().map_err(message)),
                 outcomes: Some(outcomes),
-                basket,
+                basket: basket.map(|result| (revision, result)),
                 maintenance_error,
             })
         }));
@@ -1722,6 +1784,15 @@ impl App {
         if self.finder_approval_job.is_some() {
             return;
         }
+        if let Some(job) = &self.finder_review_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(review) = self.cleanup_review.lifecycle.take() {
+            review.lock().expect("basket lifecycle").cancel_review();
+            self.save_basket_lifecycle(&review);
+            self.cleanup_review.lifecycle = Some(review);
+        }
+        self.cleanup_review.validating_only = false;
         self.finder_review_job = None;
         self.finder_review = None;
         self.finder_approval_job = None;
@@ -1793,7 +1864,19 @@ impl App {
     }
 
     pub fn review_basket_selection(&mut self, ctx: &Context, method: Method) {
-        if self.cleanup_review.staging.is_some() || !self.finder_review_ready() {
+        self.check_basket_selection(ctx, method, false);
+    }
+
+    pub fn validate_basket_selection(&mut self, ctx: &Context) {
+        self.check_basket_selection(ctx, Method::Trash, true);
+    }
+
+    fn check_basket_selection(&mut self, ctx: &Context, method: Method, validate_only: bool) {
+        if self.cleanup_review.staging.is_some()
+            || self.cleanup_review.reconciling.is_some()
+            || self.finder_review_job.is_some()
+            || !self.finder_review_ready()
+        {
             return;
         }
         let Some(scan) = self.scan.clone() else {
@@ -1804,7 +1887,10 @@ impl App {
             .basket
             .entries()
             .iter()
-            .filter(|item| self.cleanup_review.checked.contains(&item.path))
+            .filter(|item| {
+                self.cleanup_review.checked.contains(&item.path)
+                    && item.lifecycle.state != BasketState::Reconciling
+            })
             .cloned()
             .collect();
         if chosen.is_empty() {
@@ -1815,7 +1901,10 @@ impl App {
             .basket
             .entries()
             .iter()
-            .filter(|item| !self.cleanup_review.checked.contains(&item.path))
+            .filter(|item| {
+                !self.cleanup_review.checked.contains(&item.path)
+                    || item.lifecycle.state == BasketState::Reconciling
+            })
             .flat_map(|item| {
                 platform::volume_alias(&item.path)
                     .ancestors()
@@ -1827,23 +1916,93 @@ impl App {
         let retained = self.duplicate_scope.retained.clone();
         let settings = self.settings.clone();
         self.close_finder_review();
+        let batch = match BasketBatch::validate(&chosen) {
+            Ok(batch) => Arc::new(std::sync::Mutex::new(batch)),
+            Err(error) => {
+                self.status = message(error);
+                return;
+            }
+        };
+        self.cleanup_review.lifecycle = Some(batch.clone());
+        self.cleanup_review.validating_only = validate_only;
         self.finder_approval_method = method;
         self.finder_review_job = Some(Job::spawn(
             ctx,
-            "Checking selected items",
+            "Validating selected basket items",
             move |cancel, _| {
-                FinderBatch::review_checked_basket(&scan, chosen, &settings, &retained, method, cancel, |id, item| {
-                anyhow::ensure!(!unchecked_ancestors.contains(platform::volume_alias(&item.path)),
-                    "This folder contains an unchecked basket item. Review the folder’s other contents separately");
-                anyhow::ensure!(!item.rescue_copy || rescue.contains(&id),
-                    "Reopen the free-space plan to verify this installer copy");
-                anyhow::ensure!(!item.verified_copy || duplicates.as_ref().is_some_and(|report|
-                    report.non_keeper(id).is_some_and(|(_, copy)| !copy.protected)),
-                    "Verify duplicates and choose a keeper before removing this copy");
-                Ok(())
-            }).map_err(message)
+                let ids: Vec<_> = chosen.iter().map(|item| item.id.clone()).collect();
+                let result = FinderBatch::review_checked_basket_reporting(
+                &scan, chosen, &settings, &retained, method, cancel,
+                |id, item| {
+                    anyhow::ensure!(!unchecked_ancestors.contains(platform::volume_alias(&item.path)),
+                        "This folder contains an unchecked or unresolved basket item. Review the folder’s other contents separately.");
+                    anyhow::ensure!(!item.rescue_copy || rescue.contains(&id),
+                        "Reopen the free-space plan to verify this installer copy");
+                    anyhow::ensure!(!item.verified_copy || duplicates.as_ref().is_some_and(|report|
+                        report.non_keeper(id).is_some_and(|(_, copy)| !copy.protected)),
+                        "Verify duplicates and choose a keeper before removing this copy");
+                    Ok(())
+                },
+                |item, reason| batch.lock().expect("basket lifecycle").finish_review(&item.id, Err(reason), validate_only),
+            ).map_err(message);
+                let mut lifecycle = batch.lock().expect("basket lifecycle");
+                if cancel.load(Ordering::Relaxed) {
+                    lifecycle.cancel_review();
+                } else {
+                    for id in ids {
+                        lifecycle.finish_review(
+                            &id,
+                            result.as_ref().map(|_| ()).map_err(String::as_str),
+                            validate_only,
+                        );
+                    }
+                }
+                result
             },
         ));
+    }
+
+    fn save_basket_lifecycle(&mut self, review: &std::sync::Mutex<BasketBatch>) {
+        let Ok(batch) = review.try_lock() else { return };
+        for item in batch.members() {
+            let phase = &item.lifecycle;
+            if phase.state.busy() || phase.state.completed() {
+                continue;
+            }
+            if self
+                .cleanup_review
+                .basket
+                .update_lifecycle(&item.path, &item.id, phase)
+                && self.settings.retention.remember_cleanup_queue
+            {
+                self.cleanup_review
+                    .states
+                    .insert(item.id.clone(), phase.clone());
+                self.cleanup_review.dirty = true;
+            }
+        }
+    }
+
+    pub fn basket_validation_only(&self) -> bool {
+        self.cleanup_review.validating_only
+    }
+
+    pub fn basket_review_waiting_for_save(&self) -> bool {
+        self.basket_changes_pending()
+            && self
+                .cleanup_review
+                .batch_counts()
+                .is_some_and(|count| count.ready != 0)
+    }
+
+    fn basket_changes_pending(&self) -> bool {
+        self.settings.retention.remember_cleanup_queue
+            && (!self.cleanup_review.edits.is_empty()
+                || self
+                    .cleanup_review
+                    .saving
+                    .as_ref()
+                    .is_some_and(|save| !save.edits.is_empty()))
     }
 
     pub fn review_selected(&mut self, ctx: &Context, method: Method) {
@@ -1981,6 +2140,35 @@ impl App {
             self.finder_review = Some(Err("The approved removal method changed.".into()));
             return;
         }
+        let review = self.cleanup_review.lifecycle.clone().filter(|review| {
+            review
+                .lock()
+                .expect("basket lifecycle")
+                .members()
+                .any(|item| item.lifecycle.state == BasketState::AwaitingConfirmation)
+        });
+        if review.is_some() && self.basket_changes_pending() {
+            self.finder_review = Some(Ok(batch));
+            return;
+        }
+        self.cleanup_review.latest_batch = None;
+        let authorization = if let Some(review) = &review {
+            match review
+                .lock()
+                .expect("basket lifecycle")
+                .authorize(&batch, &scan)
+            {
+                Ok(items) => items,
+                Err(error) => {
+                    self.finder_review = Some(Err(message(error)));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let basket = self.cleanup_review.basket.entries().to_vec();
+        let repaint = ctx.clone();
         let settings = self.settings.clone();
         let retained = self.duplicate_scope.retained.clone();
         let duplicates = self.dup.clone();
@@ -1992,20 +2180,58 @@ impl App {
             move |cancel, _| {
                 #[cfg(target_os = "macos")]
                 if _local {
-                    return batch
-                        .remove_here(
+                    let result = batch
+                        .remove_here_reporting(
                             &scan,
                             &settings,
                             &retained,
                             duplicates.as_deref(),
                             cancel,
                             &_confirmation,
+                            &authorization,
+                            |outcome| {
+                                if let Some(review) = &review {
+                                    review.lock().expect("basket lifecycle").observe(outcome);
+                                    repaint.request_repaint();
+                                }
+                            },
                         )
-                        .map(RemovalApproval::Local)
                         .map_err(message);
+                    match result {
+                        Ok(result) => {
+                            let reconciled = BasketReconciliation::run(
+                                basket,
+                                &authorization,
+                                &result.outcomes,
+                                true,
+                            );
+                            let counts = review.as_ref().map(|review| {
+                                let mut batch = review.lock().expect("basket lifecycle");
+                                batch.finish(&reconciled, &result.outcomes);
+                                operations::BasketCounts::of(
+                                    batch.members().map(|item| item.lifecycle.state),
+                                )
+                            });
+                            return Ok(RemovalApproval::Local(result, reconciled, counts));
+                        }
+                        Err(error) => {
+                            if let Some(review) = &review {
+                                review
+                                    .lock()
+                                    .expect("basket lifecycle")
+                                    .fail_before_execution(&error, cancel.load(Ordering::Relaxed));
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 let removal_lock = history::lock_removal().map_err(message)?;
                 history::validate_removal_journal().map_err(message)?;
+                history::start_basket_operations(
+                    &authorization,
+                    settings.retention.remember_cleanup_queue,
+                )
+                .map_err(message)?;
                 let mut logs = Vec::with_capacity(batch.items.len());
                 for item in &batch.items {
                     if cancel.load(Ordering::Relaxed) {
@@ -2021,7 +2247,7 @@ impl App {
                         Method::Trash => "Finder · Move to Trash",
                         Method::Permanent => "Finder · Delete Immediately",
                     };
-                    let key = history::journal_key();
+                    let key = batch.operation_key(item);
                     let outcome = Outcome {
                         at: open_gdu::model::now(),
                         path: item.path.clone(),
@@ -2030,7 +2256,8 @@ impl App {
                         verified: false,
                         finder_witness: Some(item.witness()),
                         recovery_reviewed_at: None,
-                        journal_key: None,
+                        journal_key: Some(key.clone()),
+                        removal: Some(batch.removal_trace(item, true)),
                     };
                     history::record(&key, &outcome).map_err(message)?;
                     logs.push((key, outcome));
@@ -2054,7 +2281,10 @@ impl App {
                     Ok(()) => (),
                     Err(error) => {
                         for (key, outcome) in &mut logs {
-                            outcome.result = "Finder handoff cancelled during revalidation.".into();
+                            let _ = outcome.transition(
+                                BasketState::Cancelled,
+                                "Finder handoff cancelled during revalidation.",
+                            );
                             outcome.finder_witness = None;
                             let _ = history::record(key, outcome);
                         }
@@ -2065,6 +2295,8 @@ impl App {
                     batch,
                     checked_at: Instant::now(),
                     logs,
+                    basket,
+                    authorization,
                     left_app: false,
                     removal_lock,
                 }))
@@ -2089,22 +2321,27 @@ impl App {
             "Checking the original paths",
             move |_, _| {
                 let _removal_lock = handoff.removal_lock;
-                let outcomes = handoff.batch.items.iter().zip(handoff.logs).map(|(item, (key, mut outcome))| {
-                outcome.finder_witness = None;
-                match FinderBatch::original_path_absent(item) {
-                    Ok(true) => {
-                        outcome.verified = true;
-                        outcome.result = "Original path verified absent. Trash destination and free space are unknown.".into();
+                let outcomes: Vec<_> = handoff.batch.items.iter().zip(handoff.logs).map(|(item, (key, mut outcome))| {
+                    outcome.finder_witness = None;
+                    let _ = outcome.transition(BasketState::Verifying, "Checking the original path");
+                    let (state, detail) = match FinderBatch::original_path_absent(item) {
+                        Ok(true) => (BasketState::Missing, "Original path is absent. Finder did not provide a verified removal outcome.".into()),
+                        Ok(false) => (BasketState::Cancelled, "Item is still at its original path.".into()),
+                        Err(error) => (BasketState::Reconciling, format!("Could not verify the original path. {error:#}")),
+                    };
+                    let _ = outcome.transition(state, detail);
+                    if let Err(error) = history::record(&key, &outcome) {
+                        outcome.result.push_str(&format!(" Journal write failed. {error:#}"));
                     }
-                    Ok(false) => outcome.result = "Item is still at its original path.".into(),
-                    Err(error) => outcome.result = format!("Could not verify the original path. {error:#}"),
-                }
-                if let Err(error) = history::record(&key, &outcome) {
-                    outcome.result.push_str(&format!(" Journal write failed. {error:#}"));
-                }
-                outcome
-            }).collect();
-                Ok(outcomes)
+                    outcome
+                }).collect();
+                let basket = BasketReconciliation::run(
+                    handoff.basket,
+                    &handoff.authorization,
+                    &outcomes,
+                    true,
+                );
+                Ok((outcomes, basket))
             },
         ));
     }
@@ -2296,27 +2533,36 @@ impl App {
     }
 
     pub fn remove_from_basket(&mut self, path: &std::path::Path) {
+        let Some(item) = self.cleanup_review.basket.get(path) else {
+            return;
+        };
+        if item.lifecycle.state.busy() {
+            return;
+        }
+        let path = item.path.clone();
+        let id = item.id.clone();
         self.cleanup_review.selection_summary = None;
-        self.cleanup_review.checked.remove(path);
-        if self.cleanup_review.basket.remove(path) {
-            self.cleanup_review.edits.insert(path.to_owned(), None);
+        self.cleanup_review.checked.remove(&path);
+        if self.cleanup_review.basket.remove(&path) {
+            self.cleanup_review
+                .edits
+                .insert(path, history::BasketEdit::Dismiss(id));
             self.cleanup_review.dirty = true;
         }
     }
 
     pub fn empty_basket(&mut self) {
         self.cancel_cleanup_validation();
-        self.cleanup_review.edits.extend(
-            self.cleanup_review
-                .basket
-                .entries()
-                .iter()
-                .map(|item| (item.path.clone(), None)),
-        );
-        self.cleanup_review.basket.clear();
-        self.cleanup_review.selection_summary = None;
-        self.cleanup_review.checked.clear();
-        self.cleanup_review.dirty = true;
+        let paths: Vec<_> = self
+            .cleanup_review
+            .basket
+            .entries()
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        for path in paths {
+            self.remove_from_basket(&path);
+        }
     }
 
     pub fn retry_basket_save(&mut self) {
@@ -2423,11 +2669,12 @@ impl App {
                 {
                     if self.settings.retention.remember_cleanup_queue {
                         self.cleanup_review.edits.extend(
-                            self.cleanup_review
-                                .basket
-                                .entries()
-                                .iter()
-                                .map(|item| (item.path.clone(), Some(item.clone()))),
+                            self.cleanup_review.basket.entries().iter().map(|item| {
+                                (
+                                    item.path.clone(),
+                                    history::BasketEdit::Add(Box::new(item.clone())),
+                                )
+                            }),
                         );
                     }
                     self.cleanup_review.dirty = true;
@@ -2708,17 +2955,29 @@ impl App {
                 && self.settings.retention.remember_cleanup_queue
                 && self.settings_error.is_none();
             if basket || journal || snapshots {
+                let revision = self.cleanup_review.basket.revision;
                 self.history_job = Some(Job::spawn(ctx, "Updating shared records", move |_, _| {
-                    let outcomes =
-                        (journal || basket).then(|| history::operations().map_err(message));
+                    let outcomes = (journal || basket).then(|| {
+                        let records = if journal {
+                            history::reconcile_finder_handoffs()
+                        } else {
+                            Ok(())
+                        };
+                        records
+                            .and_then(|()| history::operations())
+                            .map_err(message)
+                    });
                     Ok(LocalHistory {
                         snapshots: snapshots.then(|| history::list().map_err(message)),
                         basket: basket.then(|| {
-                            let verified =
-                                outcomes.as_ref().and_then(|result| result.as_deref().ok());
-                            history::reconcile_basket(verified.unwrap_or_default())
-                                .map(selection::Basket::from_entries)
-                                .map_err(message)
+                            let loaded = if outcomes.as_ref().is_some_and(Result::is_ok) {
+                                history::reconcile_basket()
+                            } else {
+                                history::read_basket()
+                            }
+                            .map(selection::Basket::from_entries)
+                            .map_err(message);
+                            (revision, loaded)
                         }),
                         outcomes,
                         maintenance_error: None,
@@ -2736,20 +2995,18 @@ impl App {
                         self.status = error;
                     }
                     match saved.basket {
-                        Some(Ok(basket))
+                        Some((revision, Ok(basket)))
                             if !self.cleanup_review.dirty
                                 && self.cleanup_review.edits.is_empty()
                                 && self.cleanup_review.saving.is_none() =>
                         {
-                            self.cleanup_review.selection_summary = None;
-                            self.cleanup_review.sorted_basket = None;
-                            self.cleanup_review
-                                .checked
-                                .retain(|p| basket.get(p).is_some());
-                            self.cleanup_review.save_error = None;
-                            self.cleanup_review.basket = basket;
+                            if self.cleanup_review.replace_basket(basket, revision) {
+                                self.cleanup_review.save_error = None;
+                            } else {
+                                self.journal_changed = true;
+                            }
                         }
-                        Some(Err(error)) => self.cleanup_review.save_error = Some(error),
+                        Some((_, Err(error))) => self.cleanup_review.save_error = Some(error),
                         _ => (),
                     }
                     match saved.snapshots {
@@ -2850,9 +3107,36 @@ impl App {
             self.selection_summary = None;
             self.selection_totals = result.ok();
         }
+        if let Some(result) = self.cleanup_review.reconciling.as_mut().and_then(Job::poll) {
+            self.cleanup_review.reconciling = None;
+            match result {
+                Ok(result) => {
+                    self.apply_basket_reconciliation(result);
+                    self.journal_changed = true;
+                    self.status = "Checked the original basket paths.".into();
+                }
+                Err(error) => self.status = error,
+            }
+        }
         if let Some(result) = self.finder_review_job.as_mut().and_then(Job::poll) {
             self.finder_review_job = None;
-            self.finder_review = Some(result);
+            if let Some(review) = self.cleanup_review.lifecycle.clone() {
+                self.save_basket_lifecycle(&review);
+            }
+            if std::mem::take(&mut self.cleanup_review.validating_only) {
+                let ready = self.cleanup_review.lifecycle.as_ref().map_or(0, |batch| {
+                    batch
+                        .lock()
+                        .expect("basket lifecycle")
+                        .members()
+                        .filter(|item| item.lifecycle.state == BasketState::Ready)
+                        .count()
+                });
+                self.status =
+                    format!("{ready} basket items ready · Review each status before removing");
+            } else {
+                self.finder_review = Some(result);
+            }
         }
         if let Some((result, cancelled)) = self
             .finder_approval_job
@@ -2878,10 +3162,19 @@ impl App {
                     })();
                     if let Err(error) = result {
                         for (key, mut outcome) in handoff.logs {
-                            outcome.result =
-                                "Finder handoff did not complete. No operation was resumed.".into();
+                            let _ = outcome.transition(
+                                BasketState::Cancelled,
+                                "Finder handoff did not complete.",
+                            );
+                            if let Some(review) = &self.cleanup_review.lifecycle {
+                                review.lock().expect("basket lifecycle").observe(&outcome);
+                            }
                             outcome.finder_witness = None;
                             let _ = history::record(&key, &outcome);
+                        }
+                        self.journal_changed = true;
+                        if let Some(review) = self.cleanup_review.lifecycle.clone() {
+                            self.save_basket_lifecycle(&review);
                         }
                         self.finder_review = Some(Err(message(error)));
                     } else {
@@ -2894,10 +3187,22 @@ impl App {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                Ok(RemovalApproval::Local(outcome)) => {
+                Ok(RemovalApproval::Local(outcome, basket, counts)) => {
+                    self.cleanup_review.latest_batch = counts;
+                    self.apply_basket_reconciliation(basket);
                     self.apply_removal_outcomes(ctx, outcome.outcomes, outcome.changed);
                 }
-                Err(error) => self.finder_review = Some(Err(error)),
+                Err(error) => {
+                    if let Some(review) = self.cleanup_review.lifecycle.clone() {
+                        review
+                            .lock()
+                            .expect("basket lifecycle")
+                            .fail_before_execution(&error, cancelled);
+                        self.save_basket_lifecycle(&review);
+                        self.journal_changed = true;
+                    }
+                    self.finder_review = Some(Err(error));
+                }
             }
         }
         if let Some(handoff) = &mut self.finder_handoff {
@@ -2912,7 +3217,17 @@ impl App {
         if let Some(result) = self.finder_verify.as_mut().and_then(Job::poll) {
             self.finder_verify = None;
             match result {
-                Ok(outcomes) => {
+                Ok((outcomes, basket)) => {
+                    if let Some(review) = &self.cleanup_review.lifecycle {
+                        let mut batch = review.lock().expect("basket lifecycle");
+                        if outcomes.iter().any(|outcome| batch.includes(outcome)) {
+                            batch.finish(&basket, &outcomes);
+                            self.cleanup_review.latest_batch = Some(operations::BasketCounts::of(
+                                batch.members().map(|item| item.lifecycle.state),
+                            ));
+                        }
+                    }
+                    self.apply_basket_reconciliation(basket);
                     let changed = outcomes.iter().any(|item| {
                         !item
                             .result
@@ -3179,10 +3494,12 @@ impl App {
                         if !self.cleanup_review.basket.insert(target) {
                             staged.skipped += 1;
                         } else {
-                            self.cleanup_review.edits.insert(
-                                path.clone(),
-                                self.cleanup_review.basket.get(&path).cloned(),
-                            );
+                            if let Some(item) = self.cleanup_review.basket.get(&path) {
+                                self.cleanup_review.edits.insert(
+                                    item.path.clone(),
+                                    history::BasketEdit::Add(Box::new(item.clone())),
+                                );
+                            }
                             self.cleanup_review.dirty = true;
                         }
                     }
@@ -3219,18 +3536,16 @@ impl App {
                     if let Some(entries) = entries
                         && !self.cleanup_review.dirty
                         && self.settings.retention.remember_cleanup_queue
+                        && !self
+                            .cleanup_review
+                            .replace_basket(selection::Basket::from_entries(entries), save.revision)
                     {
-                        let basket = selection::Basket::from_entries(entries);
-                        self.cleanup_review
-                            .checked
-                            .retain(|path| basket.get(path).is_some());
-                        self.cleanup_review.basket = basket;
-                        self.cleanup_review.sorted_basket = None;
-                        self.cleanup_review.selection_summary = None;
+                        self.journal_changed = true;
                     }
                 }
                 Err(error) => {
-                    self.cleanup_review.restore_unsaved_edits(save.edits);
+                    self.cleanup_review
+                        .restore_unsaved_edits(save.edits, save.states);
                     self.cleanup_review.save_error = Some(error);
                 }
             }
@@ -3245,11 +3560,17 @@ impl App {
             self.cleanup_review.dirty = false;
             let remember = self.settings.retention.remember_cleanup_queue;
             let edits = Arc::new(std::mem::take(&mut self.cleanup_review.edits));
-            let batch = edits.clone();
+            let states = Arc::new(std::mem::take(&mut self.cleanup_review.states));
+            let (batch, updates) = (edits.clone(), states.clone());
             let job = Job::spawn(ctx, "Saving cleanup basket", move |_, _| {
-                history::update_basket(&batch, remember).map_err(message)
+                history::update_basket_states(&batch, &updates, remember).map_err(message)
             });
-            self.cleanup_review.saving = Some(BasketSave { edits, job });
+            self.cleanup_review.saving = Some(BasketSave {
+                revision: self.cleanup_review.basket.revision,
+                edits,
+                states,
+                job,
+            });
         }
         if let Some(result) = self.privacy_job.as_mut().and_then(Job::poll) {
             self.privacy_job = None;
@@ -3261,6 +3582,7 @@ impl App {
                         self.cleanup_review.checked.clear();
                         self.cleanup_review.dirty = false;
                         self.cleanup_review.edits.clear();
+                        self.cleanup_review.states.clear();
                         self.cleanup_review.save_error = None;
                     } else if kind == history::StoredData::Journal {
                         self.impact = None;
@@ -3463,6 +3785,54 @@ impl App {
         }
     }
 
+    fn apply_basket_reconciliation(&mut self, result: BasketReconciliation) {
+        let review = &mut self.cleanup_review;
+        if !result.removed.is_empty() {
+            let removed: Vec<_> = review
+                .basket
+                .entries()
+                .iter()
+                .filter(|item| result.removed.contains(&item.id))
+                .map(|item| item.path.clone())
+                .collect();
+            for path in removed {
+                review.basket.remove(&path);
+                review.checked.remove(&path);
+            }
+            review.edits.retain(|_, edit| match edit {
+                history::BasketEdit::Add(item) => !result.removed.contains(&item.id),
+                history::BasketEdit::Dismiss(_) => true,
+            });
+            review.states.retain(|id, _| !result.removed.contains(id));
+            review.selection_summary = None;
+            review.sorted_basket = None;
+        }
+        for item in result.entries {
+            review
+                .basket
+                .update_lifecycle(&item.path, &item.id, &item.lifecycle);
+        }
+    }
+
+    pub fn reconcile_cleanup_basket(&mut self, ctx: &Context) {
+        if self.cleanup_review.reconciling.is_some()
+            || self.finder_review_job.is_some()
+            || self.finder_review.is_some()
+            || self.finder_approval_job.is_some()
+            || self.finder_pending()
+        {
+            return;
+        }
+        let entries = self.cleanup_review.basket.entries().to_vec();
+        self.cleanup_review.reconciling =
+            Some(Job::spawn(ctx, "Checking basket paths", move |_, _| {
+                history::reconcile_finder_handoffs().map_err(message)?;
+                let result = history::reconcile_unsaved_basket(entries).map_err(message)?;
+                history::reconcile_basket().map_err(message)?;
+                Ok(result)
+            }));
+    }
+
     fn apply_removal_outcomes(&mut self, ctx: &Context, outcomes: Vec<Outcome>, changed: bool) {
         let count = outcomes.iter().filter(|item| item.verified).count();
         let removed: HashSet<_> = outcomes
@@ -3475,21 +3845,6 @@ impl App {
             && let Some(capacity) = &self.capacity
         {
             capacity.refresh();
-        }
-        let cleared: Vec<_> = self
-            .cleanup_review
-            .basket
-            .entries()
-            .iter()
-            .filter(|item| {
-                open_gdu::platform::volume_alias(&item.path)
-                    .ancestors()
-                    .any(|p| removed.contains(p))
-            })
-            .map(|item| item.path.clone())
-            .collect();
-        for path in cleared {
-            self.remove_from_basket(&path);
         }
         self.invalidate_removed_paths(ctx, &removed);
         self.finder_outcomes = outcomes;
@@ -3902,7 +4257,8 @@ impl eframe::App for App {
                 Some(Ok(_)) => (),
                 Some(Err(error)) => {
                     eprintln!("Saving cleanup basket: {error}");
-                    self.cleanup_review.restore_unsaved_edits(save.edits);
+                    self.cleanup_review
+                        .restore_unsaved_edits(save.edits, save.states);
                     retry_save = true;
                 }
                 None => prior_finished = false,
@@ -3913,8 +4269,9 @@ impl eframe::App for App {
             && self.history_loaded
             && self.privacy_job.is_none()
             && self.settings_error.is_none()
-            && let Err(error) = history::update_basket(
+            && let Err(error) = history::update_basket_states(
                 &self.cleanup_review.edits,
+                &self.cleanup_review.states,
                 self.settings.retention.remember_cleanup_queue,
             )
         {
@@ -4152,6 +4509,29 @@ pub(crate) mod navigation_tests {
         observe(&mut reopened, &|app| {
             app.settings_error.is_none() && app.cleanup_review.basket.get(&keep).is_some()
         });
+    }
+
+    #[test]
+    fn stale_basket_snapshot_cannot_restore_an_entry_or_select_a_replacement() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap().join("item");
+        std::fs::write(&path, b"original").unwrap();
+        let bookmark = || Target::bookmark(path.clone(), 1, false, "fixture".into());
+        let target = bookmark();
+        let mut review = CleanupReview {
+            basket: selection::Basket::from_entries(vec![target.clone()]),
+            checked: HashSet::from([path.clone()]),
+            ..CleanupReview::default()
+        };
+        let before = review.basket.revision;
+        std::fs::write(&path, b"replacement").unwrap();
+        let changed = bookmark();
+        let replacement_id = changed.id.clone();
+        assert!(review.replace_basket(selection::Basket::from_entries(vec![changed]), before));
+        assert!(review.checked.is_empty());
+        assert!(!review.replace_basket(selection::Basket::from_entries(vec![target]), before));
+        assert_eq!(review.basket.get(&path).unwrap().id, replacement_id);
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
     }
 
     #[test]
@@ -4588,6 +4968,9 @@ pub(crate) mod navigation_tests {
             assert!(app.finder_approval_job.is_none() && paths.iter().all(|p| p.is_file()));
         }
         if !cfg!(debug_assertions) {
+            wait(&mut app, &ctx, 1120.0, |app| {
+                !app.basket_review_waiting_for_save()
+            });
             app.finder_confirmation = "DELETE".into();
             app.approve_finder_review(&ctx, true);
             wait(&mut app, &ctx, 1120.0, |app| {
@@ -4609,6 +4992,24 @@ pub(crate) mod navigation_tests {
                 }
             }
             assert!(app.scan_job.is_none() && Arc::ptr_eq(app.scan.as_ref().unwrap(), &restored));
+            let counts = app
+                .cleanup_review
+                .latest_batch
+                .expect("approved basket results");
+            assert_eq!(
+                counts.batch_state(),
+                open_gdu::operations::BatchState::PartiallyCompleted
+            );
+            assert_eq!((counts.completed, counts.unresolved), (3, 1));
+            assert_eq!(
+                app.cleanup_review
+                    .basket
+                    .get(&paths[3])
+                    .unwrap()
+                    .lifecycle
+                    .state,
+                BasketState::Stale
+            );
             assert!(app.finder_review_ready());
         }
     }
@@ -4633,6 +5034,7 @@ pub(crate) mod navigation_tests {
                 finder_witness: None,
                 recovery_reviewed_at: None,
                 journal_key: None,
+                removal: None,
             }],
             true,
         );

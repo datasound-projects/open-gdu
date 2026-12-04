@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.1
+
+- Cleanup tracks validation, authorization, processing and verification per item, and reports mixed outcomes independently. Verified removals clear the basket. Failures, changed paths and ambiguous results stay available for review.
+- The removal journal reconciles interrupted operations against stored filesystem evidence. Retries require fresh validation and confirmation. A Finder handoff records what can be verified at the original location.
+- Cleanup and Explore apply the same filesystem safety safeguards, including protected system and user Library data. Permanent deletion still requires typing `DELETE`.
+- The AI Assistant can inspect redacted basket states and propose entries through its built-in MCP tools. Only the user can add a proposal or authorize removal.
+- The release workflow checks dependencies and permissions, builds for Apple Silicon and Intel, and publishes the verified source installer with its SHA-256 checksum.
+
 ## 0.13.0
 
 - The Cleanup Basket reconciles verified removals across windows and restarts. Failed operations and replacement files remain available for review.

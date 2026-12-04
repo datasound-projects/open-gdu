@@ -373,7 +373,8 @@ tool_list! {
     Models => "get_model_storage", "Read indexed model storage", "List observed model formats and measured local model allocation by provider. File formats do not establish licensing or runtime activity.", empty;
     Estimate(ItemsArgs) => "estimate_recoverable_space", "Estimate review impact", "Estimate the allocated size upper bound of referenced reviewable files. This is neither a reclaim guarantee nor eligibility for removal.", items;
     Plan => "generate_cleanup_plan", "Find cleanup review candidates", "Find regenerable file review candidates from GDU cleanup classifications. User must assess context before any manual cleanup.", empty;
-    Propose(ItemsArgs) => "propose_selection", "Propose files for review", "Show an advisory list. Only the user can add those items to the app selection. It never stages or deletes anything.", items;
+    Basket(PageArgs) => "get_cleanup_basket", "Inspect cleanup basket", "Read current basket states, redacted blocking reasons, recent removal results and estimated allocation. No filesystem changes or removal authorization.", page;
+    Propose(ItemsArgs) => "propose_selection", "Propose files for review", "Show an advisory list. Only the user can add those items to their selection or Cleanup Basket. The proposal never changes either.", items;
     Navigate(ItemArgs) => "navigate_to_item", "Show item in Explore", "Offer to navigate to a verified file or folder reference.", item;
     Filters(Search) => "apply_view_filters", "Show filtered items in Explore", "Offer to apply storage filters in Explore. This doesn't select or change files.", search;
     StartSecurity(SecurityScanArgs) => "start_security_scan", "Start local security scan", "Propose a bounded read-only macOS security snapshot when the user explicitly requests it. Wait for a separate completed result.", security_mode;

@@ -47,7 +47,7 @@ Pull requests, main-branch pushes, and version tags run the same macOS matrix. T
 | Storage and GDU scanning | Native APFS byte counters before and after a write, filesystem change notification, and an installed-app scan compared with upstream GDU for count, allocated bytes and apparent bytes. |
 | Cleanup and selection | Reviewed permanent deletion inside a write-restricted fixture, native Trash on a disposable disk image, and a mixed selection that preserves its keeper. |
 | Navigation and persistence | The existing Rust application tests exercise page transitions, rescan, selection, the saved basket and restored scans. |
-| Security and permissions | Go race tests, synthetic socket inspection, app and helper permission probes, and incomplete coverage when a location is unreadable. |
+| Security and permissions | RustSec and Go advisories, Go race tests, synthetic socket inspection, app and helper permission probes, and incomplete coverage when a location is unreadable. |
 | Installation | Apple Silicon and Intel each build from the same checksummed source ZIP, verify the installed signature and execute the installed scanner. Packaging tests exercise rollback and reject incompatible bundles. |
 
 For local verification after preparing the pinned tools, run these commands from the repository root on macOS with Python 3.9 or later and the Apple Command Line Tools installed. The runner confines file operations to disposable fixtures and detaches its test volume afterward.
@@ -60,7 +60,7 @@ python3 scripts/test-isolated-macos.py --go "$work/gdu-tests" \
   --cargo-artifacts "$work/rust-tests.jsonl" --storage-checks --native-volume-checks
 ```
 
-For a source release, update the version and README installation commands together, merge the reviewed commit, then push its matching `vMAJOR.MINOR.PATCH` tag. The tag run packages committed files once. Both architecture jobs install those exact ZIP bytes. GitHub publishes `Open-GDU.zip` and `SHA256SUMS` only after both jobs pass and the tag still points to the tested commit. Pull requests and manual validation runs only run checks. A failed or cancelled check blocks the publishing job. Retry the failed job for runner failures. Fix product failures in a reviewed commit and use a new version for an already published release.
+For a source release, update the version and README installation commands together, merge the reviewed commit, then push its matching `vMAJOR.MINOR.PATCH` tag. The tag run packages committed files once. Both architecture jobs install those exact ZIP bytes. GitHub publishes `Open-GDU.zip` and `SHA256SUMS` only after the dependency checks and both architecture jobs pass, and the tag still points to the tested commit on the default branch. Pull requests and manual validation runs only run checks. A failed or cancelled check blocks the publishing job. Retry the failed job for runner failures. Fix product failures in a reviewed commit and use a new version for an already published release.
 
 ## Notarized macOS releases
 

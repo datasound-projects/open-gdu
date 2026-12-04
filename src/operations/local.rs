@@ -57,7 +57,7 @@ impl FinderBatch {
 
     /// Consume the exact review approved in the modal. Nothing is resumed from the journal.
     pub fn remove_here(
-        mut self,
+        self,
         scan: &Scan,
         settings: &Settings,
         retained: &[Id],
@@ -65,27 +65,66 @@ impl FinderBatch {
         cancel: &AtomicBool,
         confirmation: &str,
     ) -> Result<LocalRemoval> {
+        self.remove_here_reporting(
+            scan,
+            settings,
+            retained,
+            duplicates,
+            cancel,
+            confirmation,
+            &[],
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn remove_here_reporting(
+        mut self,
+        scan: &Scan,
+        settings: &Settings,
+        retained: &[Id],
+        duplicates: Option<&Report>,
+        cancel: &AtomicBool,
+        confirmation: &str,
+        authorization: &[Target],
+        mut notify: impl FnMut(&Outcome),
+    ) -> Result<LocalRemoval> {
         ensure!(self.can_remove_here(), "Use Finder for this selection");
         ensure!(
             self.method != Method::Permanent || confirmation == "DELETE",
             "Permanent deletion requires the typed confirmation"
         );
         let _removal_lock = crate::history::lock_removal()?;
-        self.revalidate(scan, settings, retained, cancel)?;
         crate::history::validate_removal_journal()?;
-        let keepers = self.confirm_duplicate_copies(duplicates, cancel)?;
-        if !self.rescue_ids.is_empty() {
-            self.revalidate_rescue(duplicates.context("Verify the installer copies again")?)?;
-        }
-        self.revalidate_paths(settings)?;
-        Self::revalidate_duplicate_keepers(&keepers)?;
+        let basket_review = !authorization.is_empty();
+        let direct_keepers = if basket_review {
+            crate::gdu::verify_review_policy(scan)?;
+            Vec::new()
+        } else {
+            self.revalidate(scan, settings, retained, cancel)?;
+            let keepers = self.confirm_duplicate_copies(duplicates, cancel)?;
+            if !self.rescue_ids.is_empty() {
+                self.revalidate_rescue(duplicates.context("Verify the installer copies again")?)?;
+            }
+            self.revalidate_paths(settings)?;
+            Self::revalidate_duplicate_keepers(&keepers)?;
+            keepers
+        };
+        let saved = crate::history::read_settings()?;
+        let mut copy_evidence = self.verified_copies;
+        copy_evidence.sort_unstable_by_key(|(id, _, _)| *id);
         let mut active = basket::ActiveFiles::capture(cancel)?;
         let mut checked_at = std::time::Instant::now();
         let mut results = LocalRemoval {
             outcomes: Vec::with_capacity(self.items.len()),
             changed: false,
         };
+        crate::history::start_basket_operations(
+            authorization,
+            settings.retention.remember_cleanup_queue,
+        )?;
         let mut progress = RemovalProgress::default();
+        let operation_id = self.operation.clone();
         for item in &mut self.items {
             progress.removed = 0;
             let rescue_copy = self.rescue_ids.contains(&item.entries.start);
@@ -95,6 +134,7 @@ impl FinderBatch {
                 Method::Trash => "Move to Trash",
                 Method::Permanent => "Delete permanently",
             };
+            let key = format!("{operation_id}-{:010}", item.entries.start);
             let mut outcome = Outcome {
                 at: crate::model::now(),
                 path: item.path.clone(),
@@ -103,16 +143,55 @@ impl FinderBatch {
                 verified: false,
                 finder_witness: None,
                 recovery_reviewed_at: None,
-                journal_key: None,
+                journal_key: Some(key.clone()),
+                removal: Some(RemovalTrace::new(
+                    operation_id.clone(),
+                    self.method,
+                    item.witness(),
+                    false,
+                )),
             };
-            let key = crate::history::journal_key();
             let mut link_warning = None;
+            let mut preflight_complete = false;
+            let mut attempted = false;
+            let mut uncertain = false;
             let mut operation = || -> Result<PathBuf> {
                 ensure!(
                     !cancel.load(Ordering::Relaxed),
                     "Cancelled before moving this item"
                 );
-                Self::revalidate_duplicate_keepers(&keepers)?;
+                let reviewed_keepers;
+                let keepers = if basket_review {
+                    Self::revalidate_item(
+                        item,
+                        scan,
+                        settings,
+                        &saved,
+                        retained,
+                        cancel,
+                        self.method,
+                    )?;
+                    let first =
+                        copy_evidence.partition_point(|(id, _, _)| *id < item.entries.start);
+                    let end = copy_evidence.partition_point(|(id, _, _)| *id < item.entries.end);
+                    reviewed_keepers = Self::confirm_duplicates(
+                        std::slice::from_ref(item),
+                        &copy_evidence[first..end],
+                        duplicates,
+                        cancel,
+                    )?;
+                    if rescue_copy {
+                        Self::revalidate_rescue_item(
+                            item,
+                            duplicates.context("Verify the installer copies again")?,
+                        )?;
+                    }
+                    &reviewed_keepers
+                } else {
+                    &direct_keepers
+                };
+                Self::revalidate_duplicate_keepers(keepers)?;
+
                 if checked_at.elapsed() >= std::time::Duration::from_secs(2) {
                     active = basket::ActiveFiles::capture(cancel)?;
                     checked_at = std::time::Instant::now();
@@ -127,12 +206,15 @@ impl FinderBatch {
                 item.revalidate(settings)?;
                 active.check(&item.path, &item.fingerprint)?;
                 let mut staged = Staging::new(item)?;
+                outcome.removal.as_mut().expect("removal trace").staged =
+                    Some(staged.payload.clone());
                 outcome.result = format!(
                     "Approved. If interrupted, check the original path, Trash and {}.",
                     staged.payload.display()
                 );
                 crate::history::record(&key, &outcome)
                     .context("Could not write the removal journal")?;
+                notify(&outcome);
                 item.revalidate_saved_policy(&crate::history::read_settings()?)?;
                 item.revalidate(settings)?;
                 ensure!(
@@ -155,13 +237,15 @@ impl FinderBatch {
                 } else {
                     None
                 };
+                preflight_complete = true;
                 staged.take(item)?;
+                attempted = true;
                 results.changed = true;
                 let moved = staged
                     .check(item, scan, self.method, cancel, &progress.links)
                     .and_then(|checked| {
                         item.revalidate_saved_policy(&crate::history::read_settings()?)?;
-                        Self::revalidate_duplicate_keepers(&keepers)?;
+                        Self::revalidate_duplicate_keepers(keepers)?;
                         if item.contains_disk_image
                             || checked_at.elapsed() >= std::time::Duration::from_secs(2)
                         {
@@ -187,36 +271,82 @@ impl FinderBatch {
                             "Removal stopped after deleting {} reviewed entries. Remaining contents were restored", progress.removed
                         ))),
                         Ok(()) => Err(error.context("Removal stopped. The item was restored")),
-                        Err(restore) => Err(error.context(format!(
-                            "Removal stopped. Check Trash, {} and the original path. Restore returned: {restore:#}",
-                            staged.payload.display()
-                        ))),
+                        Err(restore) => {
+                            uncertain = true;
+                            Err(error.context(format!(
+                                "Removal stopped. Check Trash, {} and the original path. Restore returned: {restore:#}",
+                                staged.payload.display()
+                            )))
+                        },
                     },
                 }
             };
+            let mut verification = None;
             match (operation)() {
                 Ok(destination) => {
-                    outcome.verified = matches!(Self::original_path_absent(item), Ok(true));
-                    outcome.result = match self.method {
+                    let trace = outcome.removal.as_mut().expect("removal trace");
+                    trace.checked_mutation = true;
+                    if self.method == Method::Trash {
+                        trace.destination = Some(destination.clone());
+                    }
+                    let detail = match self.method {
                         Method::Trash => format!("Moved to Trash at {}.", destination.display()),
                         Method::Permanent => "Permanently deleted the reviewed item.".into(),
                     };
-                    if !outcome.verified {
-                        outcome
-                            .result
-                            .push_str(" The original path could not be verified absent.");
+                    outcome.transition(State::Verifying, &detail)?;
+                    verification = Some(outcome.clone());
+                    let verified = crate::history::record(&key, &outcome).and_then(|()| {
+                        notify(&outcome);
+                        outcome.verify(&detail)
+                    });
+                    if let Err(error) = verified {
+                        outcome.transition(
+                            State::Reconciling,
+                            format!("{detail} Verification needs review. {error:#}"),
+                        )?;
                     }
                     if let Some(warning) = link_warning {
                         outcome.result.push_str(&warning);
                     }
                 }
-                Err(error) => outcome.result = format!("Removal needs review. {error:#}"),
+                Err(error) => {
+                    let observed = outcome
+                        .removal
+                        .as_ref()
+                        .expect("removal trace")
+                        .witness
+                        .observe(&item.path);
+                    let state = if uncertain {
+                        State::Reconciling
+                    } else if attempted {
+                        if item.path.symlink_metadata().is_ok() {
+                            State::Failed
+                        } else {
+                            State::Reconciling
+                        }
+                    } else {
+                        match observed {
+                            Ok(true) => State::Missing,
+                            Ok(false) if cancel.load(Ordering::Relaxed) => State::Cancelled,
+                            Ok(false) if !preflight_complete => State::Blocked,
+                            Ok(false) => State::Failed,
+                            Err(_) if item.path.symlink_metadata().is_ok() => State::Stale,
+                            Err(_) => State::Reconciling,
+                        }
+                    };
+                    outcome.transition(state, format!("Removal needs review. {error:#}"))?;
+                }
             }
             if let Err(error) = crate::history::record(&key, &outcome) {
-                outcome
-                    .result
-                    .push_str(&format!(" Journal write failed. {error:#}"));
+                let detail = format!("{} Journal write failed. {error:#}", outcome.result);
+                if outcome.state().completed() {
+                    outcome = verification.expect("verified operation has a preceding receipt");
+                    outcome.transition(State::Reconciling, detail)?;
+                } else {
+                    outcome.result = detail;
+                }
             }
+            notify(&outcome);
             results.outcomes.push(outcome);
         }
         Ok(results)
@@ -725,6 +855,196 @@ mod tests {
             scan.root_identity(&root),
             Some(&platform::capture_directory(&root).unwrap().identity)
         );
+    }
+
+    #[test]
+    fn basket_finishes_independently_when_another_approved_path_changes() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for name in ["one.txt", "two.txt"] {
+            fs::write(root.join(name), b"reviewed").unwrap();
+        }
+        let (scan, _) = scanned(&root, "one.txt");
+        let mut settings = scan.settings.clone();
+        settings.retention.remember_cleanup_queue = false;
+        let cancel = AtomicBool::new(false);
+        let selected = ["one.txt", "two.txt"]
+            .map(|name| Target::bookmark(root.join(name), 4096, false, "fixture".into()))
+            .to_vec();
+        let mut lifecycle = BasketBatch::validate(&selected).unwrap();
+        for item in &selected {
+            lifecycle.finish_review(&item.id, Ok(()), false);
+        }
+        let plan = FinderBatch::review_checked_basket(
+            &scan,
+            selected.clone(),
+            &settings,
+            &[],
+            Method::Permanent,
+            &cancel,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let first = plan.items[0].path.clone();
+        let second = plan.items[1].path.clone();
+        let authorization = lifecycle.authorize(&plan, &scan).unwrap();
+        let mut visited = Vec::new();
+        let result = plan
+            .remove_here_reporting(
+                &scan,
+                &settings,
+                &[],
+                None,
+                &cancel,
+                "DELETE",
+                &authorization,
+                |outcome| {
+                    visited.push((outcome.path.clone(), outcome.state()));
+                    lifecycle.observe(outcome);
+                    if outcome.path == first && outcome.state() == State::PermanentlyDeleted {
+                        fs::write(
+                            &second,
+                            b"replacement changed while the first operation completed",
+                        )
+                        .unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(result.outcomes[0].state(), State::PermanentlyDeleted);
+        assert!(visited.contains(&(first.clone(), State::Verifying)));
+        assert_eq!(result.outcomes[1].state(), State::Stale);
+        assert!(!first.exists());
+        assert_eq!(
+            fs::read(&second).unwrap(),
+            b"replacement changed while the first operation completed"
+        );
+        let checked = BasketReconciliation::run(selected, &authorization, &result.outcomes, true);
+        lifecycle.finish(&checked, &result.outcomes);
+        assert_eq!(checked.removed.len(), 1);
+        assert_eq!(checked.entries[0].path, second);
+        let counts = BasketCounts::of(lifecycle.members().map(|item| item.lifecycle.state));
+        assert_eq!(counts.batch_state(), BatchState::PartiallyCompleted);
+        assert_eq!((counts.completed, counts.unresolved), (1, 1));
+    }
+
+    #[test]
+    fn typed_journal_reconciles_two_process_crash_boundaries() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+        };
+        if cfg!(debug_assertions) {
+            return;
+        }
+        const MODE: &str = "OPEN_GDU_TEST_BASKET_CRASH_MODE";
+        const FIXTURE: &str = "OPEN_GDU_TEST_BASKET_CRASH_FIXTURE";
+        if let Some(mode) = std::env::var_os(MODE) {
+            let root = PathBuf::from(std::env::var_os(FIXTURE).expect("fixture root"));
+            let (scan, id) = scanned(&root, "item.txt");
+            let cancel = AtomicBool::new(false);
+            let plan = FinderBatch::prepare(
+                &scan,
+                &[id],
+                id,
+                &scan.settings,
+                &[],
+                Method::Permanent,
+                &cancel,
+            )
+            .unwrap();
+            let wait_for_exit = || -> ! {
+                println!("BASKET_CRASH_BOUNDARY");
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            };
+            if mode == "staged" {
+                let item = &plan.items[0];
+                let stage = Staging::new(item).unwrap();
+                let mut trace = plan.removal_trace(item, false);
+                trace.staged = Some(stage.payload.clone());
+                let key = plan.operation_key(item);
+                let outcome = Outcome {
+                    at: crate::model::now(),
+                    path: item.path.clone(),
+                    action: "Delete permanently".into(),
+                    result: "Staging authorization".into(),
+                    verified: false,
+                    finder_witness: None,
+                    recovery_reviewed_at: None,
+                    journal_key: Some(key.clone()),
+                    removal: Some(trace),
+                };
+                let _lock = crate::history::lock_removal().unwrap();
+                crate::history::record(&key, &outcome).unwrap();
+                stage.take(item).unwrap();
+                wait_for_exit();
+            }
+            plan.remove_here_reporting(
+                &scan,
+                &scan.settings,
+                &[],
+                None,
+                &cancel,
+                "DELETE",
+                &[],
+                |outcome| {
+                    if outcome.state() == State::Verifying {
+                        wait_for_exit();
+                    }
+                },
+            )
+            .unwrap();
+            panic!("expected to stop at the verification boundary");
+        }
+        for (mode, expected) in [
+            ("staged", State::Reconciling),
+            ("verifying", State::PermanentlyDeleted),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().canonicalize().unwrap();
+            let data = root.join("profile");
+            let location = root.join("scan");
+            fs::create_dir(&location).unwrap();
+            let path = location.join("item.txt");
+            fs::write(&path, b"disposable crash evidence").unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operations::local::tests::typed_journal_reconciles_two_process_crash_boundaries", "--nocapture"])
+                .env(MODE, mode).env(FIXTURE, &location).env("OPEN_GDU_DATA", &data)
+                .stdout(Stdio::piped()).spawn().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            let reached_boundary = output
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == "BASKET_CRASH_BOUNDARY");
+            let _ = child.kill();
+            let status = child.wait().unwrap();
+            assert!(
+                reached_boundary && !status.success(),
+                "crash boundary {mode}"
+            );
+            assert!(!path.exists());
+            crate::history::reconcile_finder_handoffs_at(&data).unwrap();
+            let pending = fs::read_to_string(data.join("operation-journal.jsonl")).unwrap();
+            let record: serde_json::Value =
+                serde_json::from_str(pending.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                record["outcome"]["removal"]["phase"]["state"],
+                serde_json::to_value(expected).unwrap()
+            );
+            assert_eq!(record["outcome"]["verified"], expected.completed());
+            let staged = PathBuf::from(record["outcome"]["removal"]["staged"].as_str().unwrap());
+            if mode == "staged" {
+                assert_eq!(fs::read(staged).unwrap(), b"disposable crash evidence");
+            } else {
+                assert!(!staged.exists());
+            }
+        }
     }
 
     #[test]

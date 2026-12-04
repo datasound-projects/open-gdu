@@ -16,15 +16,24 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod basket;
+mod lifecycle;
 #[cfg(target_os = "macos")]
 mod local;
 #[cfg(target_os = "macos")]
 pub use basket::SafetyClass;
+pub use lifecycle::{
+    BasketBatch, BasketCounts, BasketReconciliation, BatchState, Lifecycle, RemovalTrace, State,
+    reconcile_entries,
+};
 #[cfg(target_os = "macos")]
 pub use local::LocalRemoval;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub lifecycle: Lifecycle,
     pub path: PathBuf,
     pub bytes: u64,
     #[serde(default)]
@@ -37,6 +46,10 @@ pub struct Target {
     #[serde(default)]
     pub rescue_copy: bool,
     fingerprint: Option<Fingerprint>,
+    #[serde(default)]
+    parent: Option<Identity>,
+    #[serde(default)]
+    folder: Option<bool>,
 }
 
 impl Target {
@@ -44,12 +57,20 @@ impl Target {
     /// requires the indexed policy, matching identity, and a fresh review.
     pub fn bookmark(path: PathBuf, bytes: u64, folder: bool, reason: String) -> Self {
         let fingerprint = finder_fingerprint(&path, folder).ok();
+        let parent = path
+            .parent()
+            .and_then(|p| finder_fingerprint(p, true).ok())
+            .map(|fp| fp.identity);
         Self {
+            id: crate::history::journal_key(),
+            lifecycle: Lifecycle::queued(),
             path,
             bytes,
             size_unknown: false,
             reason,
             fingerprint,
+            parent,
+            folder: Some(folder),
             other_reasons: Vec::new(),
             verified_copy: false,
             rescue_copy: false,
@@ -57,7 +78,14 @@ impl Target {
     }
 
     pub fn verified_copy(copy: &Copy) -> Self {
+        let parent = copy
+            .path
+            .parent()
+            .and_then(|p| finder_fingerprint(p, true).ok())
+            .map(|fp| fp.identity);
         Self {
+            id: crate::history::journal_key(),
+            lifecycle: Lifecycle::queued(),
             path: copy.path.clone(),
             bytes: copy.allocated,
             size_unknown: false,
@@ -66,12 +94,20 @@ impl Target {
             verified_copy: true,
             rescue_copy: false,
             fingerprint: Some(copy.fingerprint.clone()),
+            parent,
+            folder: Some(false),
         }
     }
 
     pub fn merge_evidence(&mut self, previous: &Self) {
         if self.fingerprint != previous.fingerprint {
             return;
+        }
+        if self.id != previous.id {
+            self.id = previous.id.clone();
+            self.lifecycle = previous.lifecycle.clone();
+        } else if previous.lifecycle.at > self.lifecycle.at {
+            self.lifecycle = previous.lifecycle.clone();
         }
         self.verified_copy |= previous.verified_copy;
         self.rescue_copy |= previous.rescue_copy;
@@ -102,7 +138,7 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Method {
     Trash,
     Permanent,
@@ -121,6 +157,8 @@ pub struct Outcome {
     pub recovery_reviewed_at: Option<i64>,
     #[serde(skip)]
     pub journal_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<RemovalTrace>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -164,6 +202,13 @@ pub fn safety_classification(index: &Index, id: Id) -> SafetyClass {
 }
 
 fn check_policy(path: &Path, root: &Path, settings: &Settings, kind: ReviewKind) -> Result<()> {
+    ensure!(
+        !path.components().any(|part| part
+            .as_os_str()
+            .to_string_lossy()
+            .starts_with(".open-gdu-removal-")),
+        "Open-GDU recovery data is protected. Review its original and staging paths in Past actions."
+    );
     ensure!(
         (path != root || kind == ReviewKind::Basket) && platform::beneath(path, root),
         "Target is outside the scanned root"
@@ -690,6 +735,7 @@ pub const FINDER_BATCH_LIMIT: usize = 256;
 
 #[derive(Debug)]
 pub struct FinderBatch {
+    operation: String,
     pub parent: PathBuf,
     pub items: Vec<FinderReview>,
     pub remaining: usize,
@@ -701,8 +747,17 @@ pub struct FinderBatch {
 }
 
 impl FinderBatch {
+    pub fn operation_key(&self, item: &FinderReview) -> String {
+        format!("{}-{:010}", self.operation, item.entries.start)
+    }
+
+    pub fn removal_trace(&self, item: &FinderReview, finder: bool) -> RemovalTrace {
+        RemovalTrace::new(self.operation.clone(), self.method, item.witness(), finder)
+    }
+
     fn empty(parent: PathBuf, method: Method) -> Self {
         Self {
+            operation: crate::history::journal_key(),
             parent,
             items: Vec::new(),
             remaining: 0,
@@ -771,6 +826,7 @@ impl FinderBatch {
         ensure!(item.path == authority.path(), "The selected bundle changed");
         item.application = Some(authority);
         Ok(Self {
+            operation: crate::history::journal_key(),
             parent: item
                 .path
                 .parent()
@@ -984,6 +1040,29 @@ impl FinderBatch {
         cancel: &AtomicBool,
         check: impl Fn(Id, &Target) -> Result<()>,
     ) -> Result<Self> {
+        Self::review_checked_basket_reporting(
+            scan,
+            selected,
+            settings,
+            retained,
+            method,
+            cancel,
+            check,
+            |_, _| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_checked_basket_reporting(
+        scan: &Scan,
+        selected: Vec<Target>,
+        settings: &Settings,
+        retained: &[Id],
+        method: Method,
+        cancel: &AtomicBool,
+        check: impl Fn(Id, &Target) -> Result<()>,
+        mut rejected: impl FnMut(&Target, &str),
+    ) -> Result<Self> {
         crate::gdu::verify_review_policy(scan)?;
         let saved = crate::history::read_settings()?;
         let mut indexed = std::collections::BTreeMap::new();
@@ -997,6 +1076,10 @@ impl FinderBatch {
                     "Two selected paths refer to the same item. Choose one spelling."
                 );
             } else {
+                rejected(
+                    &entry,
+                    "Outside the saved scan. Open or scan the original location.",
+                );
                 missing_ancestors.extend(
                     platform::volume_alias(&entry.path)
                         .ancestors()
@@ -1053,7 +1136,9 @@ impl FinderBatch {
                 Err(error) => {
                     // The parent cannot proceed. Its explicitly checked children may still qualify separately.
                     let (_, parent) = group.pop_first().expect("selected parent");
-                    skipped.push((parent.path, format!("{error:#}")));
+                    let reason = format!("{error:#}");
+                    rejected(&parent, &reason);
+                    skipped.push((parent.path, reason));
                     indexed.append(&mut group);
                 }
             }
@@ -1102,43 +1187,58 @@ impl FinderBatch {
         crate::gdu::verify_review_policy(scan)?;
         let saved = crate::history::read_settings()?;
         for item in &self.items {
-            item.revalidate_saved_policy(&saved)?;
-            item.revalidate(settings)?;
-            let current = FinderReview::prepare_scoped(
+            Self::revalidate_item(item, scan, settings, &saved, retained, cancel, self.method)?;
+        }
+        Ok(())
+    }
+
+    fn revalidate_item(
+        item: &FinderReview,
+        scan: &Scan,
+        settings: &Settings,
+        saved: &Settings,
+        retained: &[Id],
+        cancel: &AtomicBool,
+        method: Method,
+    ) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = method;
+        item.revalidate_saved_policy(saved)?;
+        item.revalidate(settings)?;
+        let current = FinderReview::prepare_scoped(
+            scan,
+            item.entries.start,
+            settings,
+            first_retained(retained, item.entries.clone()),
+            item.kind,
+            cancel,
+        )?;
+        ensure!(
+            current.path == item.path
+                && current.fingerprint == item.fingerprint
+                && current.parent == item.parent
+                && current.subtree == item.subtree
+                && current.shared == item.shared,
+            "Item or descendants changed during review: {}",
+            item.path.display()
+        );
+        #[cfg(target_os = "macos")]
+        if let Some(application) = &item.application {
+            ensure!(
+                method == Method::Trash && application.path() == item.path,
+                "A reviewed bundle can only be moved to Trash at its verified path"
+            );
+            let signed = crate::inventory::review::inspect(
                 scan,
                 item.entries.start,
-                settings,
-                first_retained(retained, item.entries.clone()),
-                item.kind,
+                Some(application.identifier()),
                 cancel,
             )?;
             ensure!(
-                current.path == item.path
-                    && current.fingerprint == item.fingerprint
-                    && current.parent == item.parent
-                    && current.subtree == item.subtree
-                    && current.shared == item.shared,
-                "Item or descendants changed during review: {}",
-                item.path.display()
+                &signed == application,
+                "Application signing information changed"
             );
-            #[cfg(target_os = "macos")]
-            if let Some(application) = &item.application {
-                ensure!(
-                    self.method == Method::Trash && application.path() == item.path,
-                    "A reviewed bundle can only be moved to Trash at its verified path"
-                );
-                let signed = crate::inventory::review::inspect(
-                    scan,
-                    item.entries.start,
-                    Some(application.identifier()),
-                    cancel,
-                )?;
-                ensure!(
-                    &signed == application,
-                    "Application signing information changed"
-                );
-                item.revalidate(settings)?;
-            }
+            item.revalidate(settings)?;
         }
         Ok(())
     }
@@ -1153,22 +1253,27 @@ impl FinderBatch {
         for item in self.items.iter().filter(|item| {
             self.rescue_ids.is_empty() || self.rescue_ids.contains(&item.entries.start)
         }) {
-            ensure!(
-                item.entries.len() == 1 && !item.folder && !item.shared,
-                "Storage Rescue requires individually allocated regular files"
-            );
-            let id = item.entries.start;
-            let (_, copy) = report
-                .non_keeper(id)
-                .context("Duplicate evidence is unavailable")?;
-            ensure!(
-                copy.path == item.path
-                    && !copy.shared
-                    && !copy.protected
-                    && crate::rescue::independent(&item.path, &copy.fingerprint),
-                "A Rescue copy changed or its allocation is no longer verified"
-            );
+            Self::revalidate_rescue_item(item, report)?;
         }
+        Ok(())
+    }
+
+    fn revalidate_rescue_item(item: &FinderReview, report: &Report) -> Result<()> {
+        ensure!(
+            item.entries.len() == 1 && !item.folder && !item.shared,
+            "Storage Rescue requires individually allocated regular files"
+        );
+        let id = item.entries.start;
+        let (_, copy) = report
+            .non_keeper(id)
+            .context("Duplicate evidence is unavailable")?;
+        ensure!(
+            copy.path == item.path
+                && !copy.shared
+                && !copy.protected
+                && crate::rescue::independent(&item.path, &copy.fingerprint),
+            "A Rescue copy changed or its allocation is no longer verified"
+        );
         Ok(())
     }
 
@@ -1187,8 +1292,21 @@ impl FinderBatch {
         report: impl Into<Option<&'a Report>>,
         cancel: &AtomicBool,
     ) -> Result<Vec<Copy>> {
-        let report = report.into();
-        for (id, path, stamp) in &self.verified_copies {
+        Self::confirm_duplicates(
+            &self.items,
+            self.verified_copies.iter(),
+            report.into(),
+            cancel,
+        )
+    }
+
+    fn confirm_duplicates<'a>(
+        items: &[FinderReview],
+        evidence: impl IntoIterator<Item = &'a (Id, PathBuf, Fingerprint)>,
+        report: Option<&Report>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Copy>> {
+        for (id, path, stamp) in evidence {
             ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
             ensure!(
                 report
@@ -1205,7 +1323,7 @@ impl FinderBatch {
         };
         let mut checked = HashSet::new();
         let mut keepers = Vec::new();
-        for item in &self.items {
+        for item in items {
             for id in item.entries.clone() {
                 ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
                 if report.membership.contains_key(&id) {
@@ -1337,14 +1455,8 @@ pub fn target(
     if let Some((_, i)) = duplicates.and_then(|r| r.membership.get(&id).copied()) {
         ensure!(i != 0, "This copy is marked for retention in Duplicates");
     }
-    Ok(Target {
-        path,
-        bytes: node.a.allocated,
-        size_unknown: false,
-        reason,
-        other_reasons: Vec::new(),
-        verified_copy: duplicates.is_some_and(|r| r.membership.contains_key(&id)),
-        rescue_copy: false,
-        fingerprint: Some(fingerprint),
-    })
+    let mut target = Target::bookmark(path, node.a.allocated, false, reason);
+    target.fingerprint = Some(fingerprint);
+    target.verified_copy = duplicates.is_some_and(|r| r.membership.contains_key(&id));
+    Ok(target)
 }

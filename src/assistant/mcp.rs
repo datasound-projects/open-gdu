@@ -140,8 +140,22 @@ fn local_protocol_lists_tools_and_only_proposes_approved_capabilities() {
         propose(&call("get_scan_status")).unwrap(),
         Tool::Status
     ));
+    assert!(matches!(
+        propose(&call("get_cleanup_basket")).unwrap(),
+        Tool::Basket(_)
+    ));
+    assert!(
+        propose(
+            &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+        "name":"get_cleanup_basket","arguments":{"confirm":true,"delete":true}}})
+        )
+        .is_err()
+    );
     for capability in [
         "delete_files",
+        "authorize_cleanup",
+        "move_to_trash",
+        "delete_permanently",
         "remove_application",
         "apply_cleanup",
         "execute_shell",

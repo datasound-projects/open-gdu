@@ -60,6 +60,7 @@ pub enum Interaction {
     Tool(Box<(Tool, References)>),
     Item(Weak<Scan>, Id, ItemAction),
     Select(Weak<Scan>, Vec<Id>),
+    AddToBasket(Weak<Scan>, Vec<Id>),
 }
 
 pub enum ItemAction {
@@ -154,6 +155,10 @@ impl<'a> State<'a> {
             }
             Tool::Status => {
                 Ok("Read the current stage, discovered item count and coverage status.".into())
+            }
+            Tool::Basket(args) => {
+                tools::offset(args.offset)?;
+                Ok("Read cleanup states, non-sensitive reasons and allocation estimates. Item names and paths stay local.".into())
             }
             Tool::StartSecurity(args) => {
                 ensure!(
@@ -317,7 +322,12 @@ impl App {
                     self.action(ctx, action);
                 }
             }
-            Interaction::Select(bound, ids) => {
+            interaction @ (Interaction::Select(..) | Interaction::AddToBasket(..)) => {
+                let (bound, ids, stage) = match interaction {
+                    Interaction::Select(bound, ids) => (bound, ids, false),
+                    Interaction::AddToBasket(bound, ids) => (bound, ids, true),
+                    _ => unreachable!(),
+                };
                 if let Some(scan) = self.scan.clone()
                     && !self.stale
                     && self.scan_job.is_none()
@@ -332,6 +342,10 @@ impl App {
                         })
                         .collect::<Vec<_>>();
                     let count = accepted.len();
+                    if count != 0 && stage {
+                        self.bookmark_ids(ctx, Arc::new(accepted), "Accepted AI proposal");
+                        return;
+                    }
                     if count != 0 {
                         self.change_view(View::Explore, ctx);
                         self.close_finder_review();
@@ -378,6 +392,10 @@ impl App {
         let ready = |data| Ok(LocalWork::Ready(Evidence::status(data)));
         match tool {
             Tool::Status => return Ok(LocalWork::Ready(state.status(self))),
+            Tool::Basket(args) => {
+                let offset = tools::offset(args.offset)?;
+                return ready(self.cleanup_basket_evidence(offset));
+            }
             Tool::StartScan(args) => {
                 ensure!(
                     self.finder_review_ready_for_scan(),
@@ -759,8 +777,61 @@ impl App {
             | Tool::SecurityFinding(_)
             | Tool::SecurityNetwork(_)
             | Tool::SecurityHistory
-            | Tool::ShowSecurity => unreachable!(),
+            | Tool::ShowSecurity
+            | Tool::Basket(_) => unreachable!(),
         }
+    }
+
+    fn cleanup_basket_evidence(&self, offset: usize) -> serde_json::Value {
+        use open_gdu::operations::{BasketCounts, State};
+        let review = &self.cleanup_review;
+        let batch = review
+            .lifecycle
+            .as_ref()
+            .and_then(|batch| batch.try_lock().ok());
+        let rows = review.basket.entries();
+        let phase = |item| crate::app::CleanupReview::lifecycle_for(item, batch.as_deref());
+        let counts = BasketCounts::of(rows.iter().map(|item| phase(item).state));
+        let totals = review.basket.totals(
+            rows.iter()
+                .filter(|item| phase(item).state == State::Ready)
+                .map(|item| &item.path),
+        );
+        let page: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(PAGE)
+            .map(|(i, item)| {
+                let phase = phase(item);
+                json!({
+                    "item_number": i + 1,
+                    "state": phase.state,
+                    "reason": phase.public_reason(),
+                    "recorded_allocated_bytes": (!item.size_unknown).then_some(item.bytes),
+                })
+            })
+            .collect();
+        let active = batch.as_ref().map(|batch| {
+            let totals = BasketCounts::of(batch.members().map(|item| item.lifecycle.state));
+            json!({"state":totals.batch_state(),"totals":totals})
+        });
+        let actions = self
+            .cleanup_events
+            .iter()
+            .take(6)
+            .map(|outcome| {
+                json!({
+                    "at":outcome.at,"state":outcome.state(),"verified":outcome.verified,
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "basket_counts":counts,"items":page,"next_offset":tools::next_offset(offset, rows.len()),
+            "ready_allocation_upper_bound_bytes":totals.bytes,"ready_unmeasured":totals.unmeasured,
+            "actual_reclaimed_bytes":null,"recent_results":actions,"current_batch":active,
+            "approval":"Only the user can validate and authorize removal from the Open-GDU review.",
+        })
     }
 
     pub fn assistant_duplicate_counts(&self, ids: &[Id]) -> Vec<Option<usize>> {
