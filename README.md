@@ -10,11 +10,13 @@ Open-GDU shows what is taking up space on your Mac and helps you decide what to 
 - **Review before removing.** Inspect files in the cleanup basket, keep one copy of each byte-verified duplicate, and move eligible items to Trash. Permanent deletion requires explicit confirmation.
 - **Track growth.** Compare scans of the same locations to see which folders, apps or developer tools have grown.
 
+Enable the optional monitor in **Preferences → General → Menu bar storage monitor** to see live startup-disk capacity, recent trends and the last scan’s Developer & AI rankings. Click the menu bar indicator to open it.
+
 Scanning works locally. The optional AI assistant asks before sharing scan evidence. [Privacy and AI](docs/AI.md)
 
 ![Explore showing file sizes over the past year in the same sample workspace](docs/screenshots/space-age.png)
 
-Overview shows live volume capacity in decimal GB. File sizes and charts describe the most recent scan. Hover over **Available now** to see how much space macOS can use or reclaim.
+Overview links to growth comparisons, developer projects, AI resources and the macOS Security Inbox. Overview shows live volume capacity in decimal GB. File sizes and charts describe the most recent scan. Hover over **Available now** to see how much space macOS can use or reclaim.
 
 ## Run on macOS
 

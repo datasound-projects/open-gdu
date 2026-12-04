@@ -168,9 +168,14 @@ fn save_settings_in(dir: &Path, previous: &Settings, updated: &Settings) -> Resu
 }
 
 pub fn read_bounded<T: serde::de::DeserializeOwned + Default>(name: &str, max_bytes: usize) -> T {
-    data_dir()
-        .and_then(|dir| read_bounded_at(&dir.join(name), max_bytes))
-        .unwrap_or_default()
+    try_read_bounded(name, max_bytes).unwrap_or_default()
+}
+
+pub fn try_read_bounded<T: serde::de::DeserializeOwned + Default>(
+    name: &str,
+    max_bytes: usize,
+) -> Result<T> {
+    read_bounded_at(&data_dir()?.join(name), max_bytes)
 }
 
 pub(crate) fn read_bounded_at<T: serde::de::DeserializeOwned + Default>(

@@ -28,7 +28,8 @@ pub struct Volume {
 #[cfg(target_os = "macos")]
 pub const STARTUP_DATA_MOUNT: &str = "/System/Volumes/Data";
 
-fn valid_capacity(total: u64, available: u64, free: Option<u64>) -> bool {
+/// Native ordinary-writer availability cannot exceed physically free blocks.
+pub fn valid_capacity(total: u64, available: u64, free: Option<u64>) -> bool {
     let free = free.unwrap_or(total);
     total > 0 && available <= free && free <= total
 }
@@ -369,31 +370,42 @@ fn forecast(points: &[&Snapshot], volume_index: usize, threshold: u64) -> Option
         .map_or(0, |i| i + 1);
     let points = &points[start..];
     let first = *points.first()?;
-    let last = *points.last()?;
     let original = first.capacity.get(volume_index)?.as_ref()?;
-    let metric = |s: &Snapshot| {
-        let volume = s.capacity.get(volume_index)?.as_ref()?;
-        (original.same_root(volume)
-            && original.total == volume.total
-            && valid_capacity(volume.total, volume.available, volume.free))
-        .then_some(volume.available)
-    };
-    let remaining = metric(last)?.checked_sub(threshold)?;
-    if remaining == 0 || points.iter().any(|sample| metric(sample).is_none()) {
+    let readings = points
+        .iter()
+        .map(|s| {
+            let volume = s.capacity.get(volume_index)?.as_ref()?;
+            (original.same_root(volume)
+                && original.total == volume.total
+                && valid_capacity(volume.total, volume.available, volume.free))
+            .then_some((s.time, volume.available))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    forecast_available(&readings, threshold)
+}
+
+/// Estimate from chronological, comparable observations of available capacity.
+pub fn forecast_available(readings: &[(i64, u64)], threshold: u64) -> Option<Forecast> {
+    let first = *readings.first()?;
+    let available = readings.last()?.1;
+    let remaining = available.checked_sub(threshold)?;
+    if remaining == 0
+        || available >= first.1
+        || !readings.windows(2).all(|pair| pair[0].0 < pair[1].0)
+    {
         return None;
     }
     // Combine closely spaced observations until a rate can be measured.
     let mut previous = first;
     let mut declines = Vec::new();
-    for &sample in &points[1..] {
-        let days = days_between(previous.time, sample.time);
+    for &sample in &readings[1..] {
+        let days = days_between(previous.0, sample.0);
         if days >= 0.25 {
-            declines
-                .push((i128::from(metric(previous)?) - i128::from(metric(sample)?)) as f64 / days);
+            declines.push((i128::from(previous.1) - i128::from(sample.1)) as f64 / days);
             previous = sample;
         }
     }
-    let span = days_between(first.time, previous.time);
+    let span = days_between(first.0, previous.0);
     if span < 7.0
         || declines.len() < 5
         || declines.iter().filter(|&&r| r > 0.0).count() * 4 < declines.len() * 3

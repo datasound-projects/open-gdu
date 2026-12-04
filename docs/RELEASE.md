@@ -1,3 +1,11 @@
+## Open-GDU 0.12.1 source release
+
+Open the intelligence shortcuts in Overview to investigate recent growth, developer projects, local models and unresolved security findings. This version also includes the interactive macOS storage popover. Follow the [source installation instructions](../README.md#run-on-macos) to build locally on Apple Silicon or Intel.
+
+## Open-GDU 0.12.0 source release
+
+The macOS menu bar monitor adds capacity history, optional threshold alerts and shortcuts to scan results. Choose its indicator in Preferences. Follow the [source installation instructions](../README.md#run-on-macos) to build locally on Apple Silicon or Intel.
+
 ## Open-GDU 0.11.3 source release
 
 Use the [macOS installation instructions](../README.md#run-on-macos) for a new installation or an upgrade. The source ZIP and its checksum are built from the tagged commit using UTC.

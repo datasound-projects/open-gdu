@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.1
+
+- Overview links directly to recent storage growth, developer projects, AI resources and findings requiring attention in the Security Inbox.
+- Developer and AI shortcuts open the corresponding inventory filters. Back and Forward retain the workspace section.
+
+## 0.12.0
+
+- The macOS menu bar opens an interactive storage monitor. Choose available space, utilization, total capacity, a compact bar or an icon in Preferences.
+- View measured startup-disk capacity over 24 hours, 7 days or 30 days. A sustained decline can produce a time-to-full estimate. Optional notifications use thresholds for low available space and growth in occupied space.
+- The popover ranks Developer & AI categories from the last scan and opens the corresponding app pages. Live readings share the existing volume monitor.
+
 ## 0.11.3
 
 - Source ZIPs now use UTC archive timestamps, so building the release ZIP from the same commit in different time zones produces the same checksum.

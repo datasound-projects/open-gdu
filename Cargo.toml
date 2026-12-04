@@ -1,6 +1,6 @@
 [package]
 name = "open-gdu"
-version = "0.11.3"
+version = "0.12.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Native visual storage workspace powered by GDU"
@@ -46,7 +46,7 @@ block2 = "0.6.2"
 core-foundation = "0.10"
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard"] }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSGraphics", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAccessibilityProtocols", "NSAppearance", "NSApplication", "NSBezierPath", "NSButton", "NSCell", "NSColor", "NSControl", "NSFont", "NSGraphics", "NSImage", "NSImageView", "NSMenu", "NSMenuItem", "NSPopUpButton", "NSPopover", "NSResponder", "NSSegmentedControl", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSText", "NSTextField", "NSView", "NSViewController", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSFileManager", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL", "block2", "std"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 plist = { version = "~1.10.5", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }

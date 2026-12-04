@@ -332,10 +332,29 @@ impl SecurityUi {
         self.inbox.open(id);
     }
 
+    pub(crate) fn attention_count(&self) -> Option<usize> {
+        self.inbox.attention_count()
+    }
+
+    pub(crate) fn open_attention(&mut self) {
+        self.change_tab(Tab::Inbox);
+        self.inbox.open_attention();
+    }
+
     pub fn notification_target(&self) -> Option<u64> {
         self.notifications
             .as_ref()
             .and_then(Notifications::activated)
+    }
+
+    pub(crate) fn notifications(&self) -> Option<&Notifications> {
+        self.notifications.as_ref()
+    }
+
+    pub(crate) fn storage_alert_activated(&self) -> bool {
+        self.notifications
+            .as_ref()
+            .is_some_and(Notifications::storage_activated)
     }
 
     pub fn finish_assessment(&mut self, result: crate::assistant::SecurityResult, ctx: &Context) {

@@ -1138,24 +1138,6 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
     }
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if let Some((time, bytes)) = app.previous_measurement {
-            let change = signed_size(i128::from(summary.allocated) - i128::from(bytes));
-            if ui
-                .button(format!("{change} since {}", date(Some(time))))
-                .on_hover_text(
-                    "Compare allocation across matching scan scopes and verified volumes",
-                )
-                .clicked()
-            {
-                app.show_snapshot = true;
-            }
-        } else if ui
-            .button("Scan history")
-            .on_hover_text("Compare saved scans of the same locations")
-            .clicked()
-        {
-            app.show_snapshot = true;
-        }
         if !summary.opportunities.is_empty()
             && ui
                 .button(format!(
@@ -1177,8 +1159,9 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
             app.show_coverage = true;
         }
     });
+    overview_intelligence(app, ui, summary.allocated, viewport_height);
     let remaining = viewport_height - (ui.next_widget_position().y - page_top);
-    let height = remaining.max(300.0);
+    let height = remaining.max(220.0);
     if width >= 850.0 {
         let right = (width * 0.27).clamp(258.0, 520.0);
         ui.horizontal_top(|ui| {
@@ -1190,6 +1173,123 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
     } else {
         storage_map(app, ui, index, height.min(640.0));
         largest_items(app, ui, index, 360.0);
+    }
+}
+
+fn overview_intelligence(app: &mut App, ui: &mut Ui, allocated: u64, viewport_height: f32) {
+    use open_gdu::workspace::catalog::Module;
+
+    let storage = app.previous_measurement.map_or_else(
+        || "Compare matching scans".to_owned(),
+        |earlier| {
+            let saved = &app.snapshots[earlier];
+            let (time, bytes) = (saved.time, saved.bytes);
+            let comparison = app.comparison.as_ref().filter(|change| {
+                app.snapshot_number == earlier
+                    && change.verified_scope
+                    && !change.historical_target
+                    && change.before == time
+            });
+            if let Some((path, delta)) = comparison.and_then(|change| {
+                change
+                    .dirs
+                    .iter()
+                    .filter(|(_, delta)| *delta > 0)
+                    .max_by_key(|(_, delta)| *delta)
+            }) {
+                return format!("{} · {}", path.display(), signed_size(*delta));
+            }
+            format!(
+                "{} since {}",
+                signed_size(i128::from(allocated) - i128::from(bytes)),
+                date(Some(time))
+            )
+        },
+    );
+    let catalog = &app.intelligence.catalog;
+    let projects = catalog.footprint(Module::Projects).map_or_else(
+        || "Projects, dependencies and build output".into(),
+        |p| format!("{} allocated to development", size(p.allocated)),
+    );
+    let models = catalog.footprint(Module::Models);
+    let coding = catalog.footprint(Module::Coding);
+    let ai = models.zip(coding).map_or_else(
+        || "Local models, coding tools and shared weights".into(),
+        |(models, tools)| {
+            format!(
+                "{} models · {} coding tools",
+                size(models.allocated),
+                size(tools.allocated)
+            )
+        },
+    );
+    let ai_module = if models.is_some_and(|p| p.files == 0) && coding.is_some_and(|p| p.files > 0) {
+        Module::Coding
+    } else {
+        Module::Models
+    };
+    #[cfg(target_os = "macos")]
+    let security = app.security.attention_count().map_or_else(
+        || "Review local observations".to_owned(),
+        |count| counted(count, "finding needs attention", "findings need attention"),
+    );
+
+    let cards = [
+        ("Storage Intelligence", storage),
+        ("Developer Intelligence", projects),
+        ("AI Resource Intelligence", ai),
+        #[cfg(target_os = "macos")]
+        ("System Security Intelligence", security),
+    ];
+
+    let columns = if ui.available_width() >= 550.0 { 2 } else { 1 };
+    let compact = columns == 2 && viewport_height < 730.0;
+    let width = (ui.available_width() - ui.spacing().item_spacing.x * (columns - 1) as f32)
+        / columns as f32;
+    for (row, group) in cards.chunks(columns).enumerate() {
+        ui.horizontal_top(|ui| {
+            for (col, (title, detail)) in group.iter().enumerate() {
+                pane(ui, width, |ui| {
+                    let mut draw = |ui: &mut Ui| {
+                        if ui
+                            .button(label(*title, GREEN, 13.0).strong())
+                            .on_hover_text(detail)
+                            .clicked()
+                        {
+                            match row * columns + col {
+                                0 => app.open_recent_growth(ui.ctx()),
+                                1 | 2 => {
+                                    let module = if row * columns + col == 1 {
+                                        Module::Projects
+                                    } else {
+                                        ai_module
+                                    };
+                                    app.intelligence.catalog.open_module(module);
+                                    app.change_view(View::Workspace, ui.ctx());
+                                }
+                                #[cfg(target_os = "macos")]
+                                3 => {
+                                    app.change_view(View::Cybersecurity, ui.ctx());
+                                    app.security.open_attention();
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        line(ui, detail.as_str(), SILVER, 11.0).on_hover_text(detail);
+                    };
+                    if compact {
+                        ui.horizontal(|ui| draw(ui));
+                    } else {
+                        visual::surface(PANEL)
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                draw(ui);
+                            });
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -1220,7 +1320,6 @@ fn largest_items(app: &mut App, ui: &mut Ui, index: &Index, height: f32) {
         });
         use crate::app::LargestSort;
         ui.horizontal_wrapped(|ui| {
-            ui.label(label("Order", MUTED, 11.));
             for (sort, caption) in [
                 (LargestSort::Size, "Largest"),
                 (LargestSort::Name, "A–Z"),
@@ -1347,7 +1446,7 @@ fn storage_map(app: &mut App, ui: &mut Ui, index: &std::sync::Arc<Index>, height
             let minimum = if ui.available_width() < 575.0 {
                 300.0
             } else {
-                185.0
+                124.0
             };
             let body_height = (bottom - ui.next_widget_position().y - 23.0).max(minimum);
             let (mut plot, mut legend) = chart_panes(ui, body_height);
@@ -5195,16 +5294,59 @@ fn preferences(app: &mut App, ctx: &Context) {
 
 #[cfg(target_os = "macos")]
 fn menu_bar_preferences(app: &mut App, ui: &mut Ui) {
+    use open_gdu::model::MenuIndicator;
     egui::CollapsingHeader::new("Menu bar storage monitor").default_open(true).show(ui, |ui| {
         ui.add_enabled_ui(app.settings_error.is_none(), |ui| {
             let settings = &mut app.settings.menu_bar;
-            let mut changed = ui.checkbox(&mut settings.enabled, "Show storage in the menu bar").changed();
+            let previous = *settings;
+            ui.checkbox(&mut settings.enabled, "Show storage in the menu bar");
             ui.add_enabled_ui(settings.enabled, |ui| {
-                changed |= ui.checkbox(&mut settings.keep_running, "Keep the monitor running when the window closes").changed();
-                changed |= ui.add(egui::DragValue::new(&mut settings.warning_gib)
-                    .range(1..=4096).suffix(" GiB free-space warning")).changed();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Menu bar indicator");
+                    egui::ComboBox::from_id_salt("menu-indicator")
+                        .selected_text(settings.indicator.label())
+                        .show_ui(ui, |ui| {
+                            for mode in MenuIndicator::ALL {
+                                ui.selectable_value(&mut settings.indicator, mode, mode.label());
+                            }
+                        });
+                });
+                ui.checkbox(&mut settings.keep_running, "Keep the monitor running when the window closes");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Low space at or below");
+                    ui.add(egui::DragValue::new(&mut settings.warning_gib).range(1..=4096).suffix(" GiB available"));
+                });
+                ui.checkbox(&mut settings.notify_low_space, "Notify me when space is low");
+                ui.checkbox(&mut settings.notify_growth, "Notify me about unusual storage growth");
+                if settings.notify_growth {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Notify when occupied space increases by");
+                        ui.add(egui::DragValue::new(&mut settings.growth_gib).range(1..=4096).suffix(" GiB"));
+                        ui.label("over 24 hours");
+                    });
+                }
             });
-            if changed { app.save_settings(); }
+            if previous != *settings {
+                app.save_settings();
+            }
+            let settings = app.settings.menu_bar;
+            if settings.enabled && (settings.notify_low_space || settings.notify_growth) {
+                if let Some(notifications) = app.security.notifications() {
+                    let opted_in = (!previous.notify_low_space && settings.notify_low_space)
+                        || (!previous.notify_growth && settings.notify_growth);
+                    if opted_in {
+                        notifications.authorize();
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(label(notifications.caption(), MUTED, 11.0));
+                        if notifications.requestable() && ui.button("Allow macOS notifications…").clicked() {
+                            notifications.authorize();
+                        }
+                    });
+                } else {
+                    ui.label(label("Native notifications require the installed macOS app.", MUTED, 11.0));
+                }
+            }
             if !app.menu_bar.monitor_error.is_empty() {
                 ui.label(label(&app.menu_bar.monitor_error, SILVER, 11.0));
             }

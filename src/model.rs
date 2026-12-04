@@ -83,7 +83,41 @@ pub struct Settings {
 pub struct MenuBarSettings {
     pub enabled: bool,
     pub keep_running: bool,
+    pub indicator: MenuIndicator,
     pub warning_gib: u16,
+    pub notify_low_space: bool,
+    pub notify_growth: bool,
+    pub growth_gib: u16,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum MenuIndicator {
+    #[default]
+    Available,
+    UsedPercent,
+    Total,
+    Bar,
+    Icon,
+}
+
+impl MenuIndicator {
+    pub const ALL: [Self; 5] = [
+        Self::Available,
+        Self::UsedPercent,
+        Self::Total,
+        Self::Bar,
+        Self::Icon,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Available space",
+            Self::UsedPercent => "Percent used",
+            Self::Total => "Total capacity",
+            Self::Bar => "Usage bar",
+            Self::Icon => "Icon only",
+        }
+    }
 }
 
 impl Default for MenuBarSettings {
@@ -91,7 +125,11 @@ impl Default for MenuBarSettings {
         Self {
             enabled: false,
             keep_running: false,
+            indicator: MenuIndicator::Available,
             warning_gib: 20,
+            notify_low_space: false,
+            notify_growth: false,
+            growth_gib: 10,
         }
     }
 }

@@ -51,6 +51,7 @@ pub struct State {
     page: usize,
     query: String,
     module: Module,
+    module_chosen: bool,
     provider: Option<u16>,
     project: Option<Id>,
     sort: Sort,
@@ -88,6 +89,7 @@ impl Default for State {
             page: 0,
             query: String::new(),
             module: Module::Coding,
+            module_chosen: false,
             provider: None,
             project: None,
             sort: Sort::Size,
@@ -149,6 +151,22 @@ impl State {
         }
     }
 
+    pub(crate) fn footprint(&self, module: Module) -> Option<catalog::Footprint> {
+        self.data.as_ref().map(|data| data.modules[module as usize])
+    }
+
+    pub(crate) fn module(&self) -> Module {
+        self.module
+    }
+
+    pub(crate) fn open_module(&mut self, module: Module) {
+        self.module_chosen = true;
+        self.module = module;
+        self.provider = None;
+        self.project = None;
+        self.query.clear();
+    }
+
     pub fn loading(&self) -> bool {
         self.pending.is_some()
     }
@@ -168,7 +186,8 @@ impl State {
                         });
                         self.changed = true;
                     }
-                    if data.modules[self.module as usize].files == 0
+                    if !self.module_chosen
+                        && data.modules[self.module as usize].files == 0
                         && let Some(largest) = Module::ALL
                             .into_iter()
                             .filter(|&module| data.modules[module as usize].files > 0)
@@ -231,7 +250,7 @@ impl State {
                 self.measured = (
                     open_gdu::platform::unix_seconds(scan.started_at.checked_add(scan.duration))
                         .unwrap_or_default(),
-                    Snapshot::measurement(scan, &[]).complete,
+                    scan.index.summary.uncertain_entries == 0 && scan.skipped_mounts.is_empty(),
                 );
             }
             self.pending = Some(Job::spawn(
@@ -424,6 +443,7 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
                 .clicked()
                 && state.module != module
             {
+                state.module_chosen = true;
                 state.module = module;
                 state.provider = None;
                 state.project = None;

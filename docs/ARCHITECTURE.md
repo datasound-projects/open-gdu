@@ -41,7 +41,7 @@ The duplicate worker groups GDU entries by logical size and checks live file ide
 
 `workspace/catalog.rs` builds the workspace catalog from the current GDU index on a worker. Each regular file contributes to one module and at most one project. The view pages filtered results and the assistant shares approved aggregate evidence. Ollama and Docker queries run on request and keep runtime figures separate from measured allocation.
 
-`menu_bar.rs` owns the AppKit status item and a local lease so one app instance samples the startup data volume for each profile. It keeps bounded capacity history, displays the latest GDU workspace summary, and preserves live capacity if a history write fails. Login registration uses macOS Login Items. [Workspace and monitor guide](STORAGE-INTELLIGENCE.md)
+`menu_bar.rs` owns the AppKit status item and transient popover. A local lease lets one instance per profile subscribe to startup-disk readings from the existing live capacity worker. It keeps bounded capacity history, displays the latest GDU workspace summary, and preserves live capacity if a history write fails. Login registration uses macOS Login Items. [Workspace and monitor guide](STORAGE-INTELLIGENCE.md)
 
 ## AI tool boundary
 

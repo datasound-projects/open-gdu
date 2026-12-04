@@ -40,6 +40,7 @@ impl Filter {
 pub struct InboxUi {
     pub(crate) model: Inbox,
     initialized: bool,
+    load_failed: bool,
     reload_pending: bool,
     load: Option<Job<(Inbox, Option<File>)>>,
     lease: Option<std::sync::Arc<File>>,
@@ -105,6 +106,7 @@ impl InboxUi {
         if let Some(result) = self.load.as_mut().and_then(Job::poll) {
             self.load = None;
             self.initialized = true;
+            self.load_failed = result.is_err();
             match result {
                 Ok((inbox, lease)) => self.apply_loaded(inbox, lease),
                 Err(error) => self.error = error,
@@ -240,6 +242,21 @@ impl InboxUi {
         self.mark_read();
     }
 
+    pub(crate) fn attention_count(&self) -> Option<usize> {
+        (self.ready() && !self.load_failed && !self.save_failed && self.load.is_none()).then(|| {
+            self.model
+                .events
+                .iter()
+                .filter(|event| event.attention())
+                .count()
+        })
+    }
+
+    pub(crate) fn open_attention(&mut self) {
+        self.open(None);
+        self.filter = Filter::Attention;
+    }
+
     fn mark_read(&mut self) {
         let writable = self.writable();
         if writable
@@ -294,6 +311,9 @@ impl InboxUi {
                     }
                 }
             });
+        }
+        if self.load_failed {
+            return self.preferences(ui, notification, requestable);
         }
         if self.model.events.is_empty() {
             ui.label("No findings in the local inbox.");
@@ -779,6 +799,22 @@ mod tests {
                 "timeline":[[42,"FirstSeen"]],"reviewed":42
             }]
         })).unwrap()
+    }
+
+    #[test]
+    fn attention_summary_distinguishes_unavailable_and_read_only_inboxes() {
+        let mut ui = InboxUi::default();
+        assert_eq!(ui.attention_count(), None);
+        ui.initialized = true;
+        ui.load_failed = true;
+        assert_eq!(ui.attention_count(), None);
+        ui.load_failed = false;
+        ui.apply_loaded(incident_inbox(), None);
+        assert!(!ui.writable());
+        assert_eq!(ui.attention_count(), Some(1));
+        ui.open_attention();
+        assert!(ui.filter == Filter::Attention);
+        assert_eq!(ui.model.unread(), 1);
     }
 
     #[test]

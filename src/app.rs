@@ -411,6 +411,7 @@ pub(crate) enum RemovalApproval {
 #[derive(Clone)]
 struct Place {
     view: View,
+    workspace_module: Option<open_gdu::workspace::catalog::Module>,
     folder: Option<Id>,
     focus: Option<Id>,
     category: Option<u16>,
@@ -554,7 +555,7 @@ pub struct App {
     history_job: Option<Job<LocalHistory>>,
     pub snapshot_number: usize,
     pub(crate) scan_measurement: Option<Arc<Snapshot>>,
-    pub(crate) previous_measurement: Option<(i64, u64)>,
+    pub(crate) previous_measurement: Option<usize>,
     pub snapshot_job: Option<Job<Snapshot>>,
     pub comparison_job: Option<Job<Changes>>,
     pub comparison: Option<Changes>,
@@ -1038,6 +1039,8 @@ impl App {
     fn place(&self) -> Place {
         Place {
             view: self.view,
+            workspace_module: (self.view == View::Workspace)
+                .then(|| self.intelligence.catalog.module()),
             folder: self.folder,
             focus: self.focus,
             category: self.category,
@@ -1099,6 +1102,11 @@ impl App {
                 self.clear_visible_selection();
             }
             self.change_view(place.view, ctx);
+            if let Some(module) = place.workspace_module
+                && module != self.intelligence.catalog.module()
+            {
+                self.intelligence.catalog.open_module(module);
+            }
             self.folder = place.folder;
             self.focus = place.focus;
             self.category = place.category;
@@ -2495,8 +2503,22 @@ impl App {
         self.snapshot_number = earlier.unwrap_or(0);
         self.previous_measurement = earlier.and_then(|i| {
             let saved = &self.snapshots[i];
-            (current?.same_scope(saved) == Some(true)).then_some((saved.time, saved.bytes))
+            (current?.same_scope(saved) == Some(true)).then_some(i)
         });
+    }
+
+    pub(crate) fn open_recent_growth(&mut self, ctx: &Context) {
+        self.show_snapshot = true;
+        let earlier = self.previous_measurement;
+        self.select_history_range(earlier.unwrap_or(0), None);
+        if earlier.is_none() {
+            self.comparison_job = None;
+            self.comparison = None;
+            return;
+        }
+        if self.comparison.is_none() {
+            self.compare(ctx);
+        }
     }
 
     pub fn compare(&mut self, ctx: &Context) {
@@ -2978,18 +3000,11 @@ impl App {
                     self.observed_categories = Arc::default();
                     self.comparison = None;
                     self.pick_history_baseline();
-                    if self.intelligence.monitoring() {
-                        let current = self.scan_measurement.as_deref().expect("completed scan");
-                        let baseline = open_gdu::growth::series(current, &self.snapshots)
-                            .into_iter()
-                            .rev()
-                            .find(|(_, sample)| sample.time < current.time)
-                            .map(|(i, _)| i);
-                        if let Some(baseline) = baseline {
-                            self.snapshot_number = baseline;
-                            self.intelligence.history_to = None;
-                            self.compare(ctx);
-                        }
+                    if self.intelligence.monitoring()
+                        && let Some(baseline) = self.previous_measurement
+                    {
+                        self.select_history_range(baseline, None);
+                        self.compare(ctx);
                     }
                 }
                 Err(e) => {
@@ -3777,7 +3792,8 @@ impl eframe::App for App {
             .poll(ctx, self.scan_job.is_some() || self.dup_job.is_some());
         #[cfg(target_os = "macos")]
         {
-            if self.settings.menu_bar.enabled
+            if self.menu_bar.popover_open()
+                && self.settings.menu_bar.enabled
                 && self.settings_error.is_none()
                 && self.results_current()
                 && self.dup_job.is_none()
@@ -3799,7 +3815,20 @@ impl eframe::App for App {
             let mut settings = self.settings.menu_bar;
             settings.enabled &= self.settings_error.is_none();
             use crate::menu_bar::Action as MenuAction;
-            if let Some(action) = self.menu_bar.tick(ctx, settings, self.capacity.as_ref()) {
+            if let Some(action) = self
+                .menu_bar
+                .tick(
+                    ctx,
+                    settings,
+                    self.capacity.as_ref(),
+                    self.security.notifications(),
+                )
+                .or_else(|| {
+                    self.security
+                        .storage_alert_activated()
+                        .then_some(MenuAction::Show)
+                })
+            {
                 match action {
                     MenuAction::Quit => {
                         self.menu_bar.quitting = true;
@@ -3915,6 +3944,10 @@ impl eframe::App for App {
                 let (output, _) = self.capture.take().expect("capture requested");
                 let ctx = ui.ctx().clone();
                 let close = self.close_after_capture;
+                #[cfg(target_os = "macos")]
+                if close {
+                    self.menu_bar.quitting = true;
+                }
                 ui.ctx().request_screenshot(move |pixels| {
                     let mut rgba = Vec::with_capacity(pixels.pixels.len() * 4);
                     for pixel in &pixels.pixels {
@@ -3993,6 +4026,46 @@ pub(crate) mod navigation_tests {
             "fixture UI did not reach the expected state: {}, scan error: {:?}",
             app.status, app.scan_error
         );
+    }
+
+    #[test]
+    fn overview_shortcuts_keep_workspace_destinations_and_skip_legacy_growth() {
+        use open_gdu::workspace::catalog::Module;
+        let _fixture = std::env::var_os("OPEN_GDU_DATA").expect("Use the disposable test profile");
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Vec::new(), View::Overview, None);
+        let overview = app.place();
+        app.intelligence.catalog.open_module(Module::Models);
+        app.change_view(View::Workspace, &ctx);
+        app.note_navigation(overview);
+        app.navigate(&ctx, false);
+        assert!(app.view == View::Overview);
+        app.intelligence.catalog.open_module(Module::Projects);
+        app.navigate(&ctx, true);
+        assert!(app.view == View::Workspace);
+        assert_eq!(app.intelligence.catalog.module(), Module::Models);
+
+        let previous = Snapshot {
+            roots: vec![PathBuf::from("/example")],
+            time: 1,
+            complete: true,
+            ..Default::default()
+        };
+        let mut current = previous.clone();
+        current.time = 2;
+        app.snapshots = vec![previous];
+        app.scan_measurement = Some(Arc::new(current));
+        app.pick_history_baseline();
+        app.intelligence.history_to = Some(0);
+        app.comparison = Some(Changes {
+            historical_target: true,
+            ..Default::default()
+        });
+        app.open_recent_growth(&ctx);
+        assert!(app.show_snapshot);
+        assert!(app.intelligence.history_to.is_none());
+        assert!(app.comparison.is_none());
+        assert!(app.comparison_job.is_none());
     }
 
     #[test]

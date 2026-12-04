@@ -35,6 +35,8 @@ struct Target {
 struct State {
     target: Option<Target>,
     value: Option<Arc<Volume>>,
+    watch_startup: bool,
+    startup: Option<(i64, Arc<Volume>)>,
     immediate: bool,
     estimate_requested: bool,
     estimate_at: Option<Instant>,
@@ -72,6 +74,8 @@ impl Monitor {
                     uuid: None,
                 }),
                 value: None,
+                watch_startup: false,
+                startup: None,
                 immediate: true,
                 estimate_requested: false,
                 estimate_at: None,
@@ -129,13 +133,20 @@ impl Monitor {
         self.signal.refresh();
     }
 
-    pub fn startup_sample(&self) -> Option<(i64, Arc<Volume>)> {
-        let state = self.signal.state.lock().unwrap();
-        let value = state.value.as_ref()?;
-        if value.mount != Path::new(open_gdu::growth::STARTUP_DATA_MOUNT) {
-            return None;
+    pub fn watch_startup(&self, enabled: bool) {
+        let mut state = self.signal.state.lock().unwrap();
+        if state.watch_startup != enabled {
+            state.watch_startup = enabled;
+            state.startup = None;
+            if enabled {
+                state.immediate = true;
+                let _ = self.signal.tx.try_send(());
+            }
         }
-        Some((state.measured_at?, value.clone()))
+    }
+
+    pub fn startup_sample(&self) -> Option<(i64, Arc<Volume>)> {
+        self.signal.state.lock().unwrap().startup.clone()
     }
 
     pub fn measured_at(&self) -> Option<i64> {
@@ -206,8 +217,9 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
     let mut due = Instant::now();
     let mut earliest = due;
     let mut fallback = ACTIVE;
+    let mut history_wake = Instant::now();
     loop {
-        let (target, estimate) = {
+        let (target, estimate, watch_startup) = {
             let mut s = signal.state.lock().unwrap();
             let Some(target) = &s.target else { return };
             let now = Instant::now();
@@ -220,7 +232,11 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
             }
             let t = target.clone();
             s.immediate = false;
-            (t, std::mem::take(&mut s.estimate_requested))
+            (
+                t,
+                std::mem::take(&mut s.estimate_requested),
+                s.watch_startup,
+            )
         };
         while rx.try_recv().is_ok() {}
         // A per-host stream rooted at / covers mounted volumes and their shared APFS pool.
@@ -230,6 +246,14 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
         }
         let mut current = live_volume(&target.path, estimate)
             .filter(|v| target.uuid.is_none_or(|id| id == v.uuid));
+        let startup_path = Path::new(open_gdu::growth::STARTUP_DATA_MOUNT);
+        let same_mount = current.as_ref().is_some_and(|v| v.mount == startup_path);
+        let separate_startup = (watch_startup
+            && !same_mount
+            && (target.path != startup_path || target.uuid.is_some()))
+        .then(|| live_volume(startup_path, false))
+        .flatten()
+        .map(Arc::new);
         let mut s = signal.state.lock().unwrap();
         if s.target.as_ref() != Some(&target) {
             continue;
@@ -241,11 +265,28 @@ fn observe(signal: &Signal, rx: Receiver<()>, ctx: &Context) {
         {
             new.important = old.important;
         }
-        let changed = before.map(display_key) != current.as_ref().map(display_key);
-        s.measured_at = current.as_ref().map(|_| open_gdu::model::now());
+        let mut changed = before.map(display_key) != current.as_ref().map(display_key);
+        let at = open_gdu::model::now();
+        s.measured_at = current.as_ref().map(|_| at);
         s.value = current.map(Arc::new);
+        let mut record_due = false;
+        if watch_startup && s.watch_startup {
+            let startup = if same_mount {
+                s.value.clone()
+            } else {
+                separate_startup
+            };
+            changed |= s.startup.as_ref().map(|(_, v)| display_key(v))
+                != startup.as_deref().map(display_key);
+            s.startup = startup.map(|volume| (at, volume));
+            if Instant::now() >= history_wake {
+                record_due = s.startup.is_some();
+                history_wake =
+                    Instant::now() + Duration::from_secs(crate::menu_bar::HISTORY_INTERVAL as u64);
+            }
+        }
         drop(s);
-        if changed {
+        if changed || record_due {
             ctx.request_repaint();
         }
         fallback = if changed || watch.is_none() {
@@ -293,9 +334,36 @@ mod tests {
         };
         let system = sample(Path::new("/"));
         assert!(monitor.startup_sample().is_none());
+        monitor.watch_startup(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let startup = loop {
+            if let Some((_, startup)) = monitor.startup_sample() {
+                break startup;
+            }
+            assert!(Instant::now() < deadline, "Missing writable-volume reading");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(startup.mount, data);
+        assert_ne!(startup.uuid, system.uuid);
+        assert_eq!(sample(Path::new("/")).uuid, system.uuid);
+        monitor.watch_startup(false);
+        assert!(monitor.startup_sample().is_none());
         let writable = sample(data);
         assert_ne!(system.uuid, writable.uuid);
-        assert_eq!(monitor.startup_sample().unwrap().1.uuid, writable.uuid);
+        assert!(monitor.startup_sample().is_none());
+        monitor.watch_startup(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = monitor.signal.state.lock().unwrap();
+            if let Some((_, startup)) = &state.startup {
+                assert_eq!(startup.uuid, writable.uuid);
+                assert!(Arc::ptr_eq(state.value.as_ref().unwrap(), startup));
+                break;
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "Missing shared startup reading");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
