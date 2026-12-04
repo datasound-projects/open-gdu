@@ -5,6 +5,7 @@
 - The Cleanup Basket reconciles verified removals across windows and restarts. Failed operations and replacement files remain available for review.
 - Explore now contains Suggestions and Verified Duplicates. Cleanup opens on the Cleanup Basket, with Space target and Past actions alongside it.
 - The AI Assistant connects to the app through a built-in MCP endpoint and offers question templates for storage, cleanup, AI models, development resources and security. Local tool approval and evidence review still apply.
+- The assistant keeps status and cancellation visible while waiting for browser sign-in, and redraws when the status changes.
 
 ## 0.12.2
 

@@ -814,7 +814,6 @@ impl Assistant {
         }
         if let Some(job) = self.active_job {
             ui.horizontal_wrapped(|ui| {
-                ui.spinner();
                 ui.label(RichText::new(job).size(11.0).color(SILVER));
                 if matches!(
                     job,
@@ -1942,6 +1941,29 @@ mod tests {
         render(vec![button(tools, false)]);
         let review = assistant.prepare(None, &app.settings).unwrap();
         assert!(review.body.get("tools").is_none());
+    }
+
+    #[test]
+    fn pending_browser_sign_in_keeps_the_status_visible_without_repaint() {
+        let ctx = egui::Context::default();
+        let mut assistant = Assistant {
+            active_job: Some("Waiting for browser sign-in"),
+            ..Default::default()
+        };
+        let mut render = || ctx.run_ui(egui::RawInput::default(), |ui| assistant.toolbar(ui));
+        render();
+        render();
+        let output = render();
+        for caption in ["Waiting for browser sign-in", "Stop"] {
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == caption
+            )));
+        }
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
     }
 
     #[test]
