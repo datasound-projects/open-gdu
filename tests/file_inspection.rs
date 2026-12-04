@@ -69,6 +69,72 @@ fn expanded_browse_sorts_siblings_and_scopes_ranked_consumers() {
 }
 
 #[test]
+fn file_sort_and_group_combinations_preserve_matches_and_measured_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = platform::canonical(dir.path()).unwrap();
+    for (name, bytes) in [
+        ("A/report.txt", 1),
+        ("B/report.txt", 1),
+        ("A/media.wav", 9000),
+        ("B/empty", 0),
+    ] {
+        write(&root.join(name), &vec![b'a'; bytes]);
+    }
+    let scan = scan(&root);
+    let index = &scan.index;
+    let cancel = AtomicBool::new(false);
+    let mut expected = ["A/report.txt", "B/report.txt", "A/media.wav", "B/empty"]
+        .map(|path| index.find(&root.join(path)).unwrap());
+    expected.sort_unstable();
+    let bytes: u64 = expected.iter().map(|&id| index.get(id).a.allocated).sum();
+    for group in [
+        GroupBy::None,
+        GroupBy::Day,
+        GroupBy::Month,
+        GroupBy::Year,
+        GroupBy::Category,
+        GroupBy::Location,
+        GroupBy::Size,
+    ] {
+        for sort in Sort::ALL {
+            for second in Sort::ALL {
+                let filter = Filter {
+                    global: true,
+                    kind: 1,
+                    group,
+                    sort,
+                    second,
+                    ..Filter::default()
+                };
+                let rows = analytics::query(index, &filter, &cancel).unwrap();
+                let mut ids = rows.ids.as_ref().clone();
+                ids.sort_unstable();
+                assert_eq!(ids, expected);
+                if group != GroupBy::None {
+                    assert_eq!(
+                        rows.groups.iter().map(|g| g.2).sum::<usize>(),
+                        expected.len()
+                    );
+                    assert_eq!(rows.groups.iter().map(|g| g.3.unwrap()).sum::<u64>(), bytes);
+                } else if matches!(sort, Sort::Largest | Sort::Smallest) {
+                    for pair in rows.ids.windows(2) {
+                        let (a, b) = (index.get(pair[0]), index.get(pair[1]));
+                        if matches!(sort, Sort::Largest) {
+                            assert!(a.a.allocated >= b.a.allocated);
+                        } else {
+                            assert!(a.a.allocated <= b.a.allocated);
+                        }
+                        if a.a.allocated == b.a.allocated && matches!(second, Sort::Name) {
+                            assert!(a.a.name <= b.a.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn formats_and_native_inspection_use_only_the_selected_scan_entries() {
     let temp = tempfile::tempdir().unwrap();
     let root = platform::canonical(temp.path()).unwrap();

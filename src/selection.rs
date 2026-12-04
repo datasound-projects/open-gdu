@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-pub const BASKET_LIMIT: usize = 10_000;
+pub use open_gdu::history::BASKET_LIMIT;
 
 #[derive(Default)]
 pub struct Basket {
@@ -28,6 +28,13 @@ pub struct BasketTotals {
 }
 
 impl Basket {
+    pub fn from_entries(entries: Vec<Target>) -> Self {
+        let mut basket = Self::default();
+        for item in entries.into_iter().take(BASKET_LIMIT) {
+            basket.insert(item);
+        }
+        basket
+    }
     pub fn entries(&self) -> &[Target] {
         &self.entries
     }
@@ -49,22 +56,25 @@ impl Basket {
                 std::cmp::Reverse(item.bytes),
             )
         });
-        let mut outer: Option<&Path> = None;
+        let mut selected_root: Option<&Path> = None;
+        let mut measured_root: Option<&Path> = None;
         let mut result = BasketTotals::default();
         for item in items {
             let path = open_gdu::platform::volume_alias(&item.path);
-            if outer.is_some_and(|parent| path.starts_with(parent)) {
+            if selected_root.is_some_and(|parent| path.starts_with(parent)) {
                 result.covered += 1;
-            } else if item.size_unknown {
-                result.unmeasured += 1;
             } else {
+                selected_root = Some(path);
+                result.unmeasured += usize::from(item.size_unknown);
+            }
+            if !item.size_unknown && !measured_root.is_some_and(|parent| path.starts_with(parent)) {
                 result.bytes = result.bytes.saturating_add(item.bytes);
-                outer = Some(path);
+                measured_root = Some(path);
             }
         }
         result
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn bytes(&self) -> u64 {
         self.totals(self.paths.keys()).bytes
     }
@@ -110,6 +120,11 @@ pub struct Selection {
 }
 
 impl Selection {
+    // Parked views and workers can fork the same selection and edit it independently.
+    fn next_revision() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
     pub fn ids(&self) -> &[Id] {
         &self.ids
     }
@@ -133,12 +148,31 @@ impl Selection {
     pub fn clear(&mut self) {
         if !self.is_empty() {
             self.ids = Arc::default();
-            self.revision = self.revision.wrapping_add(1);
+            self.revision = Self::next_revision();
         }
     }
 
+    pub fn remove_ranges(&mut self, ranges: &[std::ops::Range<Id>]) {
+        // The caller supplies sorted, disjoint index subtrees.
+        if !ranges.iter().any(|r| {
+            self.ids
+                .get(self.ids.partition_point(|id| *id < r.start))
+                .is_some_and(|id| r.contains(id))
+        }) {
+            return;
+        }
+        let mut next = ranges.iter().peekable();
+        Arc::make_mut(&mut self.ids).retain(|id| {
+            while next.peek().is_some_and(|r| r.end <= *id) {
+                next.next();
+            }
+            next.peek().is_none_or(|r| !r.contains(id))
+        });
+        self.revision = Self::next_revision();
+    }
+
     pub fn toggle(&mut self, id: Id) {
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = Self::next_revision();
         let ids = Arc::make_mut(&mut self.ids);
         match ids.binary_search(&id) {
             Ok(i) => {
@@ -151,17 +185,20 @@ impl Selection {
     pub fn one(&mut self, id: Id) {
         if self.ids() != [id] {
             self.ids = Arc::new(vec![id]);
-            self.revision = self.revision.wrapping_add(1);
+            self.revision = Self::next_revision();
         }
     }
 
     pub fn merged(&self, mut added: Vec<Id>) -> Self {
+        if added.is_empty() {
+            return self.clone();
+        }
         added.sort_unstable();
         added.dedup();
         if self.is_empty() {
             return Self {
                 ids: Arc::new(added),
-                revision: self.revision.wrapping_add(1),
+                revision: Self::next_revision(),
             };
         }
         let mut old = self.ids().iter().copied().peekable();
@@ -181,9 +218,12 @@ impl Selection {
         }
         ids.extend(old);
         ids.extend(new);
+        if ids.len() == self.len() {
+            return self.clone();
+        }
         Self {
             ids: Arc::new(ids),
-            revision: self.revision.wrapping_add(1),
+            revision: Self::next_revision(),
         }
     }
 
@@ -218,6 +258,16 @@ pub struct Totals {
 mod tests {
     use super::*;
     #[test]
+    fn forked_selections_have_distinct_cache_keys() {
+        let mut a = Selection::default();
+        let mut b = a.clone();
+        a.one(4);
+        b.one(8);
+        assert_ne!(a.revision, b.revision);
+        assert_eq!(a.merged(vec![4]).revision, a.revision);
+    }
+
+    #[test]
     fn basket_totals_count_only_selected_outer_paths_and_flag_missing_sizes() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
@@ -227,13 +277,15 @@ mod tests {
             ("model/weights", 80, false),
             ("models", 30, false),
             ("unknown", 0, true),
+            ("unknown/subfolder", 24, false),
+            ("unknown/subfolder/file", 24, false),
         ] {
             let mut item = Target::bookmark(base.join(name), bytes, false, "Fixture".into());
             item.size_unknown = missing;
             basket.insert(item);
         }
         let all = basket.totals(basket.paths.keys());
-        assert_eq!((all.bytes, all.covered, all.unmeasured), (130, 1, 1));
+        assert_eq!((all.bytes, all.covered, all.unmeasured), (154, 3, 1));
         let child = base.join("model/weights");
         assert_eq!(basket.totals([&child]).bytes, 80);
     }

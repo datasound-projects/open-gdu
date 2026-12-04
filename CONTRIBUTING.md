@@ -38,10 +38,34 @@ scripts/macos-dmg.sh "dist/open-gdu-$package.zip" "$(uname -m)"
 
 Open the resulting `-local.dmg` and drag Open-GDU onto Applications. The script mounts the image, tests a copy of the app in a temporary Applications folder and verifies a scan after ejecting the volume. This image uses a local ad hoc signature. The public source ZIP includes the local installer.
 
+## Required release checks
+
+Pull requests, main-branch pushes, and version tags run the same macOS matrix. These checks cover:
+
+| Workflow | Mandatory evidence |
+| --- | --- |
+| Storage and GDU scanning | Native APFS byte counters before and after a write, filesystem change notification, and an installed-app scan compared with upstream GDU for count, allocated bytes and apparent bytes. |
+| Cleanup and selection | Reviewed permanent deletion inside a write-restricted fixture, native Trash on a disposable disk image, and a mixed selection that preserves its keeper. |
+| Navigation and persistence | The existing Rust application tests exercise page transitions, rescan, selection, the saved basket and restored scans. |
+| Security and permissions | Go race tests, synthetic socket inspection, app and helper permission probes, and incomplete coverage when a location is unreadable. |
+| Installation | Apple Silicon and Intel each build from the same checksummed source ZIP, verify the installed signature and execute the installed scanner. Packaging tests exercise rollback and reject incompatible bundles. |
+
+For local verification after preparing the pinned tools, run these commands from the repository root on macOS with Python 3.9 or later and the Apple Command Line Tools installed. The runner confines file operations to disposable fixtures and detaches its test volume afterward.
+
+```sh
+work=$(mktemp -d) &&
+(cd engine && go test -race -c -o "$work/gdu-tests") &&
+cargo test --release --locked --no-run --message-format=json > "$work/rust-tests.jsonl" &&
+python3 scripts/test-isolated-macos.py --go "$work/gdu-tests" \
+  --cargo-artifacts "$work/rust-tests.jsonl" --storage-checks --native-volume-checks
+```
+
+For a source release, update the version and README installation commands together, merge the reviewed commit, then push its matching `vMAJOR.MINOR.PATCH` tag. The tag run packages committed files once. Both architecture jobs install those exact ZIP bytes. GitHub publishes `Open-GDU.zip` and `SHA256SUMS` only after both jobs pass and the tag still points to the tested commit. Pull requests and manual validation runs only run checks. A failed or cancelled check blocks the publishing job. Retry the failed job for runner failures. Fix product failures in a reviewed commit and use a new version for an already published release.
+
 ## Notarized macOS releases
 
 On a release Mac, install a Developer ID Application identity and create a Keychain profile with `xcrun notarytool store-credentials PROFILE`. Use your release Keychain to store the private key and Apple credentials. [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
 
 From the validated release commit, use the macOS 13 deployment target, the locked build and the path remapping above. Build each architecture with its matching GDU helper. For each package, pass `--signing-identity "$MACOS_SIGNING_IDENTITY" --notary-profile "$MACOS_NOTARY_PROFILE"` to `scripts/package.py`. It signs, submits and staples the bundle before writing the distribution ZIP. Verify both completed ZIPs with `scripts/verify-macos.sh ARCHIVE arm64|x86_64 --require-notarized`, then generate `SHA256SUMS` from those exact files.
 
-Tag builds produce ad hoc CI artifacts for verification. Public prebuilt Mac downloads require a signed and notarized build. Source releases can ship a ZIP of the tagged files with the local installer and its SHA-256 checksum. After tag checks pass, create a GitHub draft targeting the verified tag, attach the signed ZIPs and their checksums, and record signing status in the release notes. Verify the uploaded bytes before publishing the draft. [GitHub CLI release guide](https://cli.github.com/manual/gh_release_create)
+The automated release publishes source. Ad hoc packages remain CI artifacts. Distributing prebuilt binaries separately requires Developer ID signing, notarization and verification of the signed downloads.

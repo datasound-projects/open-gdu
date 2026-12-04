@@ -61,7 +61,7 @@ pub const GDU_CATEGORIES: &[(&str, &str)] = &[
     ("git-ignored", "Git-ignored"),
 ];
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub exclusions: Vec<PathBuf>,
@@ -78,12 +78,46 @@ pub struct Settings {
     pub rescue: crate::rescue::Preferences,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuBarSettings {
     pub enabled: bool,
     pub keep_running: bool,
+    pub indicator: MenuIndicator,
     pub warning_gib: u16,
+    pub notify_low_space: bool,
+    pub notify_growth: bool,
+    pub growth_gib: u16,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum MenuIndicator {
+    #[default]
+    Available,
+    UsedPercent,
+    Total,
+    Bar,
+    Icon,
+}
+
+impl MenuIndicator {
+    pub const ALL: [Self; 5] = [
+        Self::Available,
+        Self::UsedPercent,
+        Self::Total,
+        Self::Bar,
+        Self::Icon,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Available space",
+            Self::UsedPercent => "Percent used",
+            Self::Total => "Total capacity",
+            Self::Bar => "Usage bar",
+            Self::Icon => "Icon only",
+        }
+    }
 }
 
 impl Default for MenuBarSettings {
@@ -91,7 +125,11 @@ impl Default for MenuBarSettings {
         Self {
             enabled: false,
             keep_running: false,
+            indicator: MenuIndicator::Available,
             warning_gib: 20,
+            notify_low_space: false,
+            notify_growth: false,
+            growth_gib: 10,
         }
     }
 }
@@ -102,7 +140,7 @@ impl MenuBarSettings {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Retention {
     pub remember_cleanup_queue: bool,
@@ -522,9 +560,7 @@ impl Index {
     fn push_node(&mut self, mut a: Attributes, parent: Option<Id>, folder: bool) -> Result<Id> {
         let id = Id::try_from(self.nodes.len()).map_err(|_| anyhow!("Too many indexed entries"))?;
         ensure!(!a.name.is_empty() && id != Id::MAX, "Invalid GDU entry");
-        a.mtime = a
-            .mtime
-            .filter(|&t| time::OffsetDateTime::from_unix_timestamp(t).is_ok());
+        a.mtime = crate::age_index::usable_date(a.mtime);
         let path = Path::new(&a.name);
         ensure!(
             parent.is_none()

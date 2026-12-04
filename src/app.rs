@@ -238,16 +238,78 @@ pub struct InspectionUi {
     pub texture: Option<egui::TextureHandle>,
 }
 
+// Atomic basket replacements, journal appends and snapshot directory changes
+// have independent identities. A notification alone is not a reason to reread all three.
+#[cfg(target_os = "macos")]
+struct ProfileWatch {
+    stream: Option<open_gdu::growth::watch::Watch>,
+    focused: bool,
+    dir: PathBuf,
+    generation: u64,
+    stamps: [Option<(u64, u64, i64, i64)>; 6],
+}
+
+#[cfg(target_os = "macos")]
+impl ProfileWatch {
+    fn stamps(dir: &std::path::Path) -> [Option<(u64, u64, i64, i64)>; 6] {
+        use std::os::unix::fs::MetadataExt;
+        [
+            history::BASKET_FILE,
+            history::JOURNAL_NAME,
+            "snapshots",
+            "settings.json",
+            open_gdu::security::inbox::FILE,
+            "security.json",
+        ]
+        .map(|name| {
+            let m = std::fs::symlink_metadata(dir.join(name)).ok()?;
+            Some((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+        })
+    }
+
+    fn start(ctx: &Context) -> Option<Self> {
+        let dir = history::data_dir().ok()?;
+        let ctx = ctx.clone();
+        let stream = open_gdu::growth::watch::Watch::notifying(
+            std::slice::from_ref(&dir),
+            &[],
+            Some(Box::new(move || ctx.request_repaint())),
+        )
+        .ok();
+        let generation = stream.as_ref().map_or(0, |w| w.generation());
+        let stamps = Self::stamps(&dir);
+        Some(Self {
+            stream,
+            focused: false,
+            dir,
+            generation,
+            stamps,
+        })
+    }
+
+    fn changes(&mut self, focused: bool) -> [bool; 6] {
+        let gained_focus = focused && !self.focused;
+        self.focused = focused;
+        let next = self.stream.as_ref().map_or(0, |w| w.generation());
+        if self.generation == next && !gained_focus {
+            return [false; 6];
+        }
+        self.generation = next;
+        let stamps = Self::stamps(&self.dir);
+        let previous = std::mem::replace(&mut self.stamps, stamps);
+        std::array::from_fn(|i| previous[i] != stamps[i])
+    }
+}
+
 struct LocalHistory {
-    snapshots: Vec<Snapshot>,
-    outcomes: Result<Vec<Outcome>, String>,
-    basket: Option<selection::Basket>,
+    snapshots: Option<Result<history::SnapshotCatalog, String>>,
+    outcomes: Option<Result<Vec<Outcome>, String>>,
+    basket: Option<Result<selection::Basket, String>>,
     maintenance_error: Option<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct DuplicateScope {
-    files: Arc<HashSet<Id>>,
     retained: Arc<Vec<Id>>,
 }
 
@@ -308,14 +370,30 @@ pub struct CleanupReview {
     pub basket_order: usize,
     pub sorted_basket: Option<(u64, usize, Vec<usize>)>,
     pub suggestion_filter: usize,
+    pub recovery_confirmation: Option<(String, PathBuf)>,
     pub journal_filter: usize,
     pub journal_method: usize,
     pub journal_days: i64,
     staging: Option<Job<StagedTargets>>,
     dirty: bool,
-    saving: Option<Job<()>>,
+    edits: history::BasketEdits,
+    saving: Option<BasketSave>,
+    pub save_error: Option<String>,
     pub finding: Option<Job<(Vec<Id>, String)>>,
     pub preview: Option<PresetPreview>,
+}
+
+struct BasketSave {
+    edits: Arc<history::BasketEdits>,
+    job: Job<Option<Vec<Target>>>,
+}
+
+impl CleanupReview {
+    fn restore_unsaved_edits(&mut self, edits: Arc<history::BasketEdits>) {
+        for (path, edit) in Arc::unwrap_or_clone(edits) {
+            self.edits.entry(path).or_insert(edit);
+        }
+    }
 }
 
 struct StagedTargets {
@@ -333,6 +411,7 @@ pub(crate) enum RemovalApproval {
 #[derive(Clone)]
 struct Place {
     view: View,
+    workspace_module: Option<open_gdu::workspace::catalog::Module>,
     folder: Option<Id>,
     focus: Option<Id>,
     category: Option<u16>,
@@ -467,11 +546,16 @@ pub struct App {
     pub impact: Option<Impact>,
     pending_impact: Option<(Arc<Scan>, usize)>,
     pub snapshots: Vec<Snapshot>,
+    pub snapshot_warning: Option<String>,
     pub intelligence: crate::intelligence_view::Intelligence,
+    #[cfg(target_os = "macos")]
+    profile_watch: Option<ProfileWatch>,
     history_loaded: bool,
+    journal_changed: bool,
     history_job: Option<Job<LocalHistory>>,
     pub snapshot_number: usize,
-    pub(crate) previous_measurement: Option<(i64, u64)>,
+    pub(crate) scan_measurement: Option<Arc<Snapshot>>,
+    pub(crate) previous_measurement: Option<usize>,
     pub snapshot_job: Option<Job<Snapshot>>,
     pub comparison_job: Option<Job<Changes>>,
     pub comparison: Option<Changes>,
@@ -535,6 +619,8 @@ impl App {
         };
         #[cfg(not(target_os = "macos"))]
         let setup_pending = false;
+        #[cfg(target_os = "macos")]
+        let profile_watch = ProfileWatch::start(ctx);
         let (settings, settings_error) = match history::read_settings() {
             Ok(settings) => (settings, None),
             Err(error) => (Settings::default(), Some(message(error))),
@@ -619,10 +705,15 @@ impl App {
             impact: history::read("last-impact.json"),
             pending_impact: None,
             snapshots: Vec::new(),
+            snapshot_warning: None,
             intelligence: Default::default(),
+            #[cfg(target_os = "macos")]
+            profile_watch,
             history_loaded: false,
+            journal_changed: false,
             history_job: None,
             snapshot_number: 0,
+            scan_measurement: None,
             previous_measurement: None,
             snapshot_job: None,
             comparison_job: None,
@@ -693,17 +784,13 @@ impl App {
                 .and_then(|()| history::operations())
                 .map_err(message);
             let basket = remember.then(|| {
-                let entries: Vec<Target> =
-                    history::read_bounded(history::BASKET_FILE, history::QUEUE_LIMIT_BYTES);
-                let mut basket = selection::Basket::default();
-                for entry in entries.into_iter().take(selection::BASKET_LIMIT) {
-                    basket.insert(entry);
-                }
-                basket
+                history::read_basket()
+                    .map(selection::Basket::from_entries)
+                    .map_err(message)
             });
             Ok(LocalHistory {
-                snapshots: history::list(),
-                outcomes,
+                snapshots: Some(history::list().map_err(message)),
+                outcomes: Some(outcomes),
                 basket,
                 maintenance_error,
             })
@@ -952,6 +1039,8 @@ impl App {
     fn place(&self) -> Place {
         Place {
             view: self.view,
+            workspace_module: (self.view == View::Workspace)
+                .then(|| self.intelligence.catalog.module()),
             folder: self.folder,
             focus: self.focus,
             category: self.category,
@@ -1013,6 +1102,11 @@ impl App {
                 self.clear_visible_selection();
             }
             self.change_view(place.view, ctx);
+            if let Some(module) = place.workspace_module
+                && module != self.intelligence.catalog.module()
+            {
+                self.intelligence.catalog.open_module(module);
+            }
             self.folder = place.folder;
             self.focus = place.focus;
             self.category = place.category;
@@ -1258,11 +1352,9 @@ impl App {
                     .map(|group| group.files[0].id)
                     .collect();
                 retained.sort_unstable();
-                let files = report.membership.keys().copied().collect();
                 Ok((
                     report,
                     DuplicateScope {
-                        files: Arc::new(files),
                         retained: Arc::new(retained),
                     },
                 ))
@@ -1930,6 +2022,8 @@ impl App {
                         result: "Review approved. Verify the outcome at the original path.".into(),
                         verified: false,
                         finder_witness: Some(item.witness()),
+                        recovery_reviewed_at: None,
+                        journal_key: None,
                     };
                     history::record(&key, &outcome).map_err(message)?;
                     logs.push((key, outcome));
@@ -2197,14 +2291,28 @@ impl App {
     pub fn remove_from_basket(&mut self, path: &std::path::Path) {
         self.cleanup_review.selection_summary = None;
         self.cleanup_review.checked.remove(path);
-        self.cleanup_review.dirty |= self.cleanup_review.basket.remove(path);
+        if self.cleanup_review.basket.remove(path) {
+            self.cleanup_review.edits.insert(path.to_owned(), None);
+            self.cleanup_review.dirty = true;
+        }
     }
 
     pub fn empty_basket(&mut self) {
         self.cancel_cleanup_validation();
+        self.cleanup_review.edits.extend(
+            self.cleanup_review
+                .basket
+                .entries()
+                .iter()
+                .map(|item| (item.path.clone(), None)),
+        );
         self.cleanup_review.basket.clear();
         self.cleanup_review.selection_summary = None;
         self.cleanup_review.checked.clear();
+        self.cleanup_review.dirty = true;
+    }
+
+    pub fn retry_basket_save(&mut self) {
         self.cleanup_review.dirty = true;
     }
 
@@ -2219,6 +2327,22 @@ impl App {
             && self.finder_approval_job.is_none()
             && !self.finder_pending()
             && self.cleanup_review.staging.is_none()
+    }
+
+    pub fn acknowledge_local_recovery(&mut self, ctx: &Context, key: String) {
+        if self.history_job.is_some() {
+            self.status = "Local history is updating. Try again when it finishes.".into();
+            return;
+        }
+        self.history_job = Some(Job::spawn(ctx, "Recording recovery review", move |_, _| {
+            history::acknowledge_local_recovery(&key).map_err(message)?;
+            Ok(LocalHistory {
+                snapshots: None,
+                outcomes: Some(history::operations().map_err(message)),
+                basket: None,
+                maintenance_error: None,
+            })
+        }));
     }
 
     pub fn clear_stored_data(&mut self, ctx: &Context, kind: history::StoredData) {
@@ -2249,6 +2373,7 @@ impl App {
             "Finding review candidates",
             move |cancel, _| {
                 let index = &scan.index;
+                let observed_at = open_gdu::model::now();
                 let mut picks = Vec::new();
                 for id in index.ids() {
                     if id % 2048 == 0 && cancel.load(Ordering::Relaxed) {
@@ -2262,7 +2387,7 @@ impl App {
                     if picks.len() == 25 && picks.last().is_some_and(|&(_, n)| n >= bytes) {
                         continue;
                     }
-                    if !open_gdu::analytics::opportunity(index, id, preset)
+                    if !open_gdu::analytics::opportunity_at(index, id, preset, observed_at)
                         || operations::restriction(&scan, id, &settings).is_err()
                     {
                         continue;
@@ -2286,9 +2411,22 @@ impl App {
         self.cleanup_review.preview = None;
         match history::save_settings(&self.saved_settings, &self.settings) {
             Ok(()) => {
+                if self.saved_settings.retention.remember_cleanup_queue
+                    != self.settings.retention.remember_cleanup_queue
+                {
+                    if self.settings.retention.remember_cleanup_queue {
+                        self.cleanup_review.edits.extend(
+                            self.cleanup_review
+                                .basket
+                                .entries()
+                                .iter()
+                                .map(|item| (item.path.clone(), Some(item.clone()))),
+                        );
+                    }
+                    self.cleanup_review.dirty = true;
+                }
                 self.saved_settings.clone_from(&self.settings);
                 self.status = "Preferences saved".into();
-                self.cleanup_review.dirty = true;
             }
             Err(error) => {
                 let message = format!(
@@ -2305,8 +2443,8 @@ impl App {
         if !self.history_loaded && self.history_job.is_none() {
             self.history_job = Some(Job::spawn(ctx, "Loading local history", |_, _| {
                 Ok(LocalHistory {
-                    snapshots: history::list(),
-                    outcomes: history::operations().map_err(message),
+                    snapshots: Some(history::list().map_err(message)),
+                    outcomes: Some(history::operations().map_err(message)),
                     basket: None,
                     maintenance_error: None,
                 })
@@ -2338,19 +2476,49 @@ impl App {
         ));
     }
 
+    pub(crate) fn select_history_range(&mut self, earlier: usize, later: Option<usize>) {
+        if self.snapshot_number != earlier || self.intelligence.history_to != later {
+            self.snapshot_number = earlier;
+            self.intelligence.history_to = later;
+            self.comparison_job = None;
+            self.comparison = None;
+        }
+    }
+
+    fn snapshot_list_changed(&mut self) {
+        if let Some(plot) = &mut self.age_plot {
+            plot.invalidate_history();
+        }
+        self.intelligence.catalog.invalidate_history();
+        self.intelligence.history_to = None;
+        self.comparison_job = None;
+        self.comparison = None;
+        self.pick_history_baseline();
+    }
+
     fn pick_history_baseline(&mut self) {
-        let current = self
-            .scan
-            .as_ref()
-            .map(|scan| Snapshot::measurement(scan, &[]));
-        let earlier = current
-            .as_ref()
-            .and_then(|current| open_gdu::growth::latest_baseline(current, &self.snapshots));
+        let current = self.scan_measurement.as_deref();
+        let earlier =
+            current.and_then(|current| open_gdu::growth::latest_baseline(current, &self.snapshots));
         self.snapshot_number = earlier.unwrap_or(0);
         self.previous_measurement = earlier.and_then(|i| {
             let saved = &self.snapshots[i];
-            (current.as_ref()?.same_scope(saved) == Some(true)).then_some((saved.time, saved.bytes))
+            (current?.same_scope(saved) == Some(true)).then_some(i)
         });
+    }
+
+    pub(crate) fn open_recent_growth(&mut self, ctx: &Context) {
+        self.show_snapshot = true;
+        let earlier = self.previous_measurement;
+        self.select_history_range(earlier.unwrap_or(0), None);
+        if earlier.is_none() {
+            self.comparison_job = None;
+            self.comparison = None;
+            return;
+        }
+        if self.comparison.is_none() {
+            self.compare(ctx);
+        }
     }
 
     pub fn compare(&mut self, ctx: &Context) {
@@ -2455,56 +2623,178 @@ impl App {
         }
         let index = self.scan.as_ref().expect("current scan").index.clone();
         let observed = self.observed_categories.clone();
-        let verified = self.duplicate_scope.files.clone();
+        let verified = self.dup.clone().filter(|_| filter.duplicates_only);
         self.selection_anchor = None;
         self.files.chart_job = None;
         self.files.chart_error = None;
         self.files.requested = Some(filter.clone());
         self.files.error = None;
         self.files.job = Some(Job::spawn(ctx, "Updating results", move |cancel, _| {
-            open_gdu::analytics::query_with_context(
+            open_gdu::analytics::query_with_membership(
                 &index,
                 &filter,
                 (!observed.is_empty()).then_some(&*observed),
-                (!verified.is_empty()).then_some(&*verified),
+                |id| {
+                    verified
+                        .as_ref()
+                        .is_some_and(|report| report.membership.contains_key(&id))
+                },
                 cancel,
             )
         }));
     }
 
     fn collect(&mut self, ctx: &Context) {
+        if self.history_loaded
+            && self.history_job.is_none()
+            && self.privacy_job.is_none()
+            && self.cleanup_review.saving.is_none()
+            && (!self.cleanup_review.dirty || self.settings_error.is_some())
+        {
+            #[cfg(target_os = "macos")]
+            let [
+                basket,
+                journal,
+                snapshots,
+                preferences,
+                inbox,
+                security_settings,
+            ] = self.profile_watch.as_mut().map_or([false; 6], |watch| {
+                watch.changes(ctx.input(|i| i.viewport().focused == Some(true)))
+            });
+            #[cfg(not(target_os = "macos"))]
+            let [basket, journal, snapshots, preferences] = [false; 4];
+            #[cfg(target_os = "macos")]
+            if security_settings {
+                self.security.refresh_preferences();
+            }
+            #[cfg(target_os = "macos")]
+            if inbox {
+                self.security.refresh_shared_inbox(ctx);
+            }
+            let journal = journal | std::mem::take(&mut self.journal_changed);
+            let mut reload_basket = basket;
+            if preferences {
+                match history::read_settings() {
+                    Ok(settings)
+                        if settings != self.saved_settings || self.settings_error.is_some() =>
+                    {
+                        reload_basket |= self.settings_error.is_some()
+                            || !self.saved_settings.retention.remember_cleanup_queue;
+                        self.close_finder_review();
+                        self.cleanup_review.staging = None;
+                        self.cleanup_review.preview = None;
+                        self.cleanup_review.finding = None;
+                        self.rescue = Default::default();
+                        self.settings_error = None;
+                        self.saved_settings = settings.clone();
+                        self.settings = settings;
+                    }
+                    Ok(_) => (),
+                    Err(error) => {
+                        self.close_finder_review();
+                        self.settings_error = Some(message(error));
+                    }
+                }
+            }
+            let basket = reload_basket
+                && self.settings.retention.remember_cleanup_queue
+                && self.settings_error.is_none();
+            if basket || journal || snapshots {
+                self.history_job = Some(Job::spawn(ctx, "Updating shared records", move |_, _| {
+                    Ok(LocalHistory {
+                        snapshots: snapshots.then(|| history::list().map_err(message)),
+                        outcomes: journal.then(|| history::operations().map_err(message)),
+                        basket: basket.then(|| {
+                            history::read_basket()
+                                .map(selection::Basket::from_entries)
+                                .map_err(message)
+                        }),
+                        maintenance_error: None,
+                    })
+                }));
+            }
+        }
         if let Some(result) = self.history_job.as_mut().and_then(Job::poll) {
             self.history_job = None;
+            let previously_loaded = self.history_loaded;
             self.history_loaded = true;
             match result {
                 Ok(saved) => {
                     if let Some(error) = saved.maintenance_error {
                         self.status = error;
                     }
-                    if let Some(basket) = saved.basket
-                        && !self.cleanup_review.dirty
-                        && self.cleanup_review.basket.is_empty()
-                    {
-                        self.cleanup_review.selection_summary = None;
-                        self.cleanup_review.sorted_basket = None;
-                        self.cleanup_review.basket = basket;
+                    match saved.basket {
+                        Some(Ok(basket))
+                            if !self.cleanup_review.dirty
+                                && self.cleanup_review.edits.is_empty()
+                                && self.cleanup_review.saving.is_none() =>
+                        {
+                            self.cleanup_review.selection_summary = None;
+                            self.cleanup_review.sorted_basket = None;
+                            self.cleanup_review
+                                .checked
+                                .retain(|p| basket.get(p).is_some());
+                            self.cleanup_review.save_error = None;
+                            self.cleanup_review.basket = basket;
+                        }
+                        Some(Err(error)) => self.cleanup_review.save_error = Some(error),
+                        _ => (),
                     }
-                    self.snapshots = saved.snapshots;
-                    if let Some(plot) = &mut self.age_plot {
-                        plot.invalidate_history();
+                    match saved.snapshots {
+                        Some(Ok(catalog)) => {
+                            self.snapshot_warning = (catalog.unreadable > 0).then(|| {
+                                format!(
+                                    "Unreadable saved scans: {}. Their files are still on disk.",
+                                    catalog.unreadable
+                                )
+                            });
+                            let snapshots = catalog.scans;
+                            if snapshots.len() != self.snapshots.len()
+                                || snapshots
+                                    .iter()
+                                    .zip(&self.snapshots)
+                                    .any(|(a, b)| a.exports != b.exports)
+                            {
+                                self.snapshots = snapshots;
+                                self.snapshot_list_changed();
+                            }
+                        }
+                        Some(Err(error)) => {
+                            self.snapshot_warning =
+                                Some(format!("Could not load saved scans. {error}"))
+                        }
+                        None => (),
                     }
                     match saved.outcomes {
-                        Ok(outcomes) => {
+                        Some(Ok(outcomes)) => {
+                            if previously_loaded {
+                                let known: HashSet<_> = self
+                                    .cleanup_events
+                                    .iter()
+                                    .chain(&self.finder_outcomes)
+                                    .filter(|o| o.verified)
+                                    .map(|o| (o.at, &o.path, &o.action))
+                                    .collect();
+                                let removed = outcomes
+                                    .iter()
+                                    .filter(|o| {
+                                        o.verified && !known.contains(&(o.at, &o.path, &o.action))
+                                    })
+                                    .map(|o| platform::volume_alias(&o.path))
+                                    .collect();
+                                self.invalidate_removed_paths(ctx, &removed);
+                            }
                             self.cleanup_events = outcomes;
                             self.journal_error = None;
                         }
-                        Err(error) => {
+                        Some(Err(error)) => {
                             self.cleanup_events.clear();
                             self.status = error.clone();
                             self.journal_error = Some(error);
                         }
+                        None => (),
                     }
-                    self.pick_history_baseline();
                 }
                 Err(error) => self.status = error,
             }
@@ -2682,7 +2972,9 @@ impl App {
                     self.reveal_row = place.focus;
                     self.category = place.category;
                     self.search = place.search;
+                    self.scan_measurement = Some(Arc::new(Snapshot::measurement(&scan, &[])));
                     self.scan = Some(Arc::new(scan));
+                    self.app_sizes = Default::default();
                     self.stale = false;
                     self.files.requested = None;
                     self.files.rows = Rows::default();
@@ -2708,19 +3000,11 @@ impl App {
                     self.observed_categories = Arc::default();
                     self.comparison = None;
                     self.pick_history_baseline();
-                    if self.intelligence.monitoring() {
-                        let scan = self.scan.as_deref().expect("completed scan");
-                        let current = Snapshot::measurement(scan, &[]);
-                        let baseline = open_gdu::growth::series(&current, &self.snapshots)
-                            .into_iter()
-                            .rev()
-                            .find(|(_, sample)| sample.time < current.time)
-                            .map(|(i, _)| i);
-                        if let Some(baseline) = baseline {
-                            self.snapshot_number = baseline;
-                            self.intelligence.history_to = None;
-                            self.compare(ctx);
-                        }
+                    if self.intelligence.monitoring()
+                        && let Some(baseline) = self.previous_measurement
+                    {
+                        self.select_history_range(baseline, None);
+                        self.compare(ctx);
                     }
                 }
                 Err(e) => {
@@ -2785,7 +3069,6 @@ impl App {
             self.inventory_job = None;
             match result {
                 Ok(apps) => {
-                    self.app_sizes = inventory::BundleMeasurements::default();
                     #[cfg(target_os = "macos")]
                     {
                         self.running_apps = objc2_app_kit::NSWorkspace::sharedWorkspace()
@@ -2797,9 +3080,26 @@ impl App {
                     }
                     self.app_footprints = None;
                     self.app_footprint_job = None;
+                    let old_path =
+                        |id: usize| self.inventory.as_ref()?.get(id)?.location.as_deref();
+                    let selected = self.app_selected.and_then(old_path);
+                    let checked: HashSet<_> = self
+                        .app_checked
+                        .iter()
+                        .filter_map(|&id| old_path(id))
+                        .collect();
+                    self.app_selected = selected.and_then(|path| {
+                        apps.iter()
+                            .position(|a| a.location.as_deref() == Some(path))
+                    });
+                    self.app_checked = apps
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(id, app)| {
+                            checked.contains(app.location.as_deref()?).then_some(id)
+                        })
+                        .collect();
                     self.inventory = Some(apps);
-                    self.app_selected = None;
-                    self.app_checked.clear();
                     self.app_rows_dirty = true;
                 }
                 Err(e) => {
@@ -2827,8 +3127,7 @@ impl App {
                         "{} application bundle sizes measured with GDU",
                         measured.sizes.len()
                     );
-                    self.app_sizes.sizes.extend(measured.sizes);
-                    self.app_sizes.unavailable = measured.unavailable;
+                    self.app_sizes.merge(measured);
                     self.app_rows_dirty = true;
                 }
                 Err(error) if error == "Cancelled" => {
@@ -2864,10 +3163,15 @@ impl App {
                 Ok(mut staged) if !cancelled && (self.results_current() || self.scan.is_none()) => {
                     self.cleanup_review.selection_summary = None;
                     for target in staged.entries {
-                        self.cleanup_review.checked.remove(&target.path);
+                        let path = target.path.clone();
+                        self.cleanup_review.checked.remove(&path);
                         if !self.cleanup_review.basket.insert(target) {
                             staged.skipped += 1;
                         } else {
+                            self.cleanup_review.edits.insert(
+                                path.clone(),
+                                self.cleanup_review.basket.get(&path).cloned(),
+                            );
                             self.cleanup_review.dirty = true;
                         }
                     }
@@ -2887,10 +3191,37 @@ impl App {
                 Err(error) => self.status = error,
             }
         }
-        if let Some(result) = self.cleanup_review.saving.as_mut().and_then(Job::poll) {
-            self.cleanup_review.saving = None;
-            if let Err(error) = result {
-                self.status = error;
+        if let Some(result) = self
+            .cleanup_review
+            .saving
+            .as_mut()
+            .and_then(|save| save.job.poll())
+        {
+            let save = self
+                .cleanup_review
+                .saving
+                .take()
+                .expect("completed basket save");
+            match result {
+                Ok(entries) => {
+                    self.cleanup_review.save_error = None;
+                    if let Some(entries) = entries
+                        && !self.cleanup_review.dirty
+                        && self.settings.retention.remember_cleanup_queue
+                    {
+                        let basket = selection::Basket::from_entries(entries);
+                        self.cleanup_review
+                            .checked
+                            .retain(|path| basket.get(path).is_some());
+                        self.cleanup_review.basket = basket;
+                        self.cleanup_review.sorted_basket = None;
+                        self.cleanup_review.selection_summary = None;
+                    }
+                }
+                Err(error) => {
+                    self.cleanup_review.restore_unsaved_edits(save.edits);
+                    self.cleanup_review.save_error = Some(error);
+                }
             }
         }
         if self.cleanup_review.dirty
@@ -2898,14 +3229,16 @@ impl App {
             && self.privacy_job.is_none()
             && self.settings_error.is_none()
             && self.history_loaded
+            && self.history_job.is_none()
         {
             self.cleanup_review.dirty = false;
             let remember = self.settings.retention.remember_cleanup_queue;
-            let entries = self.cleanup_review.basket.entries().to_vec();
-            self.cleanup_review.saving =
-                Some(Job::spawn(ctx, "Saving cleanup basket", move |_, _| {
-                    history::save_basket(&entries, remember).map_err(message)
-                }));
+            let edits = Arc::new(std::mem::take(&mut self.cleanup_review.edits));
+            let batch = edits.clone();
+            let job = Job::spawn(ctx, "Saving cleanup basket", move |_, _| {
+                history::update_basket(&batch, remember).map_err(message)
+            });
+            self.cleanup_review.saving = Some(BasketSave { edits, job });
         }
         if let Some(result) = self.privacy_job.as_mut().and_then(Job::poll) {
             self.privacy_job = None;
@@ -2916,6 +3249,8 @@ impl App {
                         self.cleanup_review.selection_summary = None;
                         self.cleanup_review.checked.clear();
                         self.cleanup_review.dirty = false;
+                        self.cleanup_review.edits.clear();
+                        self.cleanup_review.save_error = None;
                     } else if kind == history::StoredData::Journal {
                         self.impact = None;
                         self.finder_outcomes.clear();
@@ -2931,13 +3266,11 @@ impl App {
             self.snapshot_job = None;
             match result {
                 Ok(s) => {
-                    self.snapshots.insert(0, s);
-                    if let Some(plot) = &mut self.age_plot {
-                        plot.invalidate_history();
-                    }
-                    self.intelligence.history_to = None;
-                    self.pick_history_baseline();
-                    self.comparison = None;
+                    self.snapshots
+                        .retain(|existing| existing.exports != s.exports);
+                    self.snapshots.push(s);
+                    history::sort_snapshots(&mut self.snapshots);
+                    self.snapshot_list_changed();
                     self.status = "GDU snapshot saved locally".into();
                 }
                 Err(e) => self.status = e,
@@ -3024,6 +3357,101 @@ impl App {
         }
     }
 
+    fn invalidate_removed_paths(&mut self, ctx: &Context, removed: &HashSet<&std::path::Path>) {
+        if removed.is_empty() {
+            return;
+        }
+        let affected = |path: &std::path::Path| {
+            platform::volume_alias(path)
+                .ancestors()
+                .any(|a| removed.contains(a))
+        };
+        if self.preview.as_ref().is_some_and(|p| affected(&p.path)) {
+            self.close_preview();
+        }
+        if self
+            .inventory
+            .iter()
+            .flatten()
+            .filter_map(|app| app.location.as_deref())
+            .any(|p| {
+                affected(p)
+                    || removed
+                        .iter()
+                        .any(|r| r.starts_with(platform::volume_alias(p)))
+            })
+            || self.inventory_job.is_some()
+        {
+            self.app_sizes.sizes.retain(|p, _| {
+                !affected(p)
+                    && !removed
+                        .iter()
+                        .any(|r| r.starts_with(platform::volume_alias(p)))
+            });
+            self.app_size_job = None;
+            self.inventory_job = None;
+            self.load_inventory(ctx);
+        }
+        let Some(index) = self.scan.as_ref().map(|scan| &scan.index) else {
+            return;
+        };
+        let mut ranges: Vec<_> = removed
+            .iter()
+            .filter_map(|p| {
+                let id = index.find_alias(p)?;
+                Some(id..index.get(id).end)
+            })
+            .collect();
+        if ranges.is_empty() {
+            return;
+        }
+        self.rescue.clear();
+        self.cleanup_review.preview = None;
+        self.cleanup_review.finding = None;
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut covered = 0;
+        ranges.retain(|range| {
+            if range.start < covered {
+                return false;
+            }
+            covered = range.end;
+            true
+        });
+        self.selection_merge = None;
+        self.selected.remove_ranges(&ranges);
+        if let Some((_, selection)) = &mut self.files.parked {
+            selection.remove_ranges(&ranges);
+        }
+        let removed_id = |id| ranges.iter().any(|r| r.contains(&id));
+        self.selection_anchor = None;
+        for item in [&mut self.focus, &mut self.reveal_row] {
+            if item.is_some_and(removed_id) {
+                *item = None;
+            }
+        }
+        if self.removal_target.is_some_and(|(_, id)| removed_id(id)) {
+            self.removal_target = None;
+        }
+        if self.dup_job.is_some()
+            || self.dup.as_ref().is_some_and(|r| {
+                r.groups
+                    .iter()
+                    .any(|g| g.files.iter().any(|copy| affected(&copy.path)))
+            })
+        {
+            self.dup_job = None;
+            self.dup = None;
+            self.duplicate_scope = DuplicateScope::default();
+            self.duplicates_view.reset();
+            if self.files.filter.duplicates_only {
+                self.files.requested = None;
+                self.files.job = None;
+                self.files.chart_job = None;
+                self.files.rows = Rows::default();
+            }
+        }
+    }
+
     fn apply_removal_outcomes(&mut self, ctx: &Context, outcomes: Vec<Outcome>, changed: bool) {
         let count = outcomes.iter().filter(|item| item.verified).count();
         let removed: HashSet<_> = outcomes
@@ -3052,40 +3480,19 @@ impl App {
         for path in cleared {
             self.remove_from_basket(&path);
         }
-        let removed_app = removed.iter().any(|path| {
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        }) || self
-            .inventory
-            .iter()
-            .flatten()
-            .filter_map(|app| app.location.as_deref())
-            .any(|path| {
-                platform::volume_alias(path)
-                    .ancestors()
-                    .any(|ancestor| removed.contains(ancestor))
-            });
+        self.invalidate_removed_paths(ctx, &removed);
         self.finder_outcomes = outcomes;
-        if removed_app {
-            self.inventory_job = None;
-            self.load_inventory(ctx);
-        }
-        self.history_job = None;
-        self.history_loaded = false;
+        self.journal_changed = true;
         self.show_finder_outcomes = true;
         // Reviewed paths are checked live. Keep the dated index for the next
         // selection; refresh totals only when the user explicitly scans again.
         self.stale = false;
-        if !changed {
+        if count == 0 {
             self.status = "No removals were verified. Review the operation results.".into();
-        }
-        if changed && let Some(scan) = &self.scan {
+        } else if let Some(scan) = &self.scan {
             let (_, verified) = self.pending_impact.get_or_insert_with(|| (scan.clone(), 0));
             *verified += count;
             self.status = format!("{count} removals verified · File sizes are from the last scan");
-            self.clear_visible_selection();
-            self.cleanup_review.preview = None;
-            self.cleanup_review.finding = None;
         }
     }
 
@@ -3385,7 +3792,8 @@ impl eframe::App for App {
             .poll(ctx, self.scan_job.is_some() || self.dup_job.is_some());
         #[cfg(target_os = "macos")]
         {
-            if self.settings.menu_bar.enabled
+            if self.menu_bar.popover_open()
+                && self.settings.menu_bar.enabled
                 && self.settings_error.is_none()
                 && self.results_current()
                 && self.dup_job.is_none()
@@ -3407,7 +3815,20 @@ impl eframe::App for App {
             let mut settings = self.settings.menu_bar;
             settings.enabled &= self.settings_error.is_none();
             use crate::menu_bar::Action as MenuAction;
-            if let Some(action) = self.menu_bar.tick(ctx, settings, self.capacity.as_ref()) {
+            if let Some(action) = self
+                .menu_bar
+                .tick(
+                    ctx,
+                    settings,
+                    self.capacity.as_ref(),
+                    self.security.notifications(),
+                )
+                .or_else(|| {
+                    self.security
+                        .storage_alert_activated()
+                        .then_some(MenuAction::Show)
+                })
+            {
                 match action {
                     MenuAction::Quit => {
                         self.menu_bar.quitting = true;
@@ -3461,13 +3882,16 @@ impl eframe::App for App {
 
     #[cfg(target_os = "macos")]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let mut retry_save = self.cleanup_review.dirty;
+        let mut retry_save = self.cleanup_review.dirty
+            || !self.cleanup_review.edits.is_empty()
+            || self.cleanup_review.save_error.is_some();
         let mut prior_finished = true;
-        if let Some(job) = &self.cleanup_review.saving {
-            match job.wait_until(Instant::now() + Duration::from_secs(3)) {
-                Some(Ok(())) => (),
+        if let Some(save) = self.cleanup_review.saving.take() {
+            match save.job.wait_until(Instant::now() + Duration::from_secs(3)) {
+                Some(Ok(_)) => (),
                 Some(Err(error)) => {
                     eprintln!("Saving cleanup basket: {error}");
+                    self.cleanup_review.restore_unsaved_edits(save.edits);
                     retry_save = true;
                 }
                 None => prior_finished = false,
@@ -3478,14 +3902,14 @@ impl eframe::App for App {
             && self.history_loaded
             && self.privacy_job.is_none()
             && self.settings_error.is_none()
-            && let Err(error) = history::save_basket(
-                self.cleanup_review.basket.entries(),
+            && let Err(error) = history::update_basket(
+                &self.cleanup_review.edits,
                 self.settings.retention.remember_cleanup_queue,
             )
         {
             eprintln!("Saving cleanup basket: {error}");
         }
-        if let Err(error) = self.security.finish_inbox_saves() {
+        if let Err(error) = self.security.finish_saves() {
             eprintln!("{error}");
         }
     }
@@ -3520,6 +3944,10 @@ impl eframe::App for App {
                 let (output, _) = self.capture.take().expect("capture requested");
                 let ctx = ui.ctx().clone();
                 let close = self.close_after_capture;
+                #[cfg(target_os = "macos")]
+                if close {
+                    self.menu_bar.quitting = true;
+                }
                 ui.ctx().request_screenshot(move |pixels| {
                     let mut rgba = Vec::with_capacity(pixels.pixels.len() * 4);
                     for pixel in &pixels.pixels {
@@ -3598,6 +4026,217 @@ pub(crate) mod navigation_tests {
             "fixture UI did not reach the expected state: {}, scan error: {:?}",
             app.status, app.scan_error
         );
+    }
+
+    #[test]
+    fn overview_shortcuts_keep_workspace_destinations_and_skip_legacy_growth() {
+        use open_gdu::workspace::catalog::Module;
+        let _fixture = std::env::var_os("OPEN_GDU_DATA").expect("Use the disposable test profile");
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Vec::new(), View::Overview, None);
+        let overview = app.place();
+        app.intelligence.catalog.open_module(Module::Models);
+        app.change_view(View::Workspace, &ctx);
+        app.note_navigation(overview);
+        app.navigate(&ctx, false);
+        assert!(app.view == View::Overview);
+        app.intelligence.catalog.open_module(Module::Projects);
+        app.navigate(&ctx, true);
+        assert!(app.view == View::Workspace);
+        assert_eq!(app.intelligence.catalog.module(), Module::Models);
+
+        let previous = Snapshot {
+            roots: vec![PathBuf::from("/example")],
+            time: 1,
+            complete: true,
+            ..Default::default()
+        };
+        let mut current = previous.clone();
+        current.time = 2;
+        app.snapshots = vec![previous];
+        app.scan_measurement = Some(Arc::new(current));
+        app.pick_history_baseline();
+        app.intelligence.history_to = Some(0);
+        app.comparison = Some(Changes {
+            historical_target: true,
+            ..Default::default()
+        });
+        app.open_recent_growth(&ctx);
+        assert!(app.show_snapshot);
+        assert!(app.intelligence.history_to.is_none());
+        assert!(app.comparison.is_none());
+        assert!(app.comparison_job.is_none());
+    }
+
+    #[test]
+    fn settings_repair_preserves_pending_basket_edits() {
+        const CHILD: &str = "OPEN_GDU_TEST_BASKET_REPAIR";
+        if std::env::var_os(CHILD).is_none() {
+            let fixture = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::navigation_tests::settings_repair_preserves_pending_basket_edits",
+                ])
+                .env(CHILD, "1")
+                .env("OPEN_GDU_DATA", fixture.path().canonicalize().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = history::data_dir().unwrap();
+        let settings_file = dir.join("settings.json");
+        std::fs::write(dir.join("setup.json"), b"true").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![], View::Overview, None);
+        let fixture = tempfile::tempdir().unwrap();
+        let remove = fixture.path().join("Remove.app");
+        let keep = fixture.path().join("Keep.app");
+        let observe = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                // Deliver a profile change independently of the OS coalescing interval.
+                app.profile_watch.as_mut().unwrap().generation = u64::MAX;
+                app.collect(&ctx);
+                if ready(app) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}", app.status);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        observe(&mut app, &|app| app.history_loaded);
+        let original = serde_json::to_vec(&app.settings).unwrap();
+        app.bookmark_applications(
+            &ctx,
+            vec![(remove.clone(), Some(32)), (keep.clone(), Some(64))],
+        );
+        observe(&mut app, &|app| {
+            app.cleanup_review.basket.len() == 2
+                && !app.cleanup_review.dirty
+                && app.cleanup_review.saving.is_none()
+        });
+        std::fs::write(&settings_file, b"broken fixture").unwrap();
+        observe(&mut app, &|app| app.settings_error.is_some());
+        app.remove_from_basket(&remove);
+        app.collect(&ctx);
+        assert!(app.settings_error.is_some() && app.cleanup_review.dirty);
+        assert_eq!(history::read_basket().unwrap().len(), 2);
+        std::fs::write(&settings_file, &original).unwrap();
+        observe(&mut app, &|app| {
+            app.settings_error.is_none()
+                && !app.cleanup_review.dirty
+                && app.cleanup_review.saving.is_none()
+        });
+        let saved = history::read_basket().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].path, keep);
+        drop(app);
+        std::fs::write(&settings_file, b"broken at startup").unwrap();
+        let mut reopened = App::new(&ctx, vec![], View::Overview, None);
+        observe(&mut reopened, &|app| app.history_loaded);
+        assert!(reopened.settings_error.is_some() && reopened.cleanup_review.basket.is_empty());
+        std::fs::write(settings_file, original).unwrap();
+        observe(&mut reopened, &|app| {
+            app.settings_error.is_none() && app.cleanup_review.basket.get(&keep).is_some()
+        });
+    }
+
+    #[test]
+    fn idle_window_observes_basket_edits_without_scanning() {
+        let profile =
+            std::env::var_os("OPEN_GDU_DATA").expect("Run with the isolated test harness");
+        assert!(PathBuf::from(profile).is_dir());
+        let ctx = Context::default();
+        let mut reader = App::new(&ctx, vec![], View::Overview, None);
+        let mut writer = App::new(&ctx, vec![], View::Overview, None);
+        wait(&mut reader, &ctx, 900.0, |app| app.history_loaded);
+        wait(&mut writer, &ctx, 900.0, |app| app.history_loaded);
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("Sample.app");
+        let observe = |reader: &mut App, writer: &mut App, ready: &dyn Fn(&App) -> bool| {
+            // FSEvents coalesces writes for up to two seconds before waking the UI.
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                writer.collect(&ctx);
+                reader.collect(&ctx);
+                if ready(reader) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "second window did not reflect the saved edit"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(reader.scan.is_none() && reader.scan_job.is_none());
+        };
+        writer.bookmark_applications(&ctx, vec![(path.clone(), Some(4096))]);
+        for present in [true, false] {
+            if !present {
+                writer.remove_from_basket(&path);
+            }
+            observe(&mut reader, &mut writer, &|app| {
+                app.cleanup_review.basket.get(&path).is_some() == present
+            });
+        }
+        let previous = writer.settings.sequential;
+        for value in [!previous, previous] {
+            writer.settings.sequential = value;
+            writer.save_settings();
+            observe(&mut reader, &mut writer, &|app| {
+                app.settings.sequential == value
+            });
+        }
+    }
+
+    #[test]
+    fn repeated_scan_replacement_releases_indexes_and_scratch_exports() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for n in 0..50 {
+            std::fs::write(root.join(format!("item-{n}.txt")), b"fixture").unwrap();
+        }
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Explore, None);
+        wait(&mut app, &ctx, 900.0, App::results_current);
+        for _ in 0..8 {
+            let scan = app.scan.as_ref().unwrap();
+            let index = Arc::downgrade(&scan.index);
+            let export = scan.exports[0].clone();
+            app.start_scan(&ctx);
+            wait(&mut app, &ctx, 900.0, |app| {
+                app.results_current() && index.upgrade().is_none()
+            });
+            assert!(!export.exists());
+        }
+    }
+
+    #[test]
+    fn removal_invalidates_only_affected_file_selections_without_replacing_scan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let removed = root.join("removed");
+        let kept = root.join("kept");
+        std::fs::create_dir(&removed).unwrap();
+        std::fs::write(removed.join("child"), b"sample").unwrap();
+        std::fs::write(&kept, b"keep").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Explore, None);
+        wait(&mut app, &ctx, 900.0, App::results_current);
+        let scan = app.scan.clone().unwrap();
+        let child = scan.index.find(&removed.join("child")).unwrap();
+        let keep = scan.index.find(&kept).unwrap();
+        app.selected = app.selected.merged(vec![child, keep]);
+        app.files.parked = Some((Filter::default(), app.selected.clone()));
+        app.focus = Some(child);
+        std::fs::remove_dir_all(&removed).unwrap();
+        app.invalidate_removed_paths(&ctx, &[removed.as_path()].into());
+        assert_eq!(app.selected.ids(), &[keep]);
+        assert_eq!(app.files.parked.as_ref().unwrap().1.ids(), &[keep]);
+        assert!(app.focus.is_none() && app.scan_job.is_none());
+        assert!(Arc::ptr_eq(&scan, app.scan.as_ref().unwrap()));
     }
 
     #[test]
@@ -3963,6 +4602,34 @@ pub(crate) mod navigation_tests {
             assert!(app.scan_job.is_none() && Arc::ptr_eq(app.scan.as_ref().unwrap(), &restored));
             assert!(app.finder_review_ready());
         }
+    }
+
+    #[test]
+    fn restored_item_does_not_start_a_cleanup_impact_comparison() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let item = root.join("restored.txt");
+        std::fs::write(&item, b"preserved").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Cleanup, None);
+        wait(&mut app, &ctx, 1120.0, App::results_current);
+        app.apply_removal_outcomes(
+            &ctx,
+            vec![Outcome {
+                at: 1,
+                path: item.clone(),
+                action: "Move to Trash".into(),
+                result: "Removal stopped. The item was restored".into(),
+                verified: false,
+                finder_witness: None,
+                recovery_reviewed_at: None,
+                journal_key: None,
+            }],
+            true,
+        );
+        assert!(app.pending_impact.is_none());
+        assert!(app.status.contains("No removals were verified"));
+        assert!(item.is_file());
     }
 
     #[test]

@@ -2,117 +2,22 @@
 use crate::app::Job;
 use eframe::egui::{Context, ViewportCommand};
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    MainThreadMarker, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool, NSObject, Sel},
-    sel,
+    runtime::{AnyClass, AnyObject, Bool},
 };
-use objc2_app_kit::{
-    NSApplication, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+use objc2_app_kit::NSApplication;
+use objc2_foundation::NSError;
+use open_gdu::{history, model::MenuBarSettings};
+use std::time::{Duration, Instant};
+
+mod alerts;
+mod capacity;
+pub(crate) use capacity::HISTORY_INTERVAL;
+use capacity::{
+    HISTORY_FILE, HISTORY_MAX_BYTES, Sample, capacity_forecast, occupied_day_change, record,
+    sparkline,
 };
-use objc2_foundation::{NSError, NSString};
-use open_gdu::{
-    growth, history,
-    model::{MenuBarSettings, disk_gb, now, size},
-    workspace::catalog::Module,
-};
-use serde::{Deserialize, Serialize};
-use std::{
-    cell::Cell,
-    path::Path,
-    time::{Duration, Instant},
-};
-
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-const HISTORY_INTERVAL: i64 = 15 * 60;
-const HISTORY_LIMIT: usize = 193;
-const HISTORY_FILE: &str = "menu-capacity.json";
-const DAY: i64 = 24 * 60 * 60;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Sample {
-    time: i64,
-    uuid: [u8; 16],
-    total: u64,
-    available: u64,
-    #[serde(default)]
-    free: Option<u64>,
-}
-
-impl Sample {
-    fn current() -> Option<Self> {
-        let volume = growth::volume(Path::new("/System/Volumes/Data"))
-            .or_else(|| growth::volume(Path::new("/")))?;
-        Some(Self::from_volume(now(), &volume))
-    }
-    fn from_volume(time: i64, volume: &growth::Volume) -> Self {
-        Self {
-            time,
-            uuid: volume.uuid,
-            total: volume.total,
-            available: volume.available,
-            free: volume.free,
-        }
-    }
-
-    fn same_volume(&self, other: &Self) -> bool {
-        self.uuid == other.uuid && self.total == other.total
-    }
-
-    fn valid(&self) -> bool {
-        self.time > 0 && self.total > 0 && self.available <= self.total && self.uuid != [0; 16]
-    }
-}
-
-fn record(samples: &mut Vec<Sample>, current: &Sample) -> bool {
-    samples.retain(|sample| {
-        sample.valid()
-            && sample.same_volume(current)
-            && (current.time.saturating_sub(2 * DAY)..=current.time).contains(&sample.time)
-    });
-    samples.sort_unstable_by_key(|s| s.time);
-    let append = samples
-        .last()
-        .is_none_or(|s| current.time - s.time >= HISTORY_INTERVAL);
-    if append {
-        samples.push(current.clone());
-    }
-    samples.drain(..samples.len().saturating_sub(HISTORY_LIMIT));
-    append
-}
-
-fn day_change(samples: &[Sample], current: &Sample) -> Option<i128> {
-    let target = current.time.checked_sub(DAY)?;
-    let baseline = samples
-        .iter()
-        .filter(|sample| sample.same_volume(current) && sample.valid())
-        .min_by_key(|sample| sample.time.abs_diff(target))?;
-    (baseline.time.abs_diff(target) <= HISTORY_INTERVAL as u64 * 2)
-        .then(|| i128::from(current.available) - i128::from(baseline.available))
-}
-
-#[derive(Default)]
-struct CapacityUpdate {
-    sample: Option<Sample>,
-    history: Vec<Sample>,
-    history_write_failed: Option<bool>,
-}
-
-fn update_capacity(
-    sample: Option<Sample>,
-    mut history: Vec<Sample>,
-    save: impl FnOnce(&[Sample]) -> anyhow::Result<()>,
-) -> CapacityUpdate {
-    let history_write_failed = sample
-        .as_ref()
-        .filter(|sample| record(&mut history, sample))
-        .map(|_| save(&history).is_err());
-    CapacityUpdate {
-        sample,
-        history,
-        history_write_failed,
-    }
-}
 
 #[derive(Clone, Default)]
 pub struct ScanSummary {
@@ -136,148 +41,8 @@ pub enum Action {
     Quit,
 }
 
-struct TargetState {
-    action: Cell<Option<Action>>,
-    ctx: Context,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = TargetState]
-    struct StatusTarget;
-
-    impl StatusTarget {
-        #[unsafe(method(showStorage:))]
-        fn show(&self, _: &AnyObject) { self.send(Action::Show); }
-        #[unsafe(method(hideStorage:))]
-        fn hide(&self, _: &AnyObject) { self.send(Action::Hide); }
-        #[unsafe(method(showStoragePreferences:))]
-        fn preferences(&self, _: &AnyObject) { self.send(Action::Preferences); }
-        #[unsafe(method(showCleanup:))]
-        fn cleanup(&self, _: &AnyObject) { self.send(Action::Cleanup); }
-        #[unsafe(method(showScanHistory:))]
-        fn history(&self, _: &AnyObject) { self.send(Action::History); }
-        #[unsafe(method(showDeveloperStorage:))]
-        fn workspace(&self, _: &AnyObject) { self.send(Action::Workspace); }
-        #[unsafe(method(showStorageRescue:))]
-        fn rescue(&self, _: &AnyObject) { self.send(Action::Rescue); }
-        #[unsafe(method(showSecurityInbox:))]
-        fn security(&self, _: &AnyObject) { self.send(Action::Security); }
-        #[unsafe(method(quitStorage:))]
-        fn quit(&self, _: &AnyObject) { self.send(Action::Quit); }
-    }
-);
-
-impl StatusTarget {
-    fn new(mtm: MainThreadMarker, ctx: Context) -> Retained<Self> {
-        let object = Self::alloc(mtm).set_ivars(TargetState {
-            action: Cell::new(None),
-            ctx,
-        });
-        unsafe { msg_send![super(object), init] }
-    }
-
-    fn send(&self, action: Action) {
-        self.ivars().action.set(Some(action));
-        self.ivars().ctx.request_repaint();
-    }
-}
-
-struct Native {
-    item: Retained<NSStatusItem>,
-    menu: Retained<NSMenu>,
-    target: Retained<StatusTarget>,
-    rows: Vec<Retained<NSMenuItem>>,
-    inbox: Retained<NSMenuItem>,
-}
-
-impl Native {
-    fn new(mtm: MainThreadMarker, ctx: &Context) -> Self {
-        let system = NSStatusBar::systemStatusBar();
-        let item = system.statusItemWithLength(NSVariableStatusItemLength);
-        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Open-GDU"));
-        menu.setAutoenablesItems(false);
-        let target = StatusTarget::new(mtm, ctx.clone());
-        let mut inbox = None;
-        for (title, selector) in [
-            ("Storage overview", sel!(showStorage:)),
-            ("Cleanup", sel!(showCleanup:)),
-            ("Scan history", sel!(showScanHistory:)),
-            ("Storage Rescue", sel!(showStorageRescue:)),
-            ("Developer & AI storage", sel!(showDeveloperStorage:)),
-            ("Security Inbox", sel!(showSecurityInbox:)),
-            ("Monitor preferences…", sel!(showStoragePreferences:)),
-            ("Hide main window", sel!(hideStorage:)),
-            ("Quit Open-GDU", sel!(quitStorage:)),
-        ] {
-            let row = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    &NSString::from_str(title),
-                    Some(selector),
-                    &NSString::from_str(""),
-                )
-            };
-            // NSMenuItem uses a non-owning target. Native retains it alongside the menu.
-            unsafe { row.setTarget(Some(&target)) };
-            if selector == sel!(showSecurityInbox:) {
-                inbox = Some(row.clone());
-            }
-            menu.addItem(&row);
-        }
-        menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 0);
-        item.setMenu(Some(&menu));
-        Self {
-            item,
-            menu,
-            target,
-            rows: Vec::new(),
-            inbox: inbox.expect("inbox menu item"),
-        }
-    }
-
-    fn update(&mut self, mtm: MainThreadMarker, title: &str, rows: &[String], unread: usize) {
-        let inbox = if unread > 0 {
-            format!("Security Inbox · {unread} unread")
-        } else {
-            "Security Inbox".into()
-        };
-        self.inbox.setTitle(&NSString::from_str(&inbox));
-        if let Some(button) = self.item.button(mtm) {
-            button.setTitle(&NSString::from_str(title));
-            button.setToolTip(Some(&NSString::from_str("Open-GDU storage monitor")));
-        }
-        while self.rows.len() > rows.len() {
-            self.menu.removeItem(&self.rows.pop().expect("row exists"));
-        }
-        for (i, title) in rows.iter().enumerate() {
-            let title = NSString::from_str(title);
-            if let Some(row) = self.rows.get(i) {
-                row.setTitle(&title);
-            } else {
-                let row = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &title,
-                        None::<Sel>,
-                        &NSString::from_str(""),
-                    )
-                };
-                row.setEnabled(false);
-                self.menu.insertItem_atIndex(&row, i as isize);
-                self.rows.push(row);
-            }
-        }
-    }
-}
-
-impl Drop for Native {
-    fn drop(&mut self) {
-        self.item.setMenu(None);
-        NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
-    }
-}
+mod popover;
+use popover::Native;
 
 #[derive(Default)]
 pub struct Monitor {
@@ -286,13 +51,17 @@ pub struct Monitor {
     pub monitor_error: String,
     sample: Option<Sample>,
     history: Vec<Sample>,
-    job: Option<Job<CapacityUpdate>>,
+    io: Option<Job<Option<Vec<Sample>>>>,
+    loaded: bool,
+    dirty: bool,
+    alerts: alerts::AlertState,
+    alerts_allowed: bool,
     history_write_failed: bool,
-    next_sample: Option<Instant>,
+    retry_at: Option<Instant>,
     summary: Option<ScanSummary>,
     rescue: Option<(u64, i64)>,
     needs_refresh: bool,
-    threshold: u16,
+    settings: Option<MenuBarSettings>,
     unread: usize,
     pub hidden: bool,
     pub quitting: bool,
@@ -323,18 +92,33 @@ impl Monitor {
         self.native.is_some()
     }
 
+    pub fn popover_open(&self) -> bool {
+        self.native.as_ref().is_some_and(Native::is_open)
+    }
+
     pub fn tick(
         &mut self,
         ctx: &Context,
         settings: MenuBarSettings,
         monitor: Option<&crate::live_capacity::Monitor>,
+        notifications: Option<&crate::security_notifications::Notifications>,
     ) -> Option<Action> {
         let mtm = MainThreadMarker::new()?;
         if !settings.enabled {
+            if self.attached() {
+                if let Some(monitor) = monitor {
+                    monitor.watch_startup(false);
+                }
+                self.alerts = Default::default();
+                self.alerts_allowed = false;
+                self.loaded = false;
+                self.dirty = false;
+                self.settings = None;
+            }
             self.native = None;
-            self.job = None;
+            self.io = None;
             self.lease = None;
-            self.next_sample = None;
+            self.retry_at = None;
             self.monitor_error.clear();
             self.history_write_failed = false;
             self.sample = None;
@@ -346,7 +130,7 @@ impl Monitor {
             return None;
         }
         if self.native.is_none() {
-            if let Some(deadline) = self.next_sample
+            if let Some(deadline) = self.retry_at
                 && let Some(wait) = deadline.checked_duration_since(Instant::now())
             {
                 ctx.request_repaint_after(wait);
@@ -356,8 +140,11 @@ impl Monitor {
                 Ok(Some(lease)) => {
                     self.lease = Some(std::sync::Arc::new(lease));
                     self.native = Some(Native::new(mtm, ctx));
+                    if let Some(monitor) = monitor {
+                        monitor.watch_startup(true);
+                    }
                     self.monitor_error.clear();
-                    self.next_sample = None;
+                    self.retry_at = None;
                     self.needs_refresh = true;
                 }
                 result => {
@@ -367,165 +154,112 @@ impl Monitor {
                         "Menu bar monitoring is unavailable. Check local app data access."
                     }
                     .into();
-                    let retry = Duration::from_secs(15);
-                    self.next_sample = Some(Instant::now() + retry);
+                    let retry = Duration::from_secs(60);
+                    self.retry_at = Some(Instant::now() + retry);
                     ctx.request_repaint_after(retry);
                     return None;
                 }
             }
         }
-        if let Some(result) = self.job.as_mut().and_then(Job::poll) {
-            self.job = None;
-            let update = result.unwrap_or_default();
-            self.sample = update.sample;
-            self.history = update.history;
-            if let Some(failed) = update.history_write_failed {
-                self.history_write_failed = failed;
+        let history_changed = if let Some(result) = self.io.as_mut().and_then(Job::poll) {
+            self.io = None;
+            let changed = self.finish_history_io(result);
+            if let Some(retry) = self.retry_at {
+                ctx.request_repaint_after(retry.saturating_duration_since(Instant::now()));
             }
-            self.needs_refresh = true;
+            changed
+        } else {
+            false
+        };
+
+        let sample = monitor
+            .and_then(|m| m.startup_sample())
+            .map(|(at, volume)| Sample::from_volume(at, &volume));
+        let sample_changed = sample != self.sample;
+        let settings_changed = self.settings != Some(settings);
+        self.sample = sample;
+        if let Some(sample) = &self.sample {
+            if self.loaded && (sample_changed || history_changed) {
+                self.dirty |= record(&mut self.history, sample);
+            }
+            let allowed = (settings.notify_growth || settings.notify_low_space)
+                && notifications.is_some_and(|n| n.allowed());
+            if settings_changed
+                || allowed && (sample_changed || history_changed || !self.alerts_allowed)
+            {
+                self.alerts.observe(
+                    settings,
+                    sample,
+                    settings
+                        .notify_growth
+                        .then(|| occupied_day_change(&self.history, sample))
+                        .flatten(),
+                    notifications,
+                );
+            }
+            self.alerts_allowed = allowed;
         }
-        let live = monitor.and_then(|m| m.startup_sample());
-        if let Some((at, volume)) = &live
-            && self.sample.as_ref().is_none_or(|old| {
-                old.time <= *at
-                    && (old.uuid != volume.uuid
-                        || old.available != volume.available
-                        || old.total != volume.total
-                        || old.free != volume.free)
-            })
+
+        if self.io.is_none()
+            && (!self.loaded || self.dirty)
+            && self.retry_at.is_none_or(|t| Instant::now() >= t)
         {
-            self.sample = Some(Sample::from_volume(*at, volume));
-            self.needs_refresh = true;
-        }
-        let clock = Instant::now();
-        if let Some(next) = self.next_sample
-            && clock < next
-        {
-            ctx.request_repaint_after(next - clock);
-        }
-        if self.job.is_none() && self.next_sample.is_none_or(|next| clock >= next) {
-            self.next_sample = Some(clock + SAMPLE_INTERVAL);
-            ctx.request_repaint_after(SAMPLE_INTERVAL);
-            let shared = live
-                .filter(|(at, _)| now().abs_diff(*at) <= SAMPLE_INTERVAL.as_secs())
-                .map(|(at, volume)| Sample::from_volume(at, &volume));
-            let previous = std::mem::take(&mut self.history);
-            let lease = self.lease.clone().expect("attached monitor holds a lease");
-            self.job = Some(Job::spawn(
-                ctx,
-                "Updating menu bar capacity",
-                move |cancel, _| {
-                    let _lease = lease;
-                    let samples = if previous.is_empty() {
-                        history::read_bounded(HISTORY_FILE, 64 * 1024)
-                    } else {
-                        previous
-                    };
-                    Ok(update_capacity(
-                        shared.or_else(Sample::current),
-                        samples,
-                        |samples| {
-                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                                return Ok(());
-                            }
-                            history::write(HISTORY_FILE, &samples)
-                        },
-                    ))
-                },
-            ));
+            self.retry_at = None;
+            let lease = self.lease.clone().expect("attached monitor owns history");
+            let save = self.loaded.then(|| self.history.clone());
+            self.dirty = false;
+            self.io = Some(Job::spawn(ctx, "Menu bar history", move |_, _| {
+                let _lease = lease;
+                match save {
+                    Some(rows) => history::write(HISTORY_FILE, &rows).map(|_| None),
+                    None => history::try_read_bounded(HISTORY_FILE, HISTORY_MAX_BYTES).map(Some),
+                }
+                .map_err(|error| error.to_string())
+            }));
         }
         let native = self.native.as_mut().expect("menu established");
-        let threshold = settings.warning_gib.clamp(1, 4096);
-        if self.needs_refresh || self.threshold != threshold {
-            self.threshold = threshold;
-            self.needs_refresh = false;
-            let mut rows = Vec::new();
-            let title = if let Some(sample) = &self.sample {
-                let low = settings.low_space(sample.available);
-                rows.push(format!(
-                    "Startup disk · {} available · {} total",
-                    disk_gb(sample.available),
-                    disk_gb(sample.total)
-                ));
-                if let Some(free) = sample.free
-                    && sample.total > 0
-                {
-                    let occupied = sample.total.saturating_sub(free);
-                    rows.push(format!(
-                        "{} occupied · {:.1}% of capacity",
-                        disk_gb(occupied),
-                        100.0 * occupied as f64 / sample.total as f64
-                    ));
-                }
-                if let Some(free) = sample.free
-                    && free != sample.available
-                {
-                    rows.push(format!("{} physically free", disk_gb(free)));
-                }
-                if low {
-                    rows.push(format!("Low space · threshold {threshold} GiB"));
-                }
-                if let Some(delta) = day_change(&self.history, sample) {
-                    rows.push(format!(
-                        "Available change over ~24 h · {}{}",
-                        if delta < 0 { "−" } else { "+" },
-                        size(delta.unsigned_abs() as u64)
-                    ));
-                } else {
-                    rows.push("~24 h change · insufficient samples".into());
-                }
-                rows.push(format!("Capacity sampled {}", timestamp(sample.time)));
-                format!(
-                    "{} {}",
-                    if low { "⚠ GDU" } else { "GDU" },
-                    disk_gb(sample.available)
-                )
-            } else {
-                rows.push("Volume capacity unavailable".into());
-                "GDU —".into()
-            };
-            if self.history_write_failed {
-                rows.push("Capacity history could not be saved this session".into());
-            }
-            if let Some(summary) = &self.summary {
-                rows.push(format!(
-                    "GDU scan {}{}",
-                    timestamp(summary.measured_at),
-                    if summary.complete { "" } else { " · partial" }
-                ));
-                for module in Module::ALL {
-                    let bytes = summary.allocated[module as usize];
-                    if bytes > 0 {
-                        rows.push(format!("{} · {}", module.label(), size(bytes)));
-                    }
-                }
-                if let Some(since) = summary.growth_from {
-                    rows.push(format!(
-                        "Largest verified growth since {}",
-                        timestamp(since)
-                    ));
-                    rows.extend(
-                        summary
-                            .growing
-                            .iter()
-                            .map(|(name, bytes)| format!("{name} · +{}", size(*bytes))),
-                    );
-                } else {
-                    rows.push("Growth needs a comparable saved GDU scan".into());
-                }
-            } else {
-                rows.push("Workspace breakdown needs a current GDU scan".into());
-            }
-            if let Some((bytes, when)) = self.rescue {
-                rows.push(format!(
-                    "Rescue plan · up to {} · {}",
-                    size(bytes),
-                    timestamp(when)
-                ));
-            }
-            native.update(mtm, &title, &rows, self.unread);
+        let view_changed = native.needs_update();
+        if view_changed
+            && self
+                .sample
+                .as_ref()
+                .is_none_or(|s| open_gdu::model::now().abs_diff(s.time) >= 30)
+            && let Some(monitor) = monitor
+        {
+            monitor.refresh();
         }
-        native.target.ivars().action.take()
+        if self.needs_refresh || view_changed || sample_changed || settings_changed {
+            self.settings = Some(settings);
+            self.needs_refresh = false;
+            native.update(
+                settings,
+                self.sample.as_ref(),
+                &self.history,
+                self.summary.as_ref(),
+                self.rescue,
+                self.unread,
+                self.history_write_failed,
+            );
+        }
+        native.take_action()
+    }
+
+    fn finish_history_io(&mut self, result: Result<Option<Vec<Sample>>, String>) -> bool {
+        self.history_write_failed = result.is_err();
+        self.needs_refresh = true;
+        match result {
+            Ok(Some(samples)) => {
+                self.history = samples;
+                self.loaded = true;
+                true
+            }
+            Ok(None) => false,
+            Err(_) => {
+                self.dirty = self.loaded;
+                self.retry_at = Some(Instant::now() + Duration::from_secs(60));
+                false
+            }
+        }
     }
 
     pub fn reveal(&mut self, ctx: &Context) {
@@ -543,18 +277,6 @@ impl Monitor {
         self.hidden = true;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
-}
-
-pub(crate) fn timestamp(seconds: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(seconds)
-        .ok()
-        .and_then(|time| {
-            time.format(time::macros::format_description!(
-                "[year]-[month]-[day] [hour]:[minute] UTC"
-            ))
-            .ok()
-        })
-        .unwrap_or_else(|| "at an unknown time".into())
 }
 
 #[link(name = "ServiceManagement", kind = "framework")]
@@ -601,46 +323,28 @@ pub fn set_login(enabled: bool) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+mod persistence_tests {
     use super::*;
 
-    fn sample(time: i64, available: u64) -> Sample {
-        Sample {
-            time,
-            available,
-            free: Some(available),
-            total: 100,
+    #[test]
+    fn unreadable_history_is_never_replaced_and_failed_saves_keep_observations() {
+        let mut monitor = Monitor::default();
+        assert!(!monitor.finish_history_io(Err("unreadable".into())));
+        assert!(!monitor.loaded && !monitor.dirty && monitor.history_write_failed);
+        let sample = Sample {
+            time: 123,
             uuid: [1; 16],
-        }
-    }
-
-    #[test]
-    fn history_write_failure_keeps_live_capacity_and_in_memory_history() {
-        let noon = DAY * 3;
-        let update = update_capacity(Some(sample(noon, 22)), vec![sample(noon - DAY, 42)], |_| {
-            anyhow::bail!("synthetic persistence failure")
-        });
-        let current = update.sample.unwrap();
-        assert_eq!(current.available, 22);
-        assert_eq!(update.history_write_failed, Some(true));
-        assert_eq!(day_change(&update.history, &current), Some(-20));
-    }
-
-    #[test]
-    fn history_is_bounded_and_cannot_compare_other_volumes() {
-        let noon = DAY * 3;
-        let mut samples = vec![sample(noon - 3 * DAY, 10), sample(noon - DAY, 42)];
-        assert!(record(&mut samples, &sample(noon, 22)));
-        assert!(!record(&mut samples, &sample(noon + 60, 21)));
-        assert_eq!(samples.len(), 2);
-        assert_eq!(day_change(&samples, &sample(noon, 22)), Some(-20));
-        let other = Sample {
-            uuid: [2; 16],
-            ..sample(noon, 88)
+            total: 100,
+            available: 20,
+            free: Some(25),
         };
-        assert_eq!(day_change(&samples, &other), None);
-        assert!(record(&mut samples, &other));
-        assert_eq!(samples.len(), 1);
-        assert_eq!(day_change(&samples, &sample(noon + DAY / 2, 22)), None);
+        assert!(monitor.finish_history_io(Ok(Some(vec![sample.clone()]))));
+        monitor.sample = Some(sample.clone());
+        assert!(!monitor.finish_history_io(Err("disk full".into())));
+        assert!(monitor.dirty && monitor.history_write_failed && monitor.retry_at.is_some());
+        assert_eq!(monitor.history, std::slice::from_ref(&sample));
+        assert_eq!(monitor.sample, Some(sample));
+        assert!(!monitor.finish_history_io(Ok(None)));
+        assert!(!monitor.history_write_failed);
     }
 }

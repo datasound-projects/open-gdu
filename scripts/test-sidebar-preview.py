@@ -51,6 +51,25 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
             # The later copy is the default keeper. The older copy is inside the selected resource.
             modified = 1700000000 + (3600 if folder.name == "Copies" else 0)
             os.utime(copy, (modified, modified))
+        # A local finding lets the filter test run without collecting host telemetry.
+        profile = scratch / "profile"
+        profile.mkdir(mode=0o700, exist_ok=True)
+        now = int(time.time())
+        finding = {
+            "id": 1, "first": now, "last": now, "count": 1, "revision": 1,
+            "unread": False, "disposition": "Expected", "reviewed": 0,
+            "timeline": [[now, "FirstSeen"]],
+            "observation": {
+                "key": [1] * 16, "version": [2] * 16, "time": now,
+                "rule": "SecuritySettingOff", "title": "Fixture storage setting",
+                "severity": "review", "confidence": "High",
+                "links": dict.fromkeys(("process", "listener", "external_peer", "startup",
+                                        "inspected_file", "limited_network"), False),
+            },
+        }
+        inbox = profile / "security-inbox.json"
+        inbox.write_text(json.dumps({"events": [finding], "next_id": 1}))
+        inbox.chmod(0o600)
     for folder in ("tmp", "config"):
         (scratch / folder).mkdir()
     preview = sidebar.Preview(scratch)
@@ -83,9 +102,10 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
             else:
                 raise AssertionError(f"Expected HTTP {code}")
 
-        def until(label, width=None, reference=False, prefix=False, absent=None):
+        def until(label, width=None, reference=False, prefix=False, absent=None, enabled=False):
             nonlocal sequence, frame
             deadline = time.monotonic() + 20
+            preview.send({"type": "watch", "fresh": True})
             while time.monotonic() < deadline:
                 with request("/frame?after=" + str(sequence)) as response:
                     if response.status == 200:
@@ -96,7 +116,11 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                         png = data[4+length:]
                         assert png.startswith(b"\x89PNG\r\n\x1a\n")
                         names = [w["name"] for w in frame["widgets"]]
-                        visible = any(name.startswith(label) for name in names) if prefix else label in names
+                        visible = any(
+                            (widget["name"].startswith(label) if prefix else widget["name"] == label)
+                            and (not enabled or not widget["disabled"])
+                            for widget in frame["widgets"]
+                        )
                         if (visible and absent not in names and (width is None or frame["size"][0] == width)
                                 and (not reference or frame.get("native_reference"))):
                             return png
@@ -106,12 +130,23 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
             with request("/input", {"size": frame["size"], "events": items}) as response:
                 assert response.status == 204
 
-        def click(label):
+        def click(label, following=()):
             row = next(w for w in frame["widgets"] if w["name"] == label)
-            assert not row["disabled"]
-            x, y, w, h = row["rect"]
-            p = {"x": x + w/2, "y": y + h/2, "mods": 0}
-            events([{"kind": "move", **p}, *[{"kind": "button", "button": 0, "down": down, **p} for down in (True, False)]])
+            # Move first. A popup may finish positioning itself beneath the pointer.
+            for _ in range(8):
+                x, y, width, height = row["rect"]
+                point = {"x": x + width / 2, "y": y + height / 2, "mods": 0}
+                events([{"kind": "move", **point}])
+                until(label)
+                settled = next(w for w in frame["widgets"] if w["name"] == label)
+                if settled["id"] == row["id"] and settled["rect"] == row["rect"]:
+                    break
+                row = settled
+            else:
+                raise AssertionError(f"Native control did not settle: {label!r}")
+            assert not settled["disabled"]
+            buttons = [{"kind": "button", "button": 0, "down": down, **point} for down in (True, False)]
+            events(buttons + list(following))
 
         try:
             preview.launch(["--capture-frame", str(native_image), "--capture-manual"])
@@ -182,6 +217,17 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 click("Select all")
                 capture("basket", until("2 of 2 selected ·", prefix=True))
                 assert any(w["name"] == "1 covered by another selection" for w in frame["widgets"])
+                for action in ("Move to Trash", "Delete permanently"):
+                    click(action + "…")
+                    until(action)
+                    assert any(w["name"] == "1 nested selection included with its parent."
+                               for w in frame["widgets"]), [w["name"] for w in frame["widgets"]]
+                    if action == "Delete permanently":
+                        assert next(w for w in frame["widgets"] if w["name"] == action)["disabled"]
+                        click("DELETE", [{"kind": "text", "text": "DELETE"}])
+                        until(action, enabled=True)
+                    click("Cancel")
+                    until("Remove from basket", absent=action)
                 click("Remove from basket")
                 until("Your review basket is empty")
                 assert all((folder / "test-export.txt").is_file() for folder in (home / ".codex" / "sessions", home / "Copies"))
@@ -243,6 +289,15 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 until("Size over time")
                 click("Size over time")
                 until("Timeline")
+                click("Chart options")
+                until("Both axes")
+                click("Both axes")
+                until("Time axis")
+                click("Time axis")
+                until("Chart options", absent="Size axis")
+                if any(w["name"] == "Fit all data" for w in frame["widgets"]):
+                    escape()
+                until("Timeline", absent="Fit all data")
                 click("Timeline")
                 until("Age distribution")
                 click("Age distribution")
@@ -251,6 +306,14 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 until("Space target")
                 click("Space target")
                 until("Generate plan")
+                click("Plan options")
+                until("Target Rescue")
+                click("Target Rescue")
+                until("Developer Rescue")
+                click("Developer Rescue")
+                until("Developer Rescue", absent="Emergency Rescue")
+                click("Plan options")
+                until("Generate plan", absent="Presets")
                 click("Generate plan")
                 capture("target-plan", until("Recovery plan"))
                 click("Past actions")
@@ -271,6 +334,13 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                     click(tab)
                     capture("security-" + tab.split()[0].lower(), until(marker))
                     current = tab
+                until("Fixture storage setting", prefix=True)
+                click("Filter and sort")
+                until("All severities")
+                click("All severities")
+                until("Warning")
+                click("Warning")
+                until("No events match these filters.")
                 click("AI Assistant · Disconnected")
                 capture("assistant", until("Connect AI"))
                 click("AI Assistant · Disconnected")

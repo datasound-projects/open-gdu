@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.12.1
+
+- Overview links directly to recent storage growth, developer projects, AI resources and findings requiring attention in the Security Inbox.
+- Developer and AI shortcuts open the corresponding inventory filters. Back and Forward retain the workspace section.
+
+## 0.12.0
+
+- The macOS menu bar opens an interactive storage monitor. Choose available space, utilization, total capacity, a compact bar or an icon in Preferences.
+- View measured startup-disk capacity over 24 hours, 7 days or 30 days. A sustained decline can produce a time-to-full estimate. Optional notifications use thresholds for low available space and growth in occupied space.
+- The popover ranks Developer & AI categories from the last scan and opens the corresponding app pages. Live readings share the existing volume monitor.
+
+## 0.11.3
+
+- Source ZIPs now use UTC archive timestamps, so building the release ZIP from the same commit in different time zones produces the same checksum.
+
+## 0.11.2
+
+- Security settings and investigation history preserve independent edits across windows.
+- Scan history accounts for categories sharing a label, identifies unreadable snapshots, and supports clearing multi-location scans.
+- Storage forecasts require recent, comparable measurements. The menu bar uses a consistent startup-volume identity.
+- History and AI use the same baseline when two scans share a timestamp. An inconsistent saved capacity reading can no longer produce a forecast.
+- Cleanup records verified removals separately from interrupted operations. Reviewing local recovery can resolve a journal entry while preserving its outcome.
+- Source releases require successful installation and native regression checks on Apple Silicon and Intel.
+
+## 0.11.1
+
+- Separate windows now merge cleanup basket edits. If the saved basket cannot be read, Cleanup preserves it and offers Retry. Nested selections contribute their size once and keep unknown sizes visible.
+- Cleanup presets use one age cutoff per search. Large scans spend less time checking files for eligibility.
+- Chart, Space target and Security Inbox menus keep their options reachable. The development preview processes text typed immediately after a click in order.
+- The menu bar retries failed capacity-history writes. The scanner rejects trailing data on a request, and the assistant validates object arguments against its tool schemas.
+
 ## 0.11.0
 
 - Overview shows live disk measurements, growth since a comparable scan, rule matches and largest files or folders within the selected location.

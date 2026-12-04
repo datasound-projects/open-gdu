@@ -41,7 +41,7 @@ The duplicate worker groups GDU entries by logical size and checks live file ide
 
 `workspace/catalog.rs` builds the workspace catalog from the current GDU index on a worker. Each regular file contributes to one module and at most one project. The view pages filtered results and the assistant shares approved aggregate evidence. Ollama and Docker queries run on request and keep runtime figures separate from measured allocation.
 
-`menu_bar.rs` owns the AppKit status item and a local lease so one app instance samples the startup data volume for each profile. It keeps bounded capacity history, displays the latest GDU workspace summary, and preserves live capacity if a history write fails. Login registration uses macOS Login Items. [Workspace and monitor guide](STORAGE-INTELLIGENCE.md)
+`menu_bar.rs` owns the AppKit status item and transient popover. A local lease lets one instance per profile subscribe to startup-disk readings from the existing live capacity worker. It keeps bounded capacity history, displays the latest GDU workspace summary, and preserves live capacity if a history write fails. Login registration uses macOS Login Items. [Workspace and monitor guide](STORAGE-INTELLIGENCE.md)
 
 ## AI tool boundary
 
@@ -53,10 +53,24 @@ On macOS, the optional assistant has a network worker for OAuth and streamed Res
 
 Before staging a file its current size and modification time must match the GDU record. The review binds its identity, length, modification time, link count, resolved path and parent. macOS checks folder descendants and counts before handoff. A removed, relocated or replaced file fails preflight.
 
-A durable journal records intent before removal and an outcome for each path. Interrupted entries remain visible. In release builds, operations/local.rs revalidates identities and stages eligible entries on writable local APFS. It verifies the native Trash destination or performs the explicitly approved permanent operation. Permanent deletion requires typed confirmation. Users can also select the reviewed paths in Finder.
+A durable journal records intent before removal and an outcome for each path. Interrupted entries remain visible. In release builds, operations/local.rs revalidates identities and stages eligible entries on writable local APFS or Mac OS Extended (HFS+) volumes. It verifies the native Trash destination or performs the explicitly approved permanent operation. Permanent deletion requires typed confirmation. Users can also select the reviewed paths in Finder.
 
 Duplicate and free-space findings retain their evidence when merged with other entries in the basket. At review time, the current scan, keeper and byte checks are required again. Rescue also requires a current eligible plan and separate allocation.
 
 Application removal uses a separate, Trash-only review of one verified standalone bundle. The same path, subtree, duplicate and journal checks apply. The application-specific checks are repeated before handoff. Associated preferences, containers, user data and services are outside the operation.
 
 Finder selection is pathname-based. Selection and filesystem changes after handoff remain possible, so the review asks the user to confirm the paths in Finder. The app verifies absence from the original paths and rescans as needed. Observed allocation change is a before/after scan difference and can include unrelated filesystem changes.
+
+## State ownership and refresh
+
+| Data | Owner | When views update |
+| --- | --- | --- |
+| Live capacity | Native volume measurements, keyed by volume identity | Overview and Space target request the displayed volume. The menu bar consumes available startup-volume samples. Scan history keeps the capacity recorded at scan time. |
+| Files, size over time and storage maps | The accepted GDU scan and its immutable index | A successful scan replaces the index and invalidates derived rows, charts and selections. Navigating among views reuses the index. |
+| Selections | Window-local selection of IDs in the active index | Changes carry a distinct revision even when two views edit copies independently. Basket actions use the checked paths in the review window. |
+| Cleanup basket and operation history | Locked profile records | Each window merges its pending basket edits by path. macOS filesystem notifications trigger reads of changed records. Verified removals invalidate affected previews, duplicate evidence and space plans while preserving the dated scan. |
+| Application inventory | Inventory records keyed by bundle location, with separate allocated-size evidence | Inventory refresh restores selection by path. A newer explicit bundle measurement supplies the size for both table and inspector. Failed measurements appear as unknown. |
+| Scan history and workspace trends | Persisted snapshots ordered by scan time and export identity | A changed snapshot list invalidates comparisons and trends. Choosing a different pair discards pending and displayed results for the previous pair. |
+| Preferences | Validated settings in the profile | Saves compare against the previously loaded settings under a lock. Other macOS windows reload changed preferences and invalidate affected cleanup reviews. |
+
+A recorded file size describes the scan that produced it. A confirmed removal can invalidate an action immediately even when the original file still appears in that scan. The removal backend checks the live path and its identity before acting.

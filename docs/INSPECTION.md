@@ -22,7 +22,7 @@ The initial pass classifies every GDU entry from names, extensions, location con
 
 ## Cleanup basket
 
-Presets preview matches. Choose the files to add. Each path contributes its allocation once even when several sources identify it. Review basket and Past actions can open before a scan. Acting on a saved path requires a current scan that includes it.
+Presets preview matches. Choose the files to add. Each path contributes its allocation once even when several sources identify it. Review basket and Past actions can open before a scan. A live or restored scan must cover a saved path before Open-GDU can act on it.
 
 Select individual entries or **Select all** in **Cleanup → Review basket**. Choose **Move to Trash…** or **Delete permanently…**. The basket reviews checked paths across folders and identifies any paths that must stay in place. A restored scan can be used after the original volume, selected items and current policy are verified. Permanent deletion has a red confirmation dialog and requires typing **DELETE**. **Remove from basket** keeps the files on disk. The basket accepts third-party app bundles and verified installer copies. Recommendations that identify duplicates also verify the retained copy.
 

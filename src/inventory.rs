@@ -93,15 +93,46 @@ pub fn sort_rows(
 
 #[derive(Default)]
 pub struct BundleMeasurements {
+    roots: Vec<PathBuf>,
     pub sizes: HashMap<PathBuf, u64>,
     pub unavailable: Vec<PathBuf>,
 }
 
 impl BundleMeasurements {
+    pub fn resolved_size(
+        &self,
+        path: &Path,
+        fallback: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        if let Some(size) = self.sizes.get(path) {
+            return Some(*size);
+        }
+        if self.roots.iter().any(|root| {
+            crate::platform::volume_alias(path).starts_with(crate::platform::volume_alias(root))
+        }) {
+            return None;
+        }
+        fallback()
+    }
+
     pub fn size(&self, path: &Path, index: Option<&Index>) -> Option<u64> {
-        index
-            .and_then(|index| indexed_bundle_size(index, path))
-            .or_else(|| self.sizes.get(path).copied())
+        self.resolved_size(path, || {
+            index.and_then(|index| indexed_bundle_size(index, path))
+        })
+    }
+
+    pub fn merge(&mut self, measured: Self) {
+        let covered = |path: &Path| {
+            measured.roots.iter().any(|root| {
+                crate::platform::volume_alias(path).starts_with(crate::platform::volume_alias(root))
+            })
+        };
+        self.sizes.retain(|path, _| !covered(path));
+        self.unavailable.retain(|path| !covered(path));
+        self.roots.retain(|root| !covered(root));
+        self.roots.extend(measured.roots);
+        self.sizes.extend(measured.sizes);
+        self.unavailable.extend(measured.unavailable);
     }
 }
 
@@ -112,7 +143,10 @@ pub fn bundle_sizes(
     cancel: &AtomicBool,
     progress: impl Fn(String),
 ) -> Result<BundleMeasurements> {
-    let mut measurements = BundleMeasurements::default();
+    let mut measurements = BundleMeasurements {
+        roots: roots.clone(),
+        ..Default::default()
+    };
     for root in roots {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
         let scan = match crate::gdu::scan(vec![root.clone()], settings.clone(), cancel, &progress) {
@@ -558,4 +592,31 @@ pub fn applications(cancel: &AtomicBool) -> Result<Vec<Application>> {
     }
     applications.sort_by_cached_key(|a| a.name.to_lowercase());
     Ok(applications)
+}
+
+#[cfg(test)]
+mod measurement_state_tests {
+    use super::*;
+    #[test]
+    fn remeasurement_supersedes_stale_sizes_only_inside_its_scope() {
+        let root = PathBuf::from("/Applications");
+        let path = root.join("Example.app");
+        let mut state = BundleMeasurements::default();
+        state.merge(BundleMeasurements {
+            roots: vec![root.clone()],
+            sizes: [(path.clone(), 42)].into(),
+            ..Default::default()
+        });
+        assert_eq!(state.resolved_size(&path, || Some(10)), Some(42));
+        state.merge(BundleMeasurements {
+            roots: vec![root.clone()],
+            unavailable: vec![root],
+            ..Default::default()
+        });
+        assert_eq!(state.resolved_size(&path, || Some(10)), None);
+        assert_eq!(
+            state.resolved_size(Path::new("/elsewhere/A.app"), || Some(10)),
+            Some(10)
+        );
+    }
 }

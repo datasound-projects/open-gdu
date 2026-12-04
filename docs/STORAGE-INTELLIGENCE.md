@@ -71,6 +71,10 @@ Use **Compare saved scan** after saving a complete scan and rescanning the same 
 
 ## macOS menu bar monitor
 
-Enable it in Preferences. The menu reuses a recent live startup-volume measurement from Overview. If Overview is watching another volume or its measurement is stale, the menu takes its own scheduled reading. It stores capacity-only observations every 15 minutes. The local history is bounded to 48 hours. The 24-hour figure appears only when a comparable sample is within 30 minutes of the target time. The menu shows the observation time, the free-space threshold, and the separate GDU timestamp for workspace totals and verified directory growth. The monitor performs no periodic GDU scans.
+Enable the monitor in Preferences and choose a menu bar indicator. Click it for the writable startup volume’s available, physically occupied and total capacity in decimal GB. The monitor shares Overview’s filesystem notifications and capacity worker. It continues tracking the startup disk when Overview shows an external volume.
+
+Choose **24 hours**, **7 days** or **30 days** for available-space history. Open-GDU keeps local measurements about 15 minutes apart for two days, then keeps one observation per six-hour interval for up to 30 days. Gaps reflect times without observations. Growth alerts compare physical occupation with a reading near 24 hours earlier. The exhaustion estimate requires a sustained decrease in ordinary available capacity on the same volume. Workspace rankings use allocated bytes from the timestamped GDU scan.
+
+Enable low-space or unusual-growth alerts independently in Preferences and set each threshold in GiB. Clicking a storage alert opens Overview.
 
 Optional background mode hides the main window when it closes. The menu can show the window again or quit the app. Login registration uses macOS Login Items through the installed bundle. [Apple background process guidance](https://developer.apple.com/documentation/appkit/managing-ongoing-background-processes-in-your-mac) · [Apple SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice)

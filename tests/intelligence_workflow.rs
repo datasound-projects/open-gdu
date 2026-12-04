@@ -385,22 +385,35 @@ fn native_events_invalidate_the_watched_scope() {
     let root = tempfile::tempdir().unwrap();
     let root = platform::canonical(root.path()).unwrap();
     fs::create_dir_all(root.join("nested")).unwrap();
-    let watch = growth::watch::Watch::start(std::slice::from_ref(&root), &[]).unwrap();
+    let (wake, events) = std::sync::mpsc::sync_channel(1);
+    let watch = growth::watch::Watch::notifying(
+        std::slice::from_ref(&root),
+        &[],
+        Some(Box::new(move || {
+            let _ = wake.try_send(());
+        })),
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
     put(&root, "nested/observed.txt", b"event");
-    let deadline = Instant::now() + Duration::from_secs(9);
-    while watch.generation() == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    events.recv_timeout(Duration::from_secs(9)).unwrap();
     assert!(watch.generation() > 0);
     println!(
         "Native FSEvents delivered the nested change in {} ms",
-        9_000u128.saturating_sub(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-        )
+        start.elapsed().as_millis()
     );
+    drop(watch);
+    // FSEvents releases the callback context after draining its dispatch queue.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while events
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+    {}
+    assert!(matches!(
+        events.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
 }
 
 #[test]

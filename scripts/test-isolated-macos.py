@@ -2,12 +2,17 @@
 """Run compiled test binaries with a disposable home and a write-restricted sandbox."""
 
 import argparse
+from contextlib import contextmanager
+import errno
 import json
 import os
+import plistlib
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import time
+import uuid
 
 
 def docker_fixture(sandbox, policy, executable, env):
@@ -49,6 +54,199 @@ def docker_fixture(sandbox, policy, executable, env):
                 if test_process.poll() is None:
                     test_process.kill()
                 raise
+
+
+def disk_plist(*args):
+    return plistlib.loads(subprocess.check_output(args, timeout=15))
+
+
+def attached_devices(image, disk):
+    matches = [entry for entry in disk_plist('hdiutil', 'info', '-plist')['images']
+               if entry.get('image-path') and Path(entry['image-path']).resolve() == image]
+    if not matches:
+        if Path(disk).exists():
+            raise RuntimeError(f'Cannot verify the attachment for {image.name}; {disk} still exists.')
+        return {}
+    attachment, = matches
+    devices = {part['dev-entry']: part for part in attachment['system-entities'] if 'dev-entry' in part}
+    if devices.get(disk, {}).get('content-hint') != 'GUID_partition_scheme':
+        raise RuntimeError(f'Unexpected backing device for {image.name}.')
+    return devices
+
+
+def release_busy_image(image, original, disk, container, force):
+    # Only the disposable image can qualify. Inventory both its physical partitions and APFS volumes:
+    # a filesystem can be mounted elsewhere even after our expected mountpoints disappear.
+    if not container or not os.path.samestat(original, image.stat()):
+        raise RuntimeError(f'Cannot verify the original fixture {image.name}.')
+    devices = attached_devices(image, disk)
+    if not devices:
+        return
+    physical = disk_plist('diskutil', 'list', '-plist', disk)
+    pool, = disk_plist('diskutil', 'apfs', 'list', '-plist', container)['Containers']
+    store, = pool['PhysicalStores']
+    if (physical['WholeDisks'] != [Path(disk).name] or pool['ContainerReference'] != Path(container).name
+            or store['DeviceIdentifier'] not in physical['AllDisks'] or not pool['Volumes']):
+        raise RuntimeError(f'Cannot verify every fixture device for {image.name}.')
+    expected = {*physical['AllDisks'], pool['ContainerReference'], *(part['DeviceIdentifier'] for part in pool['Volumes'])}
+    if set(devices) != {'/dev/' + identifier for identifier in expected}:
+        raise RuntimeError(f'Conflicting disk inventory for {image.name}.')
+    # diskutil may omit MountPoint on an unmounted partition. Check the kernel mount table as well,
+    # including a mounted snapshot whose source is a descendant of the synthesized device.
+    rows = subprocess.check_output(['/sbin/mount'], timeout=15).splitlines()
+    if not any(b' on / (' in row for row in rows):
+        raise RuntimeError('Could not verify the macOS mount table.')
+    for row in rows:
+        source = os.fsdecode(row.partition(b' on ')[0]).rsplit('@', 1)[-1].replace('/dev/rdisk', '/dev/disk', 1)
+        if any(source == parent or source.startswith(parent + 's') for parent in (disk, container)):
+            raise RuntimeError(f'Refusing to release a mounted fixture device: {source}.')
+    # Querying an unmounted EFI partition can block Disk Arbitration during eject.
+    # The kernel table covers every partition above. Verify the backing device itself.
+    backing = disk_plist('diskutil', 'info', '-plist', disk)
+    if backing.get('DeviceIdentifier') != Path(disk).name or backing.get('VirtualOrPhysical') != 'Virtual':
+        raise RuntimeError(f'Refusing to release an unverified backing device: {disk}.')
+    current = attached_devices(image, disk)
+    if current != devices or any(part.get('mount-point') for part in current.values()):
+        raise RuntimeError(f'Fixture mount state changed for {image.name}.')
+    args = ['hdiutil', 'detach', disk]
+    if force:
+        print(f'Releasing verified unmounted fixture {image.name} from {disk}.', flush=True)
+        args.append('-force')
+    return subprocess.run(args, timeout=30)
+
+
+def detach_fixture_image(image, disk, container, volume, label, original):
+    image = image.resolve(strict=True)
+    if (image.name != label + '.sparseimage' or not label.startswith('GDU-Fixture-')
+            or not any(image.is_relative_to(base.resolve()) for base in (Path('/private/tmp'), Path(tempfile.gettempdir())))
+            or not os.path.samestat(original, image.stat()) or original.st_uid != os.getuid()):
+        raise RuntimeError(f'Refusing to detach an unverified fixture: {image}.')
+    devices = attached_devices(image, disk)
+    if not devices:
+        return
+    if container and container not in devices:
+        raise RuntimeError(f'Unexpected fixture container for {image.name}.')
+    for path in (volume.with_name(label + '-peer'), volume) if container else ():
+        if os.path.ismount(path):
+            info = disk_plist('diskutil', 'info', '-plist', str(path))
+            if (info['DeviceNode'] not in devices or info['MountPoint'] != str(path)
+                    or '/dev/' + info['APFSContainerReference'] != container
+                    or info.get('VolumeName') != (label if path == volume else path.name)):
+                raise RuntimeError(f'Refusing to unmount unexpected fixture volume at {path}.')
+            subprocess.run(['diskutil', 'unmount', info['DeviceIdentifier']], check=True, timeout=30)
+    result = subprocess.run(['hdiutil', 'detach', disk], timeout=30)
+    # Give Disk Arbitration time to settle on slower runners. Revalidate every device on every retry.
+    settle_delays = (1, 4, 15, 30, 70)
+    for attempt, delay in enumerate(settle_delays, 1):
+        if result.returncode != errno.EBUSY:
+            break
+        time.sleep(delay)
+        result = release_busy_image(image, original, disk, container, force=attempt == len(settle_delays))
+        if result is None:  # The expected attachment and device have already disappeared.
+            return
+    result.check_returncode()
+    if attached_devices(image, disk):
+        raise RuntimeError(f'The disposable image {image.name} remained attached after detach.')
+
+
+@contextmanager
+def fixture_volume(root, size, mountpoint=None):
+    label = 'GDU-Fixture-' + uuid.uuid4().hex[:12]
+    image = root / (label + '.sparseimage')
+    volume = mountpoint or Path('/Volumes') / label
+    opts = ['-mountpoint', str(mountpoint)] if mountpoint else []
+    subprocess.run(['hdiutil', 'create', '-quiet', '-size', size, '-type', 'SPARSE',
+                    '-layout', 'GPTSPUD', '-fs', 'APFS', '-volname', label, str(image)], check=True)
+    original = image.stat()
+    attached = plistlib.loads(subprocess.check_output(
+        ['hdiutil', 'attach', '-plist', '-nobrowse', *opts, str(image)], timeout=60))['system-entities']
+    disk = next(entry['dev-entry'] for entry in attached if entry.get('content-hint') == 'GUID_partition_scheme')
+    container = None
+    try:
+        device = next(entry['dev-entry'] for entry in attached if entry.get('mount-point') == str(volume))
+        info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', device]))
+        candidate = '/dev/' + info['APFSContainerReference']
+        if (candidate not in {entry['dev-entry'] for entry in attached}
+                or volume.stat().st_dev == root.stat().st_dev):
+            raise RuntimeError('The disposable volume did not mount separately.')
+        container = candidate
+        (volume / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
+        yield volume, device, container
+    finally:
+        detach_fixture_image(image, disk, container, volume, label, original)
+
+
+def shared_pool_check(executable, name, env, root, volume, device, container):
+    # diskutil uses /Volumes for non-administrator mounts. The labels are unique to this disk image.
+    peer = volume.with_name(volume.name + '-peer')
+    if peer.exists():
+        raise RuntimeError('Fixture mountpoint already in use.')
+    subprocess.run(['diskutil', 'apfs', 'addVolume', container, 'APFS', peer.name,
+                    '-reserve', '160m', '-quota', '300m'], check=True, timeout=60)
+    for path in (volume, peer):
+        info = plistlib.loads(subprocess.check_output(['diskutil', 'info', '-plist', str(path)]))
+        if (info.get('MountPoint') != str(path)
+                or '/dev/' + info['APFSContainerReference'] != container):
+            raise RuntimeError('Unexpected fixture mount identity.')
+    (peer / '.open-gdu-test-volume').write_text('disposable APFS fixture\n')
+    # Extend the test process's existing isolation only to the two verified fixture volumes.
+    executable = list(executable)
+    executable[2] += f'(allow file-write* (subpath "{volume}") (subpath "{peer}"))'
+    env = env | {'OPEN_GDU_TEST_POOL': str(volume), 'OPEN_GDU_TEST_PEER': str(peer),
+                 'OPEN_GDU_TEST_MOUNT_CONTROL': str(root)}
+    with subprocess.Popen([*executable, '--ignored', '--exact', name, '--nocapture'], env=env) as proc:
+        try:
+            for marker, action in [('ready-to-detach', ['unmount', device]),
+                                   ('ready-to-reattach', ['mount', device])]:
+                # Preparing the event burst can take longer on a contended CI runner.
+                deadline = time.monotonic() + (180 if marker == 'ready-to-detach' else 40)
+                while not (root / marker).is_file():
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError(f'Mount test stopped before {marker}.')
+                    time.sleep(.05)
+                subprocess.run(['diskutil', *action], check=True, timeout=30)
+            if proc.wait(timeout=30):
+                raise RuntimeError('Shared APFS pool test failed.')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def native_volume_checks(command, rust, env, root):
+    pool_test = 'app::live_capacity_tests::shared_pool_activity_and_actual_remount'
+    required = {
+        pool_test,
+        'app::live_capacity_tests::live_capacity_follows_the_volume_through_removal_and_wake',
+        'operations::local::tests::checked_basket_can_remove_a_large_scanned_folder',
+        'growth::tests::live_capacity_matches_native_blocks_after_a_write',
+        'operations::local::tests::native_trash_moves_a_reviewed_disposable_folder',
+        'app::navigation_tests::mixed_basket_trashes_reviewed_paths_across_folders_and_keeps_retained_copy',
+    }
+    tests = {}
+    for path in rust:
+        if path.name.startswith('open_gdu-'):
+            executable = [*command, str(path.resolve(strict=True))]
+            listing = subprocess.check_output([*executable, '--list', '--ignored'], env=env, text=True)
+            for name in required:
+                if f'{name}: test' in listing.splitlines():
+                    tests[name] = executable
+    if required != tests.keys():
+        raise RuntimeError(f'Missing native regression tests: {sorted(required - tests.keys())}')
+
+    volume = root / 'native-trash-volume'
+    volume.mkdir()
+    with fixture_volume(root, '256m', volume):
+        # Match the per-user Trash directory on a mounted writable volume.
+        trash = volume / '.Trashes' / str(os.getuid())
+        trash.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pool_executable = tests.pop(pool_test)
+        for name, executable in sorted(tests.items()):
+            subprocess.run([*executable, '--ignored', '--exact', name, '--nocapture'],
+                           env=env | {'OPEN_GDU_TRASH_TEST_VOLUME': str(volume),
+                                      'OPEN_GDU_TEST_CAPACITY_ROOT': str(volume)}, check=True, timeout=180)
+    # Small APFS containers have only one volume slot. Sparse backing allocates the written blocks.
+    with fixture_volume(root, '6g') as (pool, device, container):
+        shared_pool_check(pool_executable, pool_test, env, root, pool, device, container)
 
 
 def run_tests(args):
@@ -133,6 +331,8 @@ def run_tests(args):
         if args.go:
             subprocess.run([*command, str(args.go.resolve(strict=True)), '-test.v'],
                            env=env, check=True, timeout=180)
+        if args.native_volume_checks:
+            native_volume_checks(command, rust, env, root)
 
 
 if __name__ == '__main__':
@@ -144,4 +344,6 @@ if __name__ == '__main__':
     parser.add_argument('--go', type=Path)
     parser.add_argument('--large-fixture', type=Path, help='disposable, synthetic GDU fixture')
     parser.add_argument('--storage-checks', action='store_true', help='run opt-in native storage checks')
+    parser.add_argument('--native-volume-checks', action='store_true',
+                        help='check live capacity and reviewed Trash operations on a disposable disk image')
     run_tests(parser.parse_args())

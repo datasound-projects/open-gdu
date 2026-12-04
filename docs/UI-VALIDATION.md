@@ -1,5 +1,7 @@
 # Open-GDU 0.11.0 interface validation
 
+For the repeatable page, workflow and platform checks, use the [verification checklist](VERIFICATION-CHECKLIST.md).
+
 This version keeps three primary destinations. Overview shows live capacity and the last scan. Explore identifies what owns the space. Cleanup collects decisions and records their outcomes. Security Inbox, Scan history and Preferences remain accessible from the sidebar. The assistant stays in the toolbar.
 
 The screenshots show the same disposable workspace at 1260 × 820 logical points. Volume capacity comes from the Mac at capture time. The scan contents are identical. [Before, 0.10.6](screenshots/interface-before.jpg) · [After, 0.11.0](screenshots/interface-after.jpg)

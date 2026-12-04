@@ -24,6 +24,29 @@ pub struct Volume {
     pub important: Option<u64>,
 }
 
+/// The writable startup APFS volume on supported versions of macOS.
+#[cfg(target_os = "macos")]
+pub const STARTUP_DATA_MOUNT: &str = "/System/Volumes/Data";
+
+/// Native ordinary-writer availability cannot exceed physically free blocks.
+pub fn valid_capacity(total: u64, available: u64, free: Option<u64>) -> bool {
+    let free = free.unwrap_or(total);
+    total > 0 && available <= free && free <= total
+}
+
+// Keep the scan and its other volumes when a stored measurement is inconsistent.
+pub(crate) fn read_capacities<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Vec<Option<Volume>>, D::Error> {
+    let mut volumes = Vec::<Option<Volume>>::deserialize(reader)?;
+    for v in &mut volumes {
+        *v = v
+            .take()
+            .filter(|v| valid_capacity(v.total, v.available, v.free));
+    }
+    Ok(volumes)
+}
+
 impl Volume {
     pub fn same_root(&self, other: &Self) -> bool {
         self.uuid == other.uuid && self.inode == other.inode && self.birth == other.birth
@@ -78,8 +101,7 @@ pub fn volume(path: &Path) -> Option<Volume> {
     let total = stat.f_blocks.checked_mul(u64::from(stat.f_bsize))?;
     let free = stat.f_bfree.checked_mul(u64::from(stat.f_bsize))?;
     let available = stat.f_bavail.checked_mul(u64::from(stat.f_bsize))?;
-    if stat.f_flags & libc::MNT_LOCAL as u32 == 0 || total == 0 || free > total || available > free
-    {
+    if stat.f_flags & libc::MNT_LOCAL as u32 == 0 || !valid_capacity(total, available, Some(free)) {
         return None;
     }
     let mount = stat.f_mntonname.map(|ch| ch as u8);
@@ -223,7 +245,23 @@ pub fn series<'a>(reference: &Snapshot, saved: &'a [Snapshot]) -> Vec<(usize, &'
     chosen
 }
 
+/// A live or explicitly selected observation owns its timestamp in the chart and forecast.
+pub fn trend_series<'a>(
+    reference: &'a Snapshot,
+    selected: Option<usize>,
+    saved: &'a [Snapshot],
+) -> Vec<(Option<usize>, &'a Snapshot)> {
+    let mut points = series(reference, saved)
+        .into_iter()
+        .filter(|(_, s)| s.time < reference.time)
+        .map(|(i, s)| (Some(i), s))
+        .collect::<Vec<_>>();
+    points.push((selected, reference));
+    points
+}
+
 /// Prefer verified observations, then the newest compatible earlier scan.
+/// For tied times use the first catalog entry, as the time series does.
 pub fn latest_baseline(reference: &Snapshot, saved: &[Snapshot]) -> Option<usize> {
     saved
         .iter()
@@ -232,10 +270,10 @@ pub fn latest_baseline(reference: &Snapshot, saved: &[Snapshot]) -> Option<usize
         .filter_map(|(i, sample)| {
             reference
                 .same_scope(sample)
-                .map(|verified| (verified, sample.time, i))
+                .map(|verified| (verified, sample.time, std::cmp::Reverse(i)))
         })
         .max()
-        .map(|(_, _, i)| i)
+        .map(|(_, _, i)| i.0)
 }
 
 pub fn analyse(points: &[&Snapshot], volume_index: usize, threshold: u64) -> Option<Trend> {
@@ -325,26 +363,52 @@ fn median_and_deviation(values: &[f64]) -> (f64, f64) {
 }
 
 fn forecast(points: &[&Snapshot], volume_index: usize, threshold: u64) -> Option<Forecast> {
+    // A long gap starts a new observation period. Never project a stale decline.
+    let start = points
+        .windows(2)
+        .rposition(|pair| days_between(pair[0].time, pair[1].time) > 45.0)
+        .map_or(0, |i| i + 1);
+    let points = &points[start..];
     let first = *points.first()?;
-    let last = *points.last()?;
     let original = first.capacity.get(volume_index)?.as_ref()?;
-    let metric = |s: &Snapshot| {
-        let volume = s.capacity.get(volume_index)?.as_ref()?;
-        original.same_root(volume).then_some(volume.available)
-    };
-    let remaining = metric(last)?.checked_sub(threshold)?;
-    let span = days_between(first.time, last.time);
-    if span < 7.0
-        || remaining == 0
-        || points.iter().any(|sample| metric(sample).is_none())
-        || points
-            .last_chunk::<2>()
-            .is_some_and(|[old, new]| days_between(old.time, new.time) > 45.0)
+    let readings = points
+        .iter()
+        .map(|s| {
+            let volume = s.capacity.get(volume_index)?.as_ref()?;
+            (original.same_root(volume)
+                && original.total == volume.total
+                && valid_capacity(volume.total, volume.available, volume.free))
+            .then_some((s.time, volume.available))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    forecast_available(&readings, threshold)
+}
+
+/// Estimate from chronological, comparable observations of available capacity.
+pub fn forecast_available(readings: &[(i64, u64)], threshold: u64) -> Option<Forecast> {
+    let first = *readings.first()?;
+    let available = readings.last()?.1;
+    let remaining = available.checked_sub(threshold)?;
+    if remaining == 0
+        || available >= first.1
+        || !readings.windows(2).all(|pair| pair[0].0 < pair[1].0)
     {
         return None;
     }
-    let declines = rates(points, metric, -1.0);
-    if declines.len() < 5 || declines.iter().filter(|&&r| r > 0.0).count() * 4 < declines.len() * 3
+    // Combine closely spaced observations until a rate can be measured.
+    let mut previous = first;
+    let mut declines = Vec::new();
+    for &sample in &readings[1..] {
+        let days = days_between(previous.0, sample.0);
+        if days >= 0.25 {
+            declines.push((i128::from(previous.1) - i128::from(sample.1)) as f64 / days);
+            previous = sample;
+        }
+    }
+    let span = days_between(first.0, previous.0);
+    if span < 7.0
+        || declines.len() < 5
+        || declines.iter().filter(|&&r| r > 0.0).count() * 4 < declines.len() * 3
     {
         return None;
     }
@@ -389,6 +453,47 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "runs on the isolated runner's disposable APFS image"]
+    fn live_capacity_matches_native_blocks_after_a_write() {
+        use std::{fs::File, io::Read, process::Command};
+
+        let mount = PathBuf::from(std::env::var_os("OPEN_GDU_TRASH_TEST_VOLUME").unwrap());
+        assert_eq!(
+            std::fs::read(mount.join(".open-gdu-test-volume")).unwrap(),
+            b"disposable APFS fixture\n"
+        );
+        let sample = || {
+            let reading = live_volume(&mount, false).unwrap();
+            let native = Command::new("/usr/bin/python3")
+                .args(["-c", "import os,sys; v=os.statvfs(sys.argv[1]); print(*(n*v.f_frsize for n in (v.f_blocks,v.f_bfree,v.f_bavail)))"])
+                .arg(&mount)
+                .output()
+                .unwrap();
+            assert!(native.status.success());
+            let values = String::from_utf8(native.stdout).unwrap();
+            let blocks: Vec<u64> = values
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+            assert_eq!(reading.mount, mount);
+            assert_eq!(reading.total, blocks[0]);
+            // APFS can commit metadata between the two independent samples.
+            assert!(reading.free.unwrap().abs_diff(blocks[1]) <= 1 << 20);
+            assert!(reading.available.abs_diff(blocks[2]) <= 1 << 20);
+            reading
+        };
+        let before = sample();
+        let mut file = tempfile::NamedTempFile::new_in(&mount).unwrap();
+        let mut bytes = File::open("/dev/urandom").unwrap().take(8 << 20);
+        assert_eq!(std::io::copy(&mut bytes, &mut file).unwrap(), 8 << 20);
+        file.as_file().sync_all().unwrap();
+        let after = sample();
+        assert!(after.same_root(&before));
+        assert!(before.available.saturating_sub(after.available) >= 6 << 20);
+    }
+
     #[test]
     fn baseline_is_earlier_and_prefers_verified_scope() {
         let sample = |day| Snapshot {
@@ -409,6 +514,90 @@ mod tests {
         let trend = analyse(&[&candidates[4], &reference], 0, 5 << 30).unwrap();
         assert_eq!(trend.windows[0].days, 30);
         assert_eq!(trend.windows[0].percent, Some(0.0));
+    }
+
+    #[test]
+    fn tied_observations_choose_one_baseline_and_honor_the_selected_endpoint() {
+        let sample = |day, bytes| Snapshot {
+            roots: vec!["/scope".into()],
+            configuration: Some("fixture".to_owned()),
+            complete: true,
+            ..point(day, bytes, 6 << 30)
+        };
+        let current = sample(10, 500);
+        let saved = [
+            sample(9, 100),
+            sample(10, 300),
+            sample(9, 200),
+            sample(10, 400),
+        ];
+        assert_eq!(latest_baseline(&current, &saved), Some(0));
+        for (reference, id, expected) in [(&current, None, 500), (&saved[3], Some(3), 400)] {
+            let series = trend_series(reference, id, &saved);
+            assert_eq!(series.len(), 2);
+            assert_eq!((series[0].0, series[0].1.bytes), (Some(0), 100));
+            assert_eq!((series[1].0, series[1].1.bytes), (id, expected));
+        }
+    }
+
+    #[test]
+    fn stored_volumes_preserve_legacy_and_full_readings_and_exclude_contradictions() {
+        let mut sample = point(0, 0, 0);
+        let base = sample.capacity[0].as_ref().unwrap();
+        sample.capacity = [
+            (0, 0, None),
+            (100, 110, None),
+            (100, 5, Some(4)),
+            (100, 0, Some(101)),
+            (100, 0, Some(0)),
+            (100, 0, Some(5)),
+            (100, 70, None),
+        ]
+        .map(|(total, available, free)| {
+            Some(Volume {
+                total,
+                available,
+                free,
+                ..base.clone()
+            })
+        })
+        .to_vec();
+        let restored: Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&sample).unwrap()).unwrap();
+        assert_eq!(restored.capacity.len(), 7);
+        assert!(restored.capacity[..4].iter().all(Option::is_none));
+        assert!(restored.capacity[4..].iter().all(Option::is_some));
+        assert_eq!(restored.capacity[6].as_ref().unwrap().free, None);
+
+        let mut samples = (0..=9)
+            .map(|d| point(d, 1, (20 - d as u64) << 30))
+            .collect::<Vec<_>>();
+        let forecast = |points: &[Snapshot]| {
+            analyse(&points.iter().collect::<Vec<_>>(), 0, 5 << 30)
+                .unwrap()
+                .forecast
+        };
+        assert!(forecast(&samples).is_some());
+        samples[4].capacity[0].as_mut().unwrap().free = Some(0);
+        assert!(forecast(&samples).is_none());
+    }
+
+    #[test]
+    fn forecast_requires_recent_contiguous_observations() {
+        let mut points = (0..=5)
+            .map(|d| point(d, 1, (45 - d as u64) << 30))
+            .collect::<Vec<_>>();
+        let current = point(370, 1, 22 << 30);
+        let mut shortly_after = current.clone();
+        shortly_after.time += 60;
+        points.extend([current, shortly_after]);
+        assert!(forecast(&points.iter().collect::<Vec<_>>(), 0, 5 << 30).is_none());
+        for d in 1..=7 {
+            points.push(point(370 + d, 1, (22 - d as u64) << 30));
+        }
+        let estimate = forecast(&points.iter().collect::<Vec<_>>(), 0, 5 << 30).unwrap();
+        assert_eq!(estimate.samples, 8);
+        assert_eq!(estimate.central_days, 10.0);
     }
 
     #[test]

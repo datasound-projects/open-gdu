@@ -18,6 +18,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn assert_fixture_volume(root: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::read(root.join(".open-gdu-test-volume")).unwrap(),
+        b"disposable APFS fixture\n"
+    );
+    assert_ne!(
+        root.metadata().unwrap().dev(),
+        fs::metadata("/").unwrap().dev()
+    );
+    assert_eq!(growth::volume(root).unwrap().mount, root);
+}
+
 fn wait(mut read: impl FnMut() -> Option<Arc<Volume>>) -> Arc<Volume> {
     let start = Instant::now();
     loop {
@@ -44,14 +57,7 @@ fn decimal_disk_units_match_the_system_display() {
 #[ignore = "requires an explicitly provisioned disposable APFS disk image and a release build"]
 fn live_capacity_follows_the_volume_through_removal_and_wake() {
     let mount = std::path::PathBuf::from(std::env::var_os("OPEN_GDU_TEST_CAPACITY_ROOT").unwrap());
-    assert!(
-        mount.starts_with("/Volumes")
-            && mount
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("GDU-Capacity-")
-    );
+    assert_fixture_volume(&mount);
     let v = growth::volume(&mount).unwrap();
     assert_eq!(v.mount, mount);
     assert!(v.total <= 512 << 20);
@@ -187,15 +193,8 @@ fn shared_pool_activity_and_actual_remount() {
     let root = path("OPEN_GDU_TEST_POOL");
     let peer = path("OPEN_GDU_TEST_PEER");
     let control = path("OPEN_GDU_TEST_MOUNT_CONTROL");
-    for p in [&root, &peer] {
-        assert!(
-            p.starts_with("/Volumes")
-                && p.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("GDU-Pool-")
-        );
-    }
+    assert_fixture_volume(&root);
+    assert_fixture_volume(&peer);
     let quota = growth::volume(&peer).unwrap();
     let pool = growth::volume(&root).unwrap();
     assert!(quota.total < pool.total && quota.uuid != pool.uuid);

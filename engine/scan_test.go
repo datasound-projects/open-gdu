@@ -78,6 +78,22 @@ func TestScanReportsConfigurationAndPreservesHiddenEntries(t *testing.T) {
 	}
 }
 
+func TestScanRequestRequiresOneJSONObjectPerLine(t *testing.T) {
+	root := t.TempDir()
+	data, err := json.Marshal(scanRequest{Protocol: protocol, Root: root, Export: root, Matches: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{" {}", " null", " trailing"} {
+		if _, err := readScanRequest(bytes.NewReader(append(data, suffix+"\n"...))); err == nil {
+			t.Errorf("accepted unexpected request suffix %q", suffix)
+		}
+	}
+	if _, err := readScanRequest(bytes.NewReader(append(data, " \t\r\n"...))); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClassifierVisitsEntriesBeyondOldCutoff(t *testing.T) {
 	rootPath := t.TempDir()
 	root := &analyze.Dir{

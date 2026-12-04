@@ -48,6 +48,9 @@ func readScanRequest(request io.Reader) (scanRequest, error) {
 	if err := decoder.Decode(&req); err != nil {
 		return req, err
 	}
+	if len(bytes.TrimSpace(line[decoder.InputOffset():])) != 0 {
+		return req, fmt.Errorf("unexpected data after scan request")
+	}
 	if req.Protocol != protocol {
 		return req, fmt.Errorf("incompatible Open-GDU scan protocol")
 	}

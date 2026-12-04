@@ -57,7 +57,7 @@ unsafe extern "C" {
 struct Signals {
     changes: AtomicU64,
     root_changed: AtomicBool,
-    wake: Option<SyncSender<()>>,
+    wake: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 unsafe extern "C" fn retain(info: *const c_void) -> *const c_void {
@@ -90,7 +90,7 @@ unsafe extern "C" fn events(
             state.root_changed.store(true, Ordering::Release);
         }
         if let Some(wake) = &state.wake {
-            let _ = wake.try_send(());
+            wake();
         }
     }
 }
@@ -111,6 +111,20 @@ impl Watch {
         roots: &[PathBuf],
         excluded: &[PathBuf],
         wake: Option<SyncSender<()>>,
+    ) -> Result<Self> {
+        let notify = wake.map(|tx| {
+            Box::new(move || {
+                let _ = tx.try_send(());
+            }) as Box<dyn Fn() + Send + Sync>
+        });
+        Self::notifying(roots, excluded, notify)
+    }
+
+    /// The callback runs on the serial FSEvents queue and must return promptly.
+    pub fn notifying(
+        roots: &[PathBuf],
+        excluded: &[PathBuf],
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
     ) -> Result<Self> {
         ensure!(
             !roots.is_empty() && roots.len() <= 64,

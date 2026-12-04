@@ -40,6 +40,8 @@ impl Filter {
 pub struct InboxUi {
     pub(crate) model: Inbox,
     initialized: bool,
+    load_failed: bool,
+    reload_pending: bool,
     load: Option<Job<(Inbox, Option<File>)>>,
     lease: Option<std::sync::Arc<File>>,
     save: Option<Job<()>>,
@@ -92,19 +94,25 @@ impl InboxUi {
                     "Could not open local inbox data. Existing data was preserved.".into()
                 })
             }));
+        } else {
+            self.reload_pending = true;
         }
     }
 
     pub(crate) fn tick(&mut self, ctx: &Context) {
-        if !self.initialized {
+        if !self.initialized && self.load.is_none() {
             self.schedule_load(ctx);
         }
         if let Some(result) = self.load.as_mut().and_then(Job::poll) {
             self.load = None;
             self.initialized = true;
+            self.load_failed = result.is_err();
             match result {
                 Ok((inbox, lease)) => self.apply_loaded(inbox, lease),
                 Err(error) => self.error = error,
+            }
+            if std::mem::take(&mut self.reload_pending) && !self.writable() {
+                self.schedule_load(ctx);
             }
         }
         if let Some(result) = self.save.as_mut().and_then(Job::poll) {
@@ -135,11 +143,15 @@ impl InboxUi {
 
     fn apply_loaded(&mut self, mut inbox: Inbox, lease: Option<File>) {
         self.lease = lease.map(std::sync::Arc::new);
-        let alert = self.sample.as_ref().and_then(|sample| {
-            let (changed, alert) = inbox.record(sample, now());
-            self.dirty |= changed && self.lease.is_some();
-            alert
-        });
+        let alert = self
+            .sample
+            .as_ref()
+            .filter(|_| self.lease.is_some())
+            .and_then(|sample| {
+                let (changed, alert) = inbox.record(sample, now());
+                self.dirty |= changed && self.lease.is_some();
+                alert
+            });
         self.pending_alert = self.writable().then_some(alert).flatten();
         self.model = inbox;
         self.mark_read();
@@ -230,6 +242,21 @@ impl InboxUi {
         self.mark_read();
     }
 
+    pub(crate) fn attention_count(&self) -> Option<usize> {
+        (self.ready() && !self.load_failed && !self.save_failed && self.load.is_none()).then(|| {
+            self.model
+                .events
+                .iter()
+                .filter(|event| event.attention())
+                .count()
+        })
+    }
+
+    pub(crate) fn open_attention(&mut self) {
+        self.open(None);
+        self.filter = Filter::Attention;
+    }
+
     fn mark_read(&mut self) {
         let writable = self.writable();
         if writable
@@ -285,6 +312,9 @@ impl InboxUi {
                 }
             });
         }
+        if self.load_failed {
+            return self.preferences(ui, notification, requestable);
+        }
         if self.model.events.is_empty() {
             ui.label("No findings in the local inbox.");
             return self.preferences(ui, notification, requestable);
@@ -322,20 +352,19 @@ impl InboxUi {
                     .char_limit(128),
             );
             ui.menu_button("Filter and sort", |ui| {
-                egui::ComboBox::from_id_salt("inbox-category")
-                    .selected_text(self.category.map_or("All categories", Category::label))
-                    .show_ui(ui, |ui| {
+                ui.menu_button(
+                    self.category.map_or("All categories", Category::label),
+                    |ui| {
                         ui.selectable_value(&mut self.category, None, "All categories");
                         for cat in Category::ALL {
                             ui.selectable_value(&mut self.category, Some(cat), cat.label());
                         }
-                    });
-                egui::ComboBox::from_id_salt("inbox-severity")
-                    .selected_text(
-                        self.severity
-                            .map_or("All severities", inbox::severity_label),
-                    )
-                    .show_ui(ui, |ui| {
+                    },
+                );
+                ui.menu_button(
+                    self.severity
+                        .map_or("All severities", inbox::severity_label),
+                    |ui| {
                         ui.selectable_value(&mut self.severity, None, "All severities");
                         for sev in [
                             Severity::Informational,
@@ -349,7 +378,8 @@ impl InboxUi {
                                 inbox::severity_label(sev),
                             );
                         }
-                    });
+                    },
+                );
                 ui.checkbox(&mut self.oldest, "Oldest observations first");
             });
         });
@@ -769,6 +799,52 @@ mod tests {
                 "timeline":[[42,"FirstSeen"]],"reviewed":42
             }]
         })).unwrap()
+    }
+
+    #[test]
+    fn attention_summary_distinguishes_unavailable_and_read_only_inboxes() {
+        let mut ui = InboxUi::default();
+        assert_eq!(ui.attention_count(), None);
+        ui.initialized = true;
+        ui.load_failed = true;
+        assert_eq!(ui.attention_count(), None);
+        ui.load_failed = false;
+        ui.apply_loaded(incident_inbox(), None);
+        assert!(!ui.writable());
+        assert_eq!(ui.attention_count(), Some(1));
+        ui.open_attention();
+        assert!(ui.filter == Filter::Attention);
+        assert_eq!(ui.model.unread(), 1);
+    }
+
+    #[test]
+    fn change_during_initial_inbox_read_is_loaded_after_the_stale_result() {
+        let _fixture = std::env::var_os("OPEN_GDU_DATA").expect("Use the disposable test profile");
+        let ctx = Context::default();
+        let (current, lease) = Inbox::load().unwrap();
+        let _writer = lease.expect("fixture writer");
+        let mut stale = current.clone();
+        let expected = current.monitoring;
+        stale.monitoring = !expected;
+        let mut ui = InboxUi {
+            load: Some(Job::spawn(&ctx, "Fixture stale read", move |_, _| {
+                Ok((stale, None))
+            })),
+            ..Default::default()
+        };
+        ui.schedule_load(&ctx);
+        ui.schedule_load(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            ui.tick(&ctx);
+            if ui.ready() && ui.load.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ui.model.monitoring, expected);
+        assert!(!ui.writable() && !ui.reload_pending);
     }
 
     #[test]

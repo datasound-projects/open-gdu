@@ -60,7 +60,7 @@ pub struct State {
 }
 
 impl State {
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.source = None;
         self.worker = None;
         self.plan = None;
@@ -215,57 +215,57 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
             .changed();
     });
     let mut preset = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.menu_button("Plan options", |ui| {
-        egui::ComboBox::from_id_salt("rescue-mode")
-            .selected_text(config.mode.name())
-            .show_ui(ui, |ui| {
-                for mode in Mode::ALL {
-                    changed |= ui.selectable_value(&mut config.mode, mode, mode.name()).changed();
-                }
-            });
-        egui::ComboBox::from_id_salt("rescue-strategy")
-            .selected_text(config.strategy.name())
-            .show_ui(ui, |ui| {
-                for strategy in Strategy::ALL {
-                    changed |= ui.selectable_value(&mut config.strategy, strategy, strategy.name()).changed();
-                }
-            })
-            .response
-            .on_hover_text("Conservative shows fewer review categories. Balanced adds managed resources. Comprehensive adds personal archival advice.");
-        egui::ComboBox::from_id_salt("rescue-presets")
-            .selected_text("Presets")
-            .show_ui(ui, |ui| {
-                for (name, mode, strategy, gb) in [
-                    (
-                        "macOS update · 35 GB",
-                        Mode::Target,
-                        Strategy::Conservative,
-                        35,
-                    ),
-                    ("Games · 100 GB", Mode::Deep, Strategy::Balanced, 100),
-                    ("AI models · 50 GB", Mode::Ai, Strategy::Balanced, 50),
-                    (
-                        "Datasets · 100 GB",
-                        Mode::Archive,
-                        Strategy::Comprehensive,
-                        100,
-                    ),
-                    (
-                        "Development · 30 GB",
-                        Mode::Developer,
-                        Strategy::Balanced,
-                        30,
-                    ),
-                ] {
-                    if ui.button(name).clicked() {
-                        (config.mode, config.strategy, config.target_gb) = (mode, strategy, gb);
-                        changed = true;
-                        preset = true;
-                        ui.close();
+    ui.collapsing("Plan options", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("rescue-mode")
+                .selected_text(config.mode.name())
+                .show_ui(ui, |ui| {
+                    for mode in Mode::ALL {
+                        changed |= ui.selectable_value(&mut config.mode, mode, mode.name()).changed();
                     }
-                }
-            });
+                });
+            egui::ComboBox::from_id_salt("rescue-strategy")
+                .selected_text(config.strategy.name())
+                .show_ui(ui, |ui| {
+                    for strategy in Strategy::ALL {
+                        changed |= ui.selectable_value(&mut config.strategy, strategy, strategy.name()).changed();
+                    }
+                })
+                .response
+                .on_hover_text("Conservative shows fewer review categories. Balanced adds managed resources. Comprehensive adds personal archival advice.");
+            egui::ComboBox::from_id_salt("rescue-presets")
+                .selected_text("Presets")
+                .show_ui(ui, |ui| {
+                    for (name, mode, strategy, gb) in [
+                        (
+                            "macOS update · 35 GB",
+                            Mode::Target,
+                            Strategy::Conservative,
+                            35,
+                        ),
+                        ("Games · 100 GB", Mode::Deep, Strategy::Balanced, 100),
+                        ("AI models · 50 GB", Mode::Ai, Strategy::Balanced, 50),
+                        (
+                            "Datasets · 100 GB",
+                            Mode::Archive,
+                            Strategy::Comprehensive,
+                            100,
+                        ),
+                        (
+                            "Development · 30 GB",
+                            Mode::Developer,
+                            Strategy::Balanced,
+                            30,
+                        ),
+                    ] {
+                        if ui.button(name).clicked() {
+                            (config.mode, config.strategy, config.target_gb) = (mode, strategy, gb);
+                            changed = true;
+                            preset = true;
+                            ui.close();
+                        }
+                    }
+                });
         });
     });
     if config.mode == Mode::Custom {

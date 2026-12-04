@@ -4,6 +4,8 @@ use super::*;
 use crate::{growth::Volume, history};
 
 pub const FILE_NAME: &str = "last-scan.v1";
+// Serialized by snapshot.lock. A terminated writer can leave at most one staging file.
+pub(crate) const PENDING_NAME: &str = ".last-scan.v1.pending";
 const HEADER_LIMIT: u64 = 32 << 20;
 const LIMIT: u64 = 1 << 30;
 
@@ -21,6 +23,7 @@ struct Header {
     classification_time: Duration,
     settings: Settings,
     matches: Vec<Match>,
+    #[serde(deserialize_with = "crate::growth::read_capacities")]
     capacity: Vec<Option<Volume>>,
     mounts: Vec<Option<PathBuf>>,
     skipped_mounts: Vec<PathBuf>,
@@ -89,7 +92,11 @@ pub fn save(scan: &Scan, cancel: &AtomicBool) -> Result<()> {
                 <= LIMIT,
         "Last scan exceeds the local cache limit"
     );
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    history::remove_state_file(&dir.join(PENDING_NAME))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(PENDING_NAME)
+        .rand_bytes(0)
+        .tempfile_in(&dir)?;
     tmp.write_all(&len.to_le_bytes())?;
     tmp.write_all(&encoded)?;
     for (path, len) in scan.exports.iter().zip(header.lengths) {
@@ -184,6 +191,18 @@ pub fn restore(cancel: &AtomicBool) -> Result<Scan> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_removes_only_the_interrupted_scan_write() {
+        let profile = std::env::var_os("OPEN_GDU_DATA").expect("Use the disposable test profile");
+        let dir = PathBuf::from(profile);
+        let pending = dir.join(PENDING_NAME);
+        let unrelated = tempfile::NamedTempFile::new_in(&dir).unwrap();
+        fs::write(&pending, b"partial scan").unwrap();
+        history::recover_pending_snapshots().unwrap();
+        assert!(!pending.exists());
+        assert!(unrelated.path().is_file());
+    }
 
     #[test]
     fn changed_gdu_policy_preserves_browsing_and_blocks_saved_removal() {

@@ -1,3 +1,23 @@
+## Open-GDU 0.12.1 source release
+
+Open the intelligence shortcuts in Overview to investigate recent growth, developer projects, local models and unresolved security findings. This version also includes the interactive macOS storage popover. Follow the [source installation instructions](../README.md#run-on-macos) to build locally on Apple Silicon or Intel.
+
+## Open-GDU 0.12.0 source release
+
+The macOS menu bar monitor adds capacity history, optional threshold alerts and shortcuts to scan results. Choose its indicator in Preferences. Follow the [source installation instructions](../README.md#run-on-macos) to build locally on Apple Silicon or Intel.
+
+## Open-GDU 0.11.3 source release
+
+Use the [macOS installation instructions](../README.md#run-on-macos) for a new installation or an upgrade. The source ZIP and its checksum are built from the tagged commit using UTC.
+
+## Open-GDU 0.11.2 source release
+
+Download the checksummed source ZIP and follow the two commands in the [installation instructions](../README.md#run-on-macos). This release corrects shared security preferences, storage history and cleanup recovery. Existing profiles are preserved by the local installer.
+
+## Open-GDU 0.11.1 source release
+
+Use the [macOS installation instructions](../README.md#run-on-macos) to build the tagged source on Apple Silicon or Intel. The ZIP includes the installer. Existing installations keep their settings and saved scans. See the [changelog](../CHANGELOG.md) for the cleanup, navigation and reliability fixes.
+
 ## Open-GDU 0.11.0 source release
 
 The installation ZIP includes the app source and installer for Apple Silicon and Intel. Follow the two Terminal commands in the [README](../README.md#run-on-macos). Existing settings, saved scans and the cleanup basket use the same local data format.

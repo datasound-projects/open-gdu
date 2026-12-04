@@ -229,6 +229,7 @@ type Frame = (Vec<u8>, Arc<egui::ColorImage>);
 
 struct Preview {
     commands: Mutex<mpsc::Receiver<Command>>,
+    deferred_input: Option<Command>,
     encoder: mpsc::SyncSender<Frame>,
     encoding: Arc<AtomicBool>,
     watching: Option<Instant>,
@@ -280,6 +281,7 @@ pub(super) fn attach(ctx: &Context) {
     });
     ctx.add_plugin(Preview {
         commands: Mutex::new(commands),
+        deferred_input: None,
         encoder,
         encoding,
         watching: None,
@@ -316,16 +318,34 @@ impl egui::Plugin for Preview {
                     | Event::Text(_)
             )
         });
-        for cmd in self.commands.get_mut().expect("preview input").try_iter() {
+        let commands = self.commands.get_mut().expect("preview input").try_iter();
+        for cmd in self.deferred_input.take().into_iter().chain(commands) {
             match cmd {
                 Command::Watch { fresh } => {
                     self.watching = Some(Instant::now());
                     self.dirty |= fresh;
                 }
-                Command::Input { events, size } if size == self.size && events.len() <= 128 => {
+                Command::Input { mut events, size } if size == self.size && events.len() <= 128 => {
+                    // A click can give a text field focus or open the next screen.
+                    // Let egui apply it before delivering subsequent browser input.
+                    let release = events
+                        .iter()
+                        .position(|event| matches!(event, Input::Button { down: false, .. }));
+                    if let Some(end) = release
+                        && end + 1 < events.len()
+                    {
+                        self.deferred_input = Some(Command::Input {
+                            events: events.split_off(end + 1),
+                            size,
+                        });
+                    }
                     for event in events {
                         self.interacted |= !matches!(event, Input::Move { .. } | Input::Leave);
                         event.apply(raw);
+                    }
+                    if release.is_some() {
+                        ctx.request_repaint();
+                        break;
                     }
                 }
                 Command::Size { width, height } => {
