@@ -332,7 +332,7 @@ macro_rules! tool_list {
                 match self { $(Self::$variant $( (tool_list!(@discard $arg)) )? => $label,)+ }
             }
 
-            fn decode(name: &str, arguments: &str) -> Result<Self> {
+            pub(super) fn decode(name: &str, arguments: &str) -> Result<Self> {
                 ensure!(arguments.trim_start().starts_with('{'), "Tool arguments must be a JSON object.");
                 match name {
                     $($name => tool_list!(@decode arguments, $variant $(, $arg)?),)+
@@ -341,12 +341,8 @@ macro_rules! tool_list {
             }
         }
 
-        static DECLARATIONS: LazyLock<Value> = LazyLock::new(|| {
-            json!([{
-                "type": "namespace", "name": NAMESPACE,
-                "description": "Local Open-GDU tools. Every operation and subsequent disclosure is approved in the app.",
-                "tools": [$(function($name, $description, $schema()),)+]
-            }])
+        static CATALOG: LazyLock<Value> = LazyLock::new(|| {
+            json!([$(descriptor($name, $description, $schema()),)+])
         });
     };
     (@discard $typ:ty) => { _ };
@@ -374,6 +370,7 @@ tool_list! {
     Compare => "compare_scans", "Compare saved scans", "Compare the latest compatible GDU snapshots, explain allocation changes and report daily, weekly and monthly trends and volume forecasts when supported.", empty;
     ApplicationStorage(ApplicationStorageArgs) => "get_application_storage", "Read application storage", "Read measured application bundle bytes and separately labelled bundle-identifier associations. Look for matching possible leftovers from comparable saved scans.", application_storage;
     Workspaces => "get_development_storage", "Read developer and AI storage", "Group scanned developer, container and AI resources by ecosystem. Returns measured allocation and bounded references for review. It cannot clean or contact runtimes.", empty;
+    Models => "get_model_storage", "Read indexed model storage", "List observed model formats and measured local model allocation by provider. File formats do not establish licensing or runtime activity.", empty;
     Estimate(ItemsArgs) => "estimate_recoverable_space", "Estimate review impact", "Estimate the allocated size upper bound of referenced reviewable files. This is neither a reclaim guarantee nor eligibility for removal.", items;
     Plan => "generate_cleanup_plan", "Find cleanup review candidates", "Find regenerable file review candidates from GDU cleanup classifications. User must assess context before any manual cleanup.", empty;
     Propose(ItemsArgs) => "propose_selection", "Propose files for review", "Show an advisory list. Only the user can add those items to the app selection. It never stages or deletes anything.", items;
@@ -388,15 +385,15 @@ tool_list! {
     ShowSecurity => "show_cybersecurity", "Open Cybersecurity", "Show the Cybersecurity page for the user to review local evidence.", empty;
 }
 
-fn function(name: &str, description: &str, properties: Value) -> Value {
+fn descriptor(name: &str, description: &str, properties: Value) -> Value {
     let required: Vec<_> = properties
         .as_object()
         .expect("schema object")
         .keys()
         .collect();
     json!({
-        "type": "function", "name": name, "description": description, "strict": true,
-        "parameters": {"type": "object", "properties": properties, "required": required, "additionalProperties": false}
+        "name": name, "description": description,
+        "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false}
     })
 }
 fn empty() -> Value {
@@ -439,7 +436,30 @@ fn search() -> Value {
     })
 }
 
+pub(super) fn catalog() -> &'static Value {
+    &CATALOG
+}
+
 pub fn declarations() -> &'static Value {
+    static DECLARATIONS: LazyLock<Value> = LazyLock::new(|| {
+        let list = super::mcp::list_tools();
+        let functions: Vec<_> = list["tools"]
+            .as_array()
+            .expect("MCP tool list")
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function", "name": tool["name"], "description": tool["description"],
+                    "strict": true, "parameters": tool["inputSchema"]
+                })
+            })
+            .collect();
+        json!([{
+            "type": "namespace", "name": NAMESPACE,
+            "description": "Local Open-GDU tools. Every operation and subsequent disclosure is approved in the app.",
+            "tools": functions
+        }])
+    });
     &DECLARATIONS
 }
 
@@ -515,7 +535,13 @@ pub fn completed_reply(output: &Value) -> Result<Option<Box<ToolReply>>> {
                     .as_str()
                     .filter(|args| args.len() <= 4096)
                     .context("The function arguments exceeded the local limit.")?;
-                let tool = Tool::decode(name.strip_prefix("storage.").unwrap_or(name), arguments)?;
+                let request = json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": name.strip_prefix("storage.").unwrap_or(name),
+                               "arguments": serde_json::from_str::<Value>(arguments)
+                                   .context("The assistant supplied invalid tool arguments.")?}
+                });
+                let tool = super::mcp::propose(&request)?;
                 call = Some(Call {
                     id: id.into(),
                     tool,

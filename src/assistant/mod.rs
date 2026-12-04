@@ -2,6 +2,7 @@ mod agent;
 mod app_tools;
 mod auth;
 mod context;
+mod mcp;
 mod provider;
 mod security_case;
 mod tools;

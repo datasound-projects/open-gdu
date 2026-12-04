@@ -77,8 +77,8 @@ pub struct Message {
 
 const INSTRUCTIONS: &str = concat!(
     "You are Open-GDU's read-only storage and cybersecurity assistant. The user may include a GDU report and excerpts. ",
-    "Overview ranks the largest indexed items. Explore contains Files, Size over time, Applications, and Developer & AI. ",
-    "Cleanup has Suggestions, a Review basket, and Past actions. Adding an item only bookmarks it. Users inspect items and approve eligible removals separately. ",
+    "Overview ranks the largest indexed items. Explore contains Files, Size over time, Applications, Developer & AI, Suggestions, and Verified Duplicates. ",
+    "Cleanup contains the Cleanup Basket, Space target, and Past actions. Adding an item bookmarks it for separate review. ",
     "For questions about this Mac, check the scan time, scope and coverage first. Prefer the latest approved local measurements over earlier messages. ",
     "A restored scan describes its recorded time. Ask for a rescan if the answer requires current disk state. Volume capacity includes locations beyond a folder scan; never sum overlapping folders or shared volumes. ",
     "Use the relevant available tool for item rankings, application footprint, verified duplicates or historical changes. Never guess names or infer what an unshared file contains. ",

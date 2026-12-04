@@ -155,6 +155,11 @@ impl State {
         self.data.as_ref().map(|data| data.modules[module as usize])
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn catalog(&self, rules: &[Rule]) -> Option<Arc<Catalog>> {
+        self.data.clone().filter(|_| self.rules == rules)
+    }
+
     pub(crate) fn module(&self) -> Module {
         self.module
     }

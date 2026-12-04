@@ -35,6 +35,127 @@ const MAX_TURNS: usize = 24;
 const MAX_CHAT_BYTES: usize = 384 << 10;
 type Excerpt = std::result::Result<String, String>;
 
+const QUESTIONS: [(&str, &[(&str, &str)]); 5] = [
+    (
+        "Storage",
+        &[
+            ("Largest items", "What is consuming most of my storage?"),
+            (
+                "Available space",
+                "Why is my available disk space decreasing?",
+            ),
+            (
+                "Fastest growth",
+                "Which files and directories are growing the fastest?",
+            ),
+        ],
+    ),
+    (
+        "Cleanup",
+        &[
+            (
+                "Space I could recover",
+                "How much storage could I recover, and which estimates need review?",
+            ),
+            (
+                "Files and caches to review",
+                "Which files and caches should I review for cleanup?",
+            ),
+            (
+                "Verified duplicates",
+                "Show me verified duplicate files and explain which copy to keep.",
+            ),
+            (
+                "Apps and development tools",
+                "Which applications or development resources consume the most storage, and what evidence exists about usage?",
+            ),
+        ],
+    ),
+    (
+        "AI & Development",
+        &[
+            (
+                "Local AI models",
+                "Which local AI models or recognized model weight files are in the latest scan?",
+            ),
+            (
+                "AI model storage",
+                "How much storage do local AI models, caches, and shared weights consume?",
+            ),
+            (
+                "Environments and dependencies",
+                "Which development environments, dependencies and caches should I review? State where usage is unknown.",
+            ),
+        ],
+    ),
+    (
+        "Security",
+        &[
+            (
+                "Security risks to review",
+                "What potential security risks are supported by the latest local security observations?",
+            ),
+            (
+                "Processes and connections",
+                "What unusual process or network observations were recorded? Explain the coverage and avoid inferring compromise from ports alone.",
+            ),
+            (
+                "Latest findings",
+                "Explain the latest security findings and what to check next.",
+            ),
+        ],
+    ),
+    (
+        "System",
+        &[
+            (
+                "Latest scan status",
+                "Analyze the latest system scan and explain its age and coverage.",
+            ),
+            (
+                "Priorities",
+                "What are the most important actions supported by the latest storage and security evidence?",
+            ),
+            (
+                "System report",
+                "Generate a brief storage, cleanup and security report using available local evidence.",
+            ),
+        ],
+    ),
+];
+
+fn recommended_question(ui: &mut Ui, page: crate::app::View) -> Option<&'static str> {
+    use crate::app::View;
+    let first = match page {
+        View::Workspace | View::Applications => 2,
+        View::Cybersecurity => 3,
+        View::Cleanup | View::PastActions | View::Suggestions | View::Duplicates | View::Rescue => {
+            1
+        }
+        _ => 0,
+    };
+    let mut selected = None;
+    ui.horizontal_wrapped(|ui| {
+        let (title, question) = QUESTIONS[first].1[0];
+        if ui.button(title).on_hover_text(question).clicked() {
+            selected = Some(question);
+        }
+        ui.menu_button("Questions", |ui| {
+            for (group, questions) in QUESTIONS {
+                ui.menu_button(group, |ui| {
+                    for &(title, question) in questions {
+                        if ui.button(title).on_hover_text(question).clicked() {
+                            selected = Some(question);
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                    }
+                });
+            }
+        });
+    });
+    selected
+}
+
 #[derive(Default)]
 struct Conversation {
     title: String,
@@ -1014,33 +1135,22 @@ impl Assistant {
                 } else if state.older_scan {
                     line(ui, "Displayed scan is outdated", MUTED, 11.0);
                 }
-                let chat = &self.chats[self.chat];
-                use crate::app::View;
-                let question = match state.page {
-                    View::Age => "Which old files account for the most storage?",
-                    View::Applications => "Which application bundles are largest in this scan?",
-                    View::Workspace => "Which developer resources should I investigate first?",
-                    View::Duplicates => "How do I compare verified copies and choose a keeper?",
-                    View::Rescue => "How is my available-space target calculated?",
-                    View::Cleanup => "Which cleanup suggestions need closer inspection?",
-                    View::Cybersecurity => "What can a local security observation establish?",
-                    View::Explore => "Which files should I inspect first?",
-                    View::Overview => "What is using the most space?",
-                };
-                if chat.turns.is_empty()
-                    && self.sent.is_none()
-                    && scan.is_some()
+                if self.sent.is_none()
+                    && self.active_job.is_none()
+                    && self.review.is_none()
+                    && self.accounts.active.is_some()
+                    && !self.model.is_empty()
+                    && !self.pause
                     && self.selection.is_none()
                     && self.prompt.is_empty()
-                    && ui.button(question).clicked()
+                    && let Some(question) = recommended_question(ui, state.page)
                 {
-                    self.prompt = question.into();
-                    self.whole_scan = !matches!(
-                        state.page,
-                        View::Cybersecurity | View::Rescue | View::Duplicates
-                    );
+                    match self.prepare_question(None, settings, Some(question)) {
+                        Ok(review) => self.send_review(review),
+                        Err(error) => self.notice = error.to_string(),
+                    }
                 }
-                for turn in &chat.turns {
+                for turn in &self.chats[self.chat].turns {
                     user_message(ui, &turn.question, turn.sent_context);
                     draw_answer(ui, &turn.blocks);
                     for (i, card) in turn.cards.iter().enumerate() {
@@ -1160,6 +1270,15 @@ impl Assistant {
     }
 
     fn prepare(&self, scan: Option<&Scan>, settings: &Settings) -> Result<Review> {
+        self.prepare_question(scan, settings, None)
+    }
+
+    fn prepare_question(
+        &self,
+        scan: Option<&Scan>,
+        settings: &Settings,
+        template: Option<&str>,
+    ) -> Result<Review> {
         ensure!(
             self.security_case.is_none() && self.security_sent.is_none(),
             "Finish the Security Inbox review first."
@@ -1169,18 +1288,20 @@ impl Assistant {
             .active
             .clone()
             .context("Connect a ChatGPT account first.")?;
-        let question = self.prompt.trim();
+        let question = template.unwrap_or(self.prompt.trim());
+        let whole_scan = template.is_none() && self.whole_scan;
+        let selection = self.selection.as_ref().filter(|_| template.is_none());
         ensure!(
             !question.is_empty() && question.len() <= 24 << 10,
             "Enter a shorter question."
         );
         let question = context::redact(question);
         let mut context = serde_json::Map::new();
-        if self.whole_scan {
+        if whole_scan {
             let scan = scan.context("Finish a current scan first.")?;
             context.insert("gdu_scan_summary".into(), context::summary(scan));
         }
-        if let Some(selection) = &self.selection {
+        if let Some(selection) = selection {
             context.insert(
                 "selected_gdu_entries".into(),
                 selection.metadata(self.names, self.paths, settings),
@@ -1213,7 +1334,7 @@ impl Assistant {
             "The approved context is too large. Remove paths or shorten the excerpt."
         );
         let mut input = Vec::new();
-        if self.send_history {
+        if self.send_history && template.is_none() {
             let mut budget = 20 << 10;
             for turn in self.chats[self.chat].turns.iter().rev().take(6) {
                 let bytes = turn.question.len() + turn.answer.len();
@@ -1240,17 +1361,17 @@ impl Assistant {
             &self.model,
             self.effort.as_deref(),
             &input,
-            self.storage_tools,
+            self.storage_tools || template.is_some(),
         );
         ensure!(
             serde_json::to_vec(&body)?.len() <= 100 << 10,
             "The request exceeds the local size limit."
         );
         let mut shared = vec!["Your question".to_owned()];
-        if self.whole_scan {
+        if whole_scan {
             shared.push("scan totals and categories".into());
         }
-        if let Some(selection) = &self.selection {
+        if let Some(selection) = selection {
             shared.push(format!(
                 "metadata for {} selected items",
                 selection.items.len()
@@ -1821,6 +1942,51 @@ mod tests {
         render(vec![button(tools, false)]);
         let review = assistant.prepare(None, &app.settings).unwrap();
         assert!(review.body.get("tools").is_none());
+    }
+
+    #[test]
+    fn every_recommended_question_enables_tools_without_sharing_extra_data() {
+        let (send, commands) = mpsc::channel();
+        let (_, events) = mpsc::channel();
+        let mut assistant = Assistant {
+            accounts: AccountState {
+                active: Some("session".into()),
+                list: Vec::new(),
+            },
+            model: "fixture-model".into(),
+            whole_scan: true,
+            storage_tools: false,
+            worker: Some(Worker {
+                tx: send,
+                rx: events,
+                cancelled: Default::default(),
+                preview: Default::default(),
+            }),
+            ..Default::default()
+        };
+        assistant.chats[0].turns.push(Turn::new(
+            "Private earlier question".into(),
+            "Private earlier answer".into(),
+            true,
+            Vec::new(),
+        ));
+        let settings = Settings::default();
+        for (_, group) in QUESTIONS {
+            for &(_, question) in group {
+                let review = assistant
+                    .prepare_question(None, &settings, Some(question))
+                    .unwrap();
+                assistant.send_review(review);
+                let Command::Infer(body) = commands.try_recv().unwrap() else {
+                    panic!("expected a normal chat request");
+                };
+                assert!(body["tools"].is_array());
+                assert_eq!(body["input"].as_array().unwrap().len(), 1);
+                assert_eq!(body["input"][0]["content"], question);
+                assert_eq!(assistant.sent.take(), Some((question.to_owned(), false)));
+                assistant.active_job = None;
+            }
+        }
     }
 
     #[test]

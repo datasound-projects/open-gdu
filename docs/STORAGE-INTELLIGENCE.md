@@ -34,7 +34,7 @@ In **Preferences → Storage**, choose **Watch scanned locations** to receive ma
 2. For an eligible app, choose **Delete app…** and review the bundle path, identity, item count and allocated bytes. Quit the application first. An unreadable or stale file, protected descendant, link, registered package or known managed service can prevent removal.
 3. Choose **Move to Trash** on writable local APFS or Mac OS Extended volumes, or **Select in Finder** for Finder's review. Open-GDU records the outcome. Scan again when you want updated storage totals. The removal history identifies the original bundle path and the verified Trash destination for in-app moves.
 
-To choose either Trash or permanent deletion for a third-party app, add the bundle to **Cleanup → Review basket**. Quit it, check the bundle path and confirm the action.
+To choose either Trash or permanent deletion for a third-party app, add the bundle to **Cleanup → Cleanup Basket**. Quit it, check the bundle path and confirm the action.
 
 The direct uninstall workflow handles one signed and verifiable standalone bundle in `/Applications` or the user’s Applications folder. It leaves inferred caches, preferences, containers and personal data in place. For managed or receipt-installed software, use the vendor’s instructions. Spotlight visibility and Apple’s available metadata limit the inventory. Last-use, group-container ownership and arbitrary external service ownership are unavailable. Bundle allocation is an upper bound for recovery. Trash relocation alone may not increase free space.
 

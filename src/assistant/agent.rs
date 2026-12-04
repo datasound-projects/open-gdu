@@ -273,7 +273,12 @@ impl Agent {
             );
         }
         tool_result_size(&data)?;
-        tools::attach_output(&session.body, &task.reply, &data)
+        let response = super::mcp::tool_result(&task.reply.call.id, data);
+        tools::attach_output(
+            &session.body,
+            &task.reply,
+            &response["result"]["structuredContent"],
+        )
     }
 
     pub fn started(&mut self, outcome: Result<LocalWork>) -> Option<String> {
@@ -564,8 +569,10 @@ mod tests {
         assert!(agent.receive(&mut reply()).unwrap());
         assert!(agent.prepare_next(&state).is_err());
         assert!(agent.audit.is_empty());
-        let session = agent.session.as_mut().unwrap();
-        session.task.as_mut().unwrap().work = Work::Requested;
+        assert!(matches!(
+            agent.approve_step(&state).unwrap(),
+            Interaction::Tool(_)
+        ));
         assert!(
             agent
                 .started(Ok(LocalWork::Ready(Evidence {

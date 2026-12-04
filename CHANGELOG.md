@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0
+
+- The Cleanup Basket reconciles verified removals across windows and restarts. Failed operations and replacement files remain available for review.
+- Explore now contains Suggestions and Verified Duplicates. Cleanup opens on the Cleanup Basket, with Space target and Past actions alongside it.
+- The AI Assistant connects to the app through a built-in MCP endpoint and offers question templates for storage, cleanup, AI models, development resources and security. Local tool approval and evidence review still apply.
+
 ## 0.12.2
 
 - The macOS release check now measures whether trashed files and retained APFS clones still occupy space while allowing for filesystem metadata changes.

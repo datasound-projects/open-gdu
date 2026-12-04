@@ -104,6 +104,7 @@ impl FinderBatch {
                 journal_key: None,
             };
             let key = crate::history::journal_key();
+            let mut link_warning = None;
             let mut operation = || -> Result<PathBuf> {
                 ensure!(
                     !cancel.load(Ordering::Relaxed),
@@ -159,8 +160,10 @@ impl FinderBatch {
                     });
                 match moved {
                     Ok(destination) => {
-                        if let Some(handle) = linked {
-                            progress.record_link(&item.fingerprint, &handle, self.method == Method::Permanent)?;
+                        if let Some(handle) = linked
+                            && let Err(error) = progress.record_link(&item.fingerprint, &handle, self.method == Method::Permanent)
+                        {
+                            link_warning = Some(format!(" Further linked entries need a fresh review. {error:#}"));
                         }
                         Ok(destination)
                     },
@@ -187,6 +190,9 @@ impl FinderBatch {
                         outcome
                             .result
                             .push_str(" The original path could not be verified absent.");
+                    }
+                    if let Some(warning) = link_warning {
+                        outcome.result.push_str(&warning);
                     }
                 }
                 Err(error) => outcome.result = format!("Removal needs review. {error:#}"),

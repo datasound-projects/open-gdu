@@ -31,9 +31,11 @@ pub enum View {
     Explore,
     Age,
     Duplicates,
+    Suggestions,
     Applications,
     Workspace,
     Cleanup,
+    PastActions,
     #[cfg(target_os = "macos")]
     Cybersecurity,
     Rescue,
@@ -51,10 +53,22 @@ impl View {
         Self::Cybersecurity,
         Self::Rescue,
     ];
+    pub fn routes() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain([
+            Self::Workspace,
+            Self::Suggestions,
+            Self::Duplicates,
+            Self::PastActions,
+        ])
+    }
     pub fn section(self) -> Self {
         match self {
-            Self::Applications | Self::Workspace | Self::Age => Self::Explore,
-            Self::Duplicates | Self::Rescue => Self::Cleanup,
+            Self::Applications
+            | Self::Workspace
+            | Self::Age
+            | Self::Suggestions
+            | Self::Duplicates => Self::Explore,
+            Self::PastActions | Self::Rescue => Self::Cleanup,
             other => other,
         }
     }
@@ -69,9 +83,11 @@ impl View {
             Self::Explore => "Explore",
             Self::Age => "Size over time",
             Self::Duplicates => "Duplicates",
+            Self::Suggestions => "Suggestions",
             Self::Applications => "Applications",
             Self::Workspace => "Developer & AI",
             Self::Cleanup => "Cleanup",
+            Self::PastActions => "Past actions",
             #[cfg(target_os = "macos")]
             Self::Cybersecurity => "Security Inbox",
             Self::Rescue => "Free up space",
@@ -83,9 +99,11 @@ impl View {
             Self::Explore => "explore",
             Self::Age => "age",
             Self::Duplicates => "duplicates",
+            Self::Suggestions => "suggestions",
             Self::Applications => "applications",
             Self::Workspace => "workspace",
             Self::Cleanup => "cleanup",
+            Self::PastActions => "past-actions",
             #[cfg(target_os = "macos")]
             Self::Cybersecurity => "cybersecurity",
             Self::Rescue => "rescue",
@@ -416,7 +434,6 @@ struct Place {
     focus: Option<Id>,
     category: Option<u16>,
     search: String,
-    cleanup_page: usize,
     file_filter: Filter,
 }
 
@@ -559,7 +576,6 @@ pub struct App {
     pub snapshot_job: Option<Job<Snapshot>>,
     pub comparison_job: Option<Job<Changes>>,
     pub comparison: Option<Changes>,
-    pub cleanup_page: usize,
     pub(crate) explore_destination: View,
     pub(crate) cleanup_destination: View,
     pub stale: bool,
@@ -718,7 +734,6 @@ impl App {
             snapshot_job: None,
             comparison_job: None,
             comparison: None,
-            cleanup_page: 0,
             explore_destination: View::Explore,
             cleanup_destination: View::Cleanup,
             stale: false,
@@ -784,7 +799,7 @@ impl App {
                 .and_then(|()| history::operations())
                 .map_err(message);
             let basket = remember.then(|| {
-                history::read_basket()
+                history::reconcile_basket(outcomes.as_deref().unwrap_or_default())
                     .map(selection::Basket::from_entries)
                     .map_err(message)
             });
@@ -1045,7 +1060,6 @@ impl App {
             focus: self.focus,
             category: self.category,
             search: self.search.clone(),
-            cleanup_page: self.cleanup_page,
             file_filter: self.files.filter.clone(),
         }
     }
@@ -1054,13 +1068,9 @@ impl App {
         if std::mem::take(&mut self.navigation.replayed) {
             return;
         }
-        if self.view == View::Cleanup && previous.cleanup_page != self.cleanup_page {
-            self.clear_visible_selection();
-        }
         if previous.view != self.view
             || (matches!(self.view, View::Overview | View::Explore)
                 && previous.folder != self.folder)
-            || (self.view == View::Cleanup && previous.cleanup_page != self.cleanup_page)
         {
             if self.navigation.back.len() == 48 {
                 self.navigation.back.remove(0);
@@ -1111,7 +1121,6 @@ impl App {
             self.focus = place.focus;
             self.category = place.category;
             self.search = place.search;
-            self.cleanup_page = place.cleanup_page;
             self.files.filter = place.file_filter;
             self.selection_anchor = None;
             self.reveal_row = place.focus;
@@ -1123,7 +1132,7 @@ impl App {
         if !self.results_current() {
             return;
         }
-        if matches!(self.view, View::Overview | View::Cleanup) {
+        if matches!(self.view, View::Overview | View::Suggestions) {
             self.close_finder_review();
             self.removal_target = Some((self.view, id));
             self.focus = Some(id);
@@ -1141,9 +1150,8 @@ impl App {
             return 0;
         }
         match self.view {
-            View::Cleanup if self.cleanup_page == 1 => self.cleanup_review.checked.len(),
-            View::Cleanup if self.cleanup_page != 0 => 0,
-            View::Overview | View::Cleanup => usize::from(
+            View::Cleanup => self.cleanup_review.checked.len(),
+            View::Overview | View::Suggestions => usize::from(
                 self.removal_target
                     .is_some_and(|(view, _)| view == self.view),
             ),
@@ -1155,15 +1163,14 @@ impl App {
             }
             #[cfg(target_os = "macos")]
             View::Cybersecurity => 0,
-            View::Rescue | View::Workspace => 0,
+            View::Rescue | View::Workspace | View::PastActions => 0,
         }
     }
 
     pub fn review_current_page(&mut self, ctx: &Context, method: Method) {
         match self.view {
-            View::Cleanup if self.cleanup_page == 1 => self.review_basket_selection(ctx, method),
-            View::Cleanup if self.cleanup_page != 0 => (),
-            View::Overview | View::Cleanup => {
+            View::Cleanup => self.review_basket_selection(ctx, method),
+            View::Overview | View::Suggestions => {
                 if let Some((view, id)) = self.removal_target
                     && view == self.view
                 {
@@ -1190,7 +1197,7 @@ impl App {
             View::Applications => (),
             #[cfg(target_os = "macos")]
             View::Cybersecurity => (),
-            View::Rescue | View::Workspace => (),
+            View::Rescue | View::Workspace | View::PastActions => (),
         }
     }
 
@@ -2697,19 +2704,23 @@ impl App {
                     }
                 }
             }
-            let basket = reload_basket
+            let basket = (reload_basket || journal)
                 && self.settings.retention.remember_cleanup_queue
                 && self.settings_error.is_none();
             if basket || journal || snapshots {
                 self.history_job = Some(Job::spawn(ctx, "Updating shared records", move |_, _| {
+                    let outcomes =
+                        (journal || basket).then(|| history::operations().map_err(message));
                     Ok(LocalHistory {
                         snapshots: snapshots.then(|| history::list().map_err(message)),
-                        outcomes: journal.then(|| history::operations().map_err(message)),
                         basket: basket.then(|| {
-                            history::read_basket()
+                            let verified =
+                                outcomes.as_ref().and_then(|result| result.as_deref().ok());
+                            history::reconcile_basket(verified.unwrap_or_default())
                                 .map(selection::Basket::from_entries)
                                 .map_err(message)
                         }),
+                        outcomes,
                         maintenance_error: None,
                     })
                 }));
@@ -4466,7 +4477,6 @@ pub(crate) mod navigation_tests {
         let entry = app.cleanup_review.basket.get(&copy).unwrap();
         assert!(entry.verified_copy && entry.rescue_copy);
         app.change_view(View::Cleanup, &ctx);
-        app.cleanup_page = 1;
         app.bookmark_ids(
             &ctx,
             vec![scan.index.find(&manual).unwrap()],
@@ -4554,7 +4564,6 @@ pub(crate) mod navigation_tests {
         wait(&mut app, &ctx, 1120.0, |app| {
             app.cleanup_review.staging.is_none()
         });
-        app.cleanup_page = 1;
         assert!(app.cleanup_review.checked.is_empty());
         std::fs::write(&paths[3], b"changed after staging").unwrap();
         app.cleanup_review
@@ -4697,7 +4706,6 @@ pub(crate) mod navigation_tests {
         assert!(app.cleanup_review.basket.get(&folder).is_some());
         assert!(app.cleanup_review.basket.get(&root).is_some());
         app.change_view(View::Cleanup, &ctx);
-        app.cleanup_page = 1;
         app.action(&ctx, Action::Preview(id));
         wait(&mut app, &ctx, 1120., |app| {
             app.preview.as_ref().is_some_and(|p| p.result.is_some())

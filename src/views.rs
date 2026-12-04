@@ -126,19 +126,19 @@ pub fn render(app: &mut App, ui: &mut Ui) {
             }
             if let Some(job) = &app.scan_job
                 && app.view != View::Applications
-                && !(app.view == View::Cleanup && app.cleanup_page != 0)
+                && !matches!(app.view, View::Cleanup | View::PastActions)
             {
                 crate::launch::loading(ui, job);
                 return;
             }
             section_navigation(app, ui);
-            if app.view == View::Cleanup && app.cleanup_page != 0 {
+            if matches!(app.view, View::Cleanup | View::PastActions) {
                 ScrollArea::vertical()
                     .id_salt("saved-cleanup")
                     .show(ui, |ui| {
                         if !app.history_ready(ui.ctx()) {
                             progress(ui, "Loading local history");
-                        } else if app.cleanup_page == 1 {
+                        } else if app.view == View::Cleanup {
                             queue(app, ui, scan.as_deref());
                         } else {
                             past_actions(app, ui);
@@ -162,7 +162,7 @@ pub fn render(app: &mut App, ui: &mut Ui) {
                     match app.view {
                         View::Overview
                         | View::Duplicates
-                        | View::Cleanup
+                        | View::Suggestions
                         | View::Rescue
                         | View::Workspace => {
                             let viewport_height = ui.available_height();
@@ -173,7 +173,7 @@ pub fn render(app: &mut App, ui: &mut Ui) {
                                     View::Workspace => crate::workspace_view::show(app, ui, scan),
                                     View::Overview => overview(app, ui, scan, viewport_height),
                                     View::Duplicates => crate::duplicate_view::show(app, ui, scan),
-                                    View::Cleanup => cleanup(app, ui, scan),
+                                    View::Suggestions => suggestions(app, ui, scan),
                                     View::Rescue => crate::rescue_view::show(app, ui, scan),
                                     _ => unreachable!(),
                                 });
@@ -181,6 +181,7 @@ pub fn render(app: &mut App, ui: &mut Ui) {
                         View::Explore => explore(app, ui, scan),
                         View::Age => space_age(app, ui, scan),
                         View::Applications => applications(app, ui, Some(scan)),
+                        View::Cleanup | View::PastActions => unreachable!(),
                         #[cfg(target_os = "macos")]
                         View::Cybersecurity => unreachable!(),
                     }
@@ -232,7 +233,7 @@ fn nav_icon(ui: &Ui, center: Pos2, view: View, color: Color32) {
                 stroke,
             ));
         }
-        View::Age | View::Workspace => {
+        View::Age | View::Workspace | View::Suggestions => {
             p.line_segment([center + vec2(-6., -6.), center + vec2(-6., 6.)], stroke);
             p.line_segment([center + vec2(-6., 6.), center + vec2(7., 6.)], stroke);
             for (x, y) in [(-3., 2.), (1., -1.), (5., -4.)] {
@@ -248,7 +249,7 @@ fn nav_icon(ui: &Ui, center: Pos2, view: View, color: Color32) {
             p.line_segment([center + vec2(-3., 0.), center + vec2(3., 0.)], stroke);
             p.line_segment([center + vec2(0., -3.), center + vec2(0., 3.)], stroke);
         }
-        View::Cleanup => {
+        View::Cleanup | View::PastActions => {
             p.rect_stroke(box_((-5., -3.), (10., 9.)), 1, stroke, StrokeKind::Inside);
             p.line_segment([center + vec2(-7., -4.), center + vec2(7., -4.)], stroke);
             p.line_segment([center + vec2(-2., -6.), center + vec2(2., -6.)], stroke);
@@ -534,6 +535,8 @@ fn section_navigation(app: &mut App, ui: &mut Ui) {
                     (View::Age, "Size over time"),
                     (View::Applications, "Applications"),
                     (View::Workspace, "Developer & AI"),
+                    (View::Suggestions, "Suggestions"),
+                    (View::Duplicates, "Verified Duplicates"),
                 ] {
                     if ui.selectable_label(app.view == view, label).clicked() {
                         app.change_view(view, ui.ctx());
@@ -543,27 +546,29 @@ fn section_navigation(app: &mut App, ui: &mut Ui) {
         }
         View::Cleanup => {
             title(ui, "Cleanup");
-            ui.horizontal_wrapped(|ui| {
-                for (view, page, caption) in [
-                    (View::Cleanup, 0, "Suggestions".into()),
-                    (View::Duplicates, 0, "Verified duplicates".into()),
-                    (View::Rescue, 0, "Space target".into()),
-                    (
-                        View::Cleanup,
-                        1,
-                        format!("Review basket ({})", app.cleanup_review.basket.len()),
-                    ),
-                    (View::Cleanup, 2, "Past actions".into()),
+            let controls = |ui: &mut Ui| {
+                for (view, caption) in [
+                    (View::Cleanup, "Cleanup Basket"),
+                    (View::Rescue, "Space target"),
+                    (View::PastActions, "Past actions"),
                 ] {
-                    let active =
-                        app.view == view && (view != View::Cleanup || app.cleanup_page == page);
-                    if ui.selectable_label(active, caption).clicked() && !active {
-                        app.clear_visible_selection();
+                    if ui.selectable_label(app.view == view, caption).clicked() {
                         app.change_view(view, ui.ctx());
-                        app.cleanup_page = page;
                     }
                 }
-            });
+            };
+            if ui.available_width() >= 710.0 {
+                egui::Panel::left("cleanup-navigation")
+                    .exact_size(165.0)
+                    .resizable(false)
+                    .frame(Frame::new().fill(BASE).inner_margin(Margin {
+                        right: 12,
+                        ..Default::default()
+                    }))
+                    .show(ui, controls);
+            } else {
+                ui.horizontal_wrapped(controls);
+            }
         }
         _ => return,
     }
@@ -648,7 +653,7 @@ fn header(app: &mut App, ui: &mut Ui) {
             scan_controls(app, ui);
             last_scan_badge(ui, app.scan.as_deref());
             #[cfg(target_os = "macos")]
-            if (app.view == View::Overview || (app.view == View::Cleanup && app.cleanup_page == 0))
+            if matches!(app.view, View::Overview | View::Suggestions)
                 && app.current_removal_count() > 0
             {
                 let count = app.current_removal_count();
@@ -853,8 +858,8 @@ fn status(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                         | View::Rescue
                         | View::Duplicates
                         | View::Workspace
-                ) || (app.view == View::Cleanup && app.cleanup_page == 0)
-                {
+                        | View::Suggestions
+                ) {
                     return;
                 }
                 if job.cancelling() {
@@ -1146,8 +1151,7 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
                 ))
                 .clicked()
         {
-            app.change_view(View::Cleanup, ui.ctx());
-            app.cleanup_page = 0;
+            app.change_view(View::Suggestions, ui.ctx());
         }
         let errors = summary.errors.len();
         let caption = if errors > 0 {
@@ -3587,7 +3591,7 @@ fn cleanup_item_heading(
     opened
 }
 
-fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
+fn suggestions(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
     let index = &scan.index;
     full_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3989,11 +3993,11 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         full_card(ui, |ui| {
             visual::notice(
                 ui,
-                "Your review basket is empty",
+                "Your Cleanup Basket is empty",
                 "Add files, folders or applications from Explore, or choose a cleanup suggestion.",
             );
-            if ui.button("Browse opportunities").clicked() {
-                app.cleanup_page = 0;
+            if ui.button("Browse suggestions").clicked() {
+                app.change_view(View::Suggestions, ui.ctx());
             }
             if ui.button("Open Explore").clicked() {
                 app.change_view(View::Explore, ui.ctx());
@@ -4158,8 +4162,9 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                             review.checked.remove(path);
                         }
                     }
-                    let display = path.to_string_lossy().escape_debug().to_string();
-                    line(ui, &display, SILVER, 11.0).on_hover_text(&display);
+                    let absolute = path.to_string_lossy().escape_debug().to_string();
+                    let display = indexed.map_or_else(|| absolute.clone(), |(index, id)| display_path(index, id));
+                    line(ui, &display, SILVER, 11.0).on_hover_text(absolute);
                     let (status, color) = match indexed {
                         None => ("Outside this scan", AMBER),
                         #[cfg(target_os = "macos")]

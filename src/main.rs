@@ -65,14 +65,9 @@ fn main() -> eframe::Result {
         } else if arg == "--view" {
             if let Some(next) = args.next() {
                 show_growth = next == "growth";
-                view = if next == "workspace" {
-                    View::Workspace
-                } else {
-                    View::ALL
-                        .into_iter()
-                        .find(|v| next == v.slug())
-                        .unwrap_or(View::Overview)
-                };
+                view = View::routes()
+                    .find(|v| next == v.slug())
+                    .unwrap_or(View::Overview);
             }
         } else if arg == "--version" {
             let suffix = if cfg!(all(target_os = "macos", feature = "sidebar-preview")) {
@@ -83,9 +78,9 @@ fn main() -> eframe::Result {
             println!("open-gdu {}{suffix}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         } else if arg == "--help" {
-            let views = View::ALL.map(View::slug).join("|");
+            let views = View::routes().map(View::slug).collect::<Vec<_>>().join("|");
             println!(
-                "open-gdu [--view {views}|growth|workspace] [DIRECTORY ...]\nopen-gdu --benchmark DIRECTORY\nopen-gdu [--benchmark] --scan-system  (macOS)\nopen-gdu --capture-frame OUTPUT.png [--capture-size WIDTHxHEIGHT] [--capture-manual (F9)]"
+                "open-gdu [--view {views}|growth] [DIRECTORY ...]\nopen-gdu --benchmark DIRECTORY\nopen-gdu [--benchmark] --scan-system  (macOS)\nopen-gdu --capture-frame OUTPUT.png [--capture-size WIDTHxHEIGHT] [--capture-manual (F9)]"
             );
             return Ok(());
         } else {

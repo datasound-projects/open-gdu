@@ -230,6 +230,7 @@ impl<'a> State<'a> {
                     Tool::Compare => Ok("Find and compare the latest complete local snapshot with the same scope and settings.".into()),
                     Tool::ApplicationStorage(args) => Ok(format!("Read local application storage and possible leftovers matching {:?}.", args.name()?)),
                     Tool::Workspaces => Ok("Read developer and AI groups from the current GDU index. Runtime services stay untouched.".into()),
+                    Tool::Models => Ok("Read model weights, caches and recognized formats from the current GDU index. No files are opened.".into()),
                     _ => Ok(format!("{} using the current GDU index.", tool.title())),
                 }
             }
@@ -479,7 +480,8 @@ impl App {
                     total += 1;
                 }
                 return ready(json!({
-                    "snapshot":report.id, "count":total, "page":page,
+                    "snapshot":report.id, "observed_at":report.finished, "visible_processes":report.processes.len(),
+                    "count":total, "page":page,
                     "next_offset":tools::next_offset(offset,total),
                     "limitations":"User-visible socket snapshot. Process identities and IP addresses stay local. Direction and reachability are unknown."
                 }));
@@ -663,15 +665,36 @@ impl App {
                     },
                 )))
             }
-            Tool::Workspaces => {
+            Tool::Workspaces | Tool::Models => {
+                let models_only = matches!(tool, Tool::Models);
                 let dup = self.dup.clone();
-                let docker = self.intelligence.docker_summary();
+                let docker = (!models_only)
+                    .then(|| self.intelligence.docker_summary())
+                    .flatten();
+                let rules = self.settings.workspace_rules.clone();
+                let cached = self.intelligence.catalog.catalog(&rules);
                 Ok(LocalWork::Running(Job::spawn(
                     ctx,
                     "Summarising developer and AI workspace",
                     move |cancel, _| {
-                        developer_storage(&scan, dup.as_deref(), docker, cancel)
-                            .map_err(|e| e.to_string())
+                        let report = cached
+                            .map_or_else(
+                                || {
+                                    open_gdu::workspace::catalog::build(&scan.index, &rules, cancel)
+                                        .map(Arc::new)
+                                },
+                                Ok,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        developer_storage(
+                            &scan,
+                            &report,
+                            dup.as_deref(),
+                            docker,
+                            models_only,
+                            cancel,
+                        )
+                        .map_err(|e| e.to_string())
                     },
                 )))
             }
@@ -1026,46 +1049,66 @@ fn evidence_position(ids: &mut Vec<Id>, id: Id) -> usize {
 
 fn developer_storage(
     scan: &Arc<Scan>,
+    report: &open_gdu::workspace::catalog::Catalog,
     duplicates: Option<&open_gdu::duplicates::Report>,
     docker: Option<Value>,
+    models_only: bool,
     cancel: &AtomicBool,
 ) -> Result<Evidence> {
-    use open_gdu::workspace::catalog::{Catalog, Module, build};
-    let report = build(&scan.index, &scan.settings.workspace_rules, cancel)?;
+    use open_gdu::workspace::catalog::{Catalog, Kind, Module, model_format};
+    let belongs = |provider| !models_only || report.provider(provider).1 == Module::Models;
     let mut ids = Vec::new();
     let mut samples = std::collections::HashSet::new();
+    let mut formats = std::collections::BTreeMap::new();
     for row in &report.entries {
-        if ids.len() >= 20 {
+        if !models_only && ids.len() == 20 {
             break;
         }
-        if !row.kind.private() && Catalog::is_builtin(row.provider) && samples.insert(row.provider)
+        if !belongs(row.provider) {
+            continue;
+        }
+        if models_only
+            && row.kind == Kind::Weight
+            && let Some(format) = model_format(scan.index.label(row.id))
+        {
+            *formats.entry(format).or_insert(0_u64) += 1;
+        }
+        if ids.len() < 20
+            && !row.kind.private()
+            && Catalog::is_builtin(row.provider)
+            && samples.insert(row.provider)
         {
             ids.push(row.id);
         }
     }
-    let providers = report.providers.iter().filter(|&(&id, _)| Catalog::is_builtin(id))
+    let providers = report.providers.iter().filter(|&(&id, _)| belongs(id) && Catalog::is_builtin(id))
         .map(|(&id, footprint)| {
             let (name, module) = report.provider(id);
             json!({"provider": name, "workspace": module.label(), "allocated_bytes": footprint.allocated,
                 "logical_bytes": footprint.apparent, "indexed_files": footprint.files})
         }).collect::<Vec<_>>();
-    let modules = Module::ALL.map(|module| {
+    let modules: Vec<_> = Module::ALL.into_iter().filter(|&module| !models_only || module == Module::Models).map(|module| {
         let footprint = report.modules[module as usize];
         json!({"workspace": module.label(), "allocated_bytes": footprint.allocated, "indexed_files": footprint.files})
-    });
+    }).collect();
     let duplicate_items = duplicates.map(|report| {
         ids.iter()
             .filter(|&id| report.membership.contains_key(id))
             .count()
     });
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "Local inventory read cancelled"
+    );
     Ok(Evidence::indexed(
         scan,
         ids,
         json!({
             "workspaces":modules, "providers":providers, "docker_guest_summary":docker,
+            "recognized_model_weight_formats":models_only.then_some(formats),
             "source":"GDU index with local ecosystem markers",
             "verified_duplicates_in_sample":duplicate_items,
-            "note":"File allocation is measured. Provider roles are inferred. Private coding histories, configuration and credentials are excluded from representative references. Active usage and recoverable allocation require separate evidence."
+            "note":"File allocation is measured. Provider roles are inferred. File formats do not establish an open-weight license, a loadable model, or runtime activity. Private coding histories, configuration and credentials are excluded from representative references. Recoverable allocation requires separate evidence."
         }),
     ))
 }
@@ -1327,6 +1370,10 @@ mod tests {
         assert!(work.data.to_string().contains("AI models"));
         assert!(!work.data.to_string().contains("withheld-name"));
         assert!(work.data["docker_guest_summary"].is_null());
+        let models = await_result(app.run_assistant_tool(&ctx, Tool::Models, &refs).unwrap());
+        assert_eq!(models.data["recognized_model_weight_formats"]["GGUF"], 1);
+        assert_eq!(models.data["workspaces"].as_array().unwrap().len(), 1);
+        assert!(!models.data.to_string().contains("withheld-name"));
         let work = await_result(
             app.run_assistant_tool(
                 &ctx,

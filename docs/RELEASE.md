@@ -1,3 +1,7 @@
+## Open-GDU 0.13.0 source release
+
+Explore now includes cleanup suggestions and verified duplicate groups. The Cleanup Basket shows verified removal outcomes across windows and restarts. The AI Assistant offers contextual question templates backed by Open-GDU’s built-in MCP tools. Follow the [source installation instructions](../README.md#run-on-macos).
+
 ## Open-GDU 0.12.2 source release
 
 Open the intelligence shortcuts in Overview to investigate recent growth, developer projects, local models and unresolved security findings. This version also includes the interactive macOS storage popover. Follow the [source installation instructions](../README.md#run-on-macos) to build locally on Apple Silicon or Intel.

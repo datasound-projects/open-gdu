@@ -272,6 +272,55 @@ pub fn read_basket() -> Result<Vec<crate::operations::Target>> {
         .context("Could not read the saved cleanup basket")
 }
 
+/// Recover a verified removal whose basket edit was interrupted or not yet seen by this window.
+pub fn reconcile_basket(
+    outcomes: &[crate::operations::Outcome],
+) -> Result<Vec<crate::operations::Target>> {
+    reconcile_basket_in(&data_dir()?, outcomes)
+}
+
+fn reconcile_basket_in(
+    dir: &Path,
+    outcomes: &[crate::operations::Outcome],
+) -> Result<Vec<crate::operations::Target>> {
+    use crate::{operations::Target, platform::volume_alias};
+    use std::{collections::HashSet, io::ErrorKind};
+
+    let _lock = storage_lock(dir, "basket.lock")?;
+    let basket = dir.join(BASKET_FILE);
+    if !read_settings_at(&dir.join("settings.json"))?
+        .retention
+        .remember_cleanup_queue
+    {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<Target> = read_bounded_at(&basket, QUEUE_LIMIT_BYTES)
+        .context("Could not read the saved cleanup basket")?;
+    let absent = |path: &Path| {
+        path.symlink_metadata()
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    };
+    let removed: HashSet<_> = outcomes
+        .iter()
+        .filter(|item| item.verified)
+        .map(|item| volume_alias(&item.path))
+        .filter(|path| {
+            path.parent().is_some_and(|parent| {
+                crate::platform::check_chain(parent).is_ok_and(|entry| entry.is_dir())
+            }) && absent(path)
+        })
+        .collect();
+    let original_count = entries.len();
+    entries.retain(|entry| {
+        let path = volume_alias(&entry.path);
+        !path.ancestors().any(|parent| removed.contains(parent)) || !absent(path)
+    });
+    if entries.len() != original_count {
+        write_limited(&basket, &entries, QUEUE_LIMIT_BYTES as u64)?;
+    }
+    Ok(entries)
+}
+
 pub type BasketEdits = HashMap<PathBuf, Option<crate::operations::Target>>;
 
 /// Keep concurrent edits to unrelated bookmarks inside the same locked transaction.
@@ -1759,6 +1808,56 @@ mod tests {
         assert!(saved["one"].recovery_reviewed_at.is_some());
         assert!(recoverable_record(&saved["two"]));
         assert_eq!(fs::read(&file).unwrap(), b"restored content");
+    }
+
+    #[test]
+    fn basket_reconciles_verified_absences_and_keeps_failures_and_replacements() {
+        use crate::operations::{Outcome, Target};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().canonicalize().unwrap();
+        let removed = dir.join("removed");
+        let child = removed.join("child");
+        let failed = dir.join("failed");
+        let replaced = dir.join("replacement");
+        fs::write(&replaced, b"new data at the same path").unwrap();
+        let entries = [&removed, &child, &failed, &replaced]
+            .into_iter()
+            .map(|path| Target::bookmark(path.clone(), 1, false, "Fixture".into()))
+            .collect::<Vec<_>>();
+        let basket = dir.join(BASKET_FILE);
+        write_limited(&basket, &entries, QUEUE_LIMIT_BYTES as u64).unwrap();
+        let outcome = |path: &Path, verified| Outcome {
+            at: 1,
+            path: path.to_owned(),
+            action: "Move to Trash".into(),
+            result: String::new(),
+            verified,
+            finder_witness: None,
+            recovery_reviewed_at: None,
+            journal_key: None,
+        };
+        let entries = reconcile_basket_in(
+            &dir,
+            &[
+                outcome(&removed, true),
+                outcome(&failed, false),
+                outcome(&replaced, true),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            entries
+                .into_iter()
+                .map(|item| item.path)
+                .collect::<Vec<_>>(),
+            [failed.clone(), replaced.clone()]
+        );
+        let stored: Vec<Target> = read_bounded_at(&basket, QUEUE_LIMIT_BYTES).unwrap();
+        assert_eq!(
+            stored.into_iter().map(|item| item.path).collect::<Vec<_>>(),
+            [failed, replaced]
+        );
     }
 
     #[test]
