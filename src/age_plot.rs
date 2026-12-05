@@ -1814,6 +1814,7 @@ mod tests {
             ..Default::default()
         };
         chart.sync(&rows);
+        let mut opened = None;
         let mut frame = |events| {
             ctx.run_ui(
                 RawInput {
@@ -1822,7 +1823,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    chart.clusters(
+                    if let Some(action) = chart.clusters(
                         ui,
                         &index,
                         &rows,
@@ -1834,7 +1835,9 @@ mod tests {
                             inventory_failed: false,
                         },
                         &Selection::default(),
-                    );
+                    ) {
+                        opened = Some(action);
+                    }
                 },
             )
         };
@@ -1866,9 +1869,18 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         find_text(
-            "undated.bin  ·  12 B",
+            "Demo.app · 16 B allocated · 2 items",
             vec![Event::PointerMoved(pos), button(true), button(false)],
         );
+        let Some(PlotAction::GroupMembers(groups, group)) = opened else {
+            panic!("Opening the group must supply members to the review table");
+        };
+        let names: std::collections::BTreeSet<_> = groups[group]
+            .members
+            .iter()
+            .map(|&id| index.label(id))
+            .collect();
+        assert_eq!(names, ["Demo.app", "undated.bin"].into_iter().collect());
         let drill = chart.drill.as_ref().unwrap();
         assert_eq!(
             (drill.summary().unwrap().bytes, drill.undated_bytes),
