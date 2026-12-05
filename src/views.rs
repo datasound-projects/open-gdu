@@ -2909,6 +2909,12 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
         Some(PlotAction::AgeBand(spatial, bounds, band)) => {
             app.select_age_region(ui.ctx(), spatial, bounds, true, Some(band));
         }
+        Some(PlotAction::GroupMembers(groups, at)) => {
+            app.select_chart_matches(ui.ctx(), false, None, move |_| {
+                Ok(groups[at].members.to_vec())
+            });
+        }
+        Some(PlotAction::ClearMatches) => app.clear_selection(),
         #[cfg(target_os = "macos")]
         Some(PlotAction::AskMembers(ids)) => {
             app.ask_ai(ui.ctx(), ids, "Explain what these group members have in common and what I should check before removing any.");

@@ -2,7 +2,7 @@
 
 ## 0.13.2
 
-- Size over time opens chart matches in the results table, with separate views for all results and checked items. Age bands can be combined or cleared individually. Sorting and filters keep the table and selection aligned.
+- Size over time opens chart matches and relationship-group members in the results table, with separate views for all results and checked items. Age bands can be combined or cleared individually. Sorting and filters keep the table and selection aligned.
 - Chart and bulk selections leave protected paths, hard links and folders unchecked. Individual folder choices and cleanup actions use the existing filesystem review and confirmation checks.
 
 ## 0.13.1

@@ -1715,7 +1715,19 @@ impl App {
         additive: bool,
         band: Option<u8>,
     ) {
-        if self.view != View::Age || !self.age_actions_ready() {
+        self.select_chart_matches(ctx, additive, band, move |cancel| {
+            spatial.select(bounds, cancel)
+        });
+    }
+
+    pub(crate) fn select_chart_matches(
+        &mut self,
+        ctx: &Context,
+        additive: bool,
+        band: Option<u8>,
+        ids: impl FnOnce(&AtomicBool) -> Result<Vec<Id>, String> + Send + 'static,
+    ) {
+        if self.view != View::Age || !self.rows_current() {
             return;
         }
         self.close_finder_review();
@@ -1738,7 +1750,7 @@ impl App {
             ctx,
             "Selecting files in chart",
             move |cancel, _| {
-                let ids = spatial.select(bounds, cancel)?;
+                let ids = ids(cancel)?;
                 let (selected, matches) = if bands & change != 0 {
                     (current.without(ids.clone()), matches.without(ids))
                 } else {
@@ -3277,12 +3289,14 @@ impl App {
         }
         let index = self.scan.as_ref().expect("current scan").index.clone();
         let observed = self.observed_categories.clone();
-        let spatial =
-            if reordered_only && filter.date_field == open_gdu::analytics::DateField::Modified {
-                self.files.rows.spatial.clone()
-            } else {
-                None
-            };
+        let spatial = if reordered_only
+            && self.files.requested.is_some()
+            && filter.date_field == open_gdu::analytics::DateField::Modified
+        {
+            self.files.rows.spatial.clone()
+        } else {
+            None
+        };
         let verified = self.dup.clone().filter(|_| filter.duplicates_only);
         self.selection_anchor = None;
         self.files.chart_job = None;

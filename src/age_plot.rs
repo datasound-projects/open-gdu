@@ -195,6 +195,8 @@ pub enum PlotAction {
     Click(Id),
     Select(Arc<Spatial>, Bounds),
     AgeBand(Arc<Spatial>, Bounds, u8),
+    GroupMembers(Arc<Vec<Cluster>>, usize),
+    ClearMatches,
     Explore(Id),
     Snapshot(usize),
     LoadApplications,
@@ -385,6 +387,7 @@ impl AgePlot {
             inventory_failed,
         } = relationship_sources;
         let previous = self.dimension;
+        let previous_group = self.cluster;
         ui.horizontal_wrapped(|ui| {
             eframe::egui::ComboBox::from_id_salt("relationship-dimension")
                 .selected_text(self.dimension.label())
@@ -413,6 +416,9 @@ impl AgePlot {
             self.cluster_error = None;
             self.clear_cluster();
             self.update_limits(true);
+        }
+        if previous_group.is_some() && self.cluster.is_none() {
+            return Some(PlotAction::ClearMatches);
         }
         if matches!(
             self.dimension,
@@ -516,7 +522,7 @@ impl AgePlot {
         let action = match action {
             Some(PlotAction::Cluster(at)) => {
                 self.start_drill(ui, index.clone(), rows, by, at);
-                None
+                Some(PlotAction::GroupMembers(groups.clone(), at))
             }
             action => action,
         };
@@ -605,6 +611,7 @@ impl AgePlot {
                 });
             if let Some(at) = chosen {
                 self.start_drill(ui, index.clone(), rows, by, at);
+                return Some(PlotAction::GroupMembers(groups, at));
             }
             action
         }
