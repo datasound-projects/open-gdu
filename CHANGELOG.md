@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.13.3
+
+- Rename Data Science to Datasets under Explore → Developer & AI. Existing snapshots still support provider growth comparisons.
+- Includes the synchronized Size over time selection and the Cleanup Basket safety and recovery improvements detailed below.
+
+## 0.13.2
+
+- Size over time opens chart matches and relationship-group members in the results table, with separate views for all results and checked items. Age bands can be combined or cleared individually. Sorting and filters keep the table and selection aligned.
+- Chart and bulk selections leave protected paths, hard links and folders unchecked. Individual folder choices and cleanup actions use the existing filesystem review and confirmation checks.
+
+## 0.13.1
+
+- Cleanup tracks validation, authorization, processing and verification per item, and reports mixed outcomes independently. Verified removals clear the basket. Failures, changed paths and ambiguous results stay available for review.
+- The removal journal reconciles interrupted operations against stored filesystem evidence. Retries require fresh validation and confirmation. A Finder handoff records what can be verified at the original location.
+- Cleanup and Explore apply the same filesystem safety safeguards, including protected system and user Library data. Permanent deletion still requires typing `DELETE`.
+- The AI Assistant can inspect redacted basket states and propose entries through its built-in MCP tools. Only the user can add a proposal or authorize removal.
+- The release workflow checks dependencies and permissions, builds for Apple Silicon and Intel, and publishes the verified source installer with its SHA-256 checksum.
+
+## 0.13.0
+
+- The Cleanup Basket reconciles verified removals across windows and restarts. Failed operations and replacement files remain available for review.
+- Explore now contains Suggestions and Verified Duplicates. Cleanup opens on the Cleanup Basket, with Space target and Past actions alongside it.
+- The AI Assistant connects to the app through a built-in MCP endpoint and offers question templates for storage, cleanup, AI models, development resources and security. Local tool approval and evidence review still apply.
+- The assistant keeps status and cancellation visible while waiting for browser sign-in, and redraws when the status changes.
+- Cleanup, Explore, Duplicates and assistant recommendations share deletion classifications. Reviews protect credentials, app data and shared dependencies, check active use and mounted images, and require the signed-bundle review for standalone applications.
+- The macOS installer validates an existing bundle’s identity, ownership, signature and running state before replacing it.
+
 ## 0.12.2
 
 - The macOS release check now measures whether trashed files and retained APFS clones still occupy space while allowing for filesystem metadata changes.

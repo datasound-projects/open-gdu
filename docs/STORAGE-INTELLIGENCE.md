@@ -34,7 +34,7 @@ In **Preferences → Storage**, choose **Watch scanned locations** to receive ma
 2. For an eligible app, choose **Delete app…** and review the bundle path, identity, item count and allocated bytes. Quit the application first. An unreadable or stale file, protected descendant, link, registered package or known managed service can prevent removal.
 3. Choose **Move to Trash** on writable local APFS or Mac OS Extended volumes, or **Select in Finder** for Finder's review. Open-GDU records the outcome. Scan again when you want updated storage totals. The removal history identifies the original bundle path and the verified Trash destination for in-app moves.
 
-To choose either Trash or permanent deletion for a third-party app, add the bundle to **Cleanup → Review basket**. Quit it, check the bundle path and confirm the action.
+To choose either Trash or permanent deletion for a third-party app, add the bundle to **Cleanup → Cleanup Basket**. Quit it, check the bundle path and confirm the action.
 
 The direct uninstall workflow handles one signed and verifiable standalone bundle in `/Applications` or the user’s Applications folder. It leaves inferred caches, preferences, containers and personal data in place. For managed or receipt-installed software, use the vendor’s instructions. Spotlight visibility and Apple’s available metadata limit the inventory. Last-use, group-container ownership and arbitrary external service ownership are unavailable. Bundle allocation is an upper bound for recovery. Trash relocation alone may not increase free space.
 
@@ -57,7 +57,7 @@ Use **Explore → Developer & AI** to browse five modules and filter by provider
 | --- | --- |
 | AI coding tools | Codex, Claude Code, Cursor, Windsurf, Gemini CLI, GitHub Copilot, Cline, Roo Code, Aider and OpenCode paths. Histories, credentials, configuration, logs, caches and extensions have separate labels. |
 | AI models | Ollama, LM Studio, Hugging Face, MLX, llama.cpp, GPT4All and PyTorch store paths. Recognizes model extensions, shared blob stores, revision references and partial download candidates. |
-| Data science | Datasets, tables, notebooks, training checkpoints and MLflow or experiment folders. |
+| Datasets | Datasets, tables, notebooks, training checkpoints and MLflow or experiment folders. |
 | Development | Git and build manifests, source, package and environment directories, build artifacts and Xcode storage. |
 | Infrastructure | Docker, Podman, local Kubernetes, virtual machines, known virtual disks and database extensions. Docker runtime figures require the separate read-only Docker query. |
 

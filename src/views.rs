@@ -1,6 +1,6 @@
 use crate::{
     age_plot::{Mode as AgeMode, PlotAction, RelationshipSources},
-    app::{Action, App, Job, Projection, View, label, message},
+    app::{Action, AgeTable, App, Job, Projection, View, label, message},
     charts::*,
     visual::{self, dialog, full_card, line, paint_line, pane, progress, state},
 };
@@ -126,19 +126,19 @@ pub fn render(app: &mut App, ui: &mut Ui) {
             }
             if let Some(job) = &app.scan_job
                 && app.view != View::Applications
-                && !(app.view == View::Cleanup && app.cleanup_page != 0)
+                && !matches!(app.view, View::Cleanup | View::PastActions)
             {
                 crate::launch::loading(ui, job);
                 return;
             }
             section_navigation(app, ui);
-            if app.view == View::Cleanup && app.cleanup_page != 0 {
+            if matches!(app.view, View::Cleanup | View::PastActions) {
                 ScrollArea::vertical()
                     .id_salt("saved-cleanup")
                     .show(ui, |ui| {
                         if !app.history_ready(ui.ctx()) {
                             progress(ui, "Loading local history");
-                        } else if app.cleanup_page == 1 {
+                        } else if app.view == View::Cleanup {
                             queue(app, ui, scan.as_deref());
                         } else {
                             past_actions(app, ui);
@@ -162,7 +162,7 @@ pub fn render(app: &mut App, ui: &mut Ui) {
                     match app.view {
                         View::Overview
                         | View::Duplicates
-                        | View::Cleanup
+                        | View::Suggestions
                         | View::Rescue
                         | View::Workspace => {
                             let viewport_height = ui.available_height();
@@ -173,7 +173,7 @@ pub fn render(app: &mut App, ui: &mut Ui) {
                                     View::Workspace => crate::workspace_view::show(app, ui, scan),
                                     View::Overview => overview(app, ui, scan, viewport_height),
                                     View::Duplicates => crate::duplicate_view::show(app, ui, scan),
-                                    View::Cleanup => cleanup(app, ui, scan),
+                                    View::Suggestions => suggestions(app, ui, scan),
                                     View::Rescue => crate::rescue_view::show(app, ui, scan),
                                     _ => unreachable!(),
                                 });
@@ -181,6 +181,7 @@ pub fn render(app: &mut App, ui: &mut Ui) {
                         View::Explore => explore(app, ui, scan),
                         View::Age => space_age(app, ui, scan),
                         View::Applications => applications(app, ui, Some(scan)),
+                        View::Cleanup | View::PastActions => unreachable!(),
                         #[cfg(target_os = "macos")]
                         View::Cybersecurity => unreachable!(),
                     }
@@ -232,7 +233,7 @@ fn nav_icon(ui: &Ui, center: Pos2, view: View, color: Color32) {
                 stroke,
             ));
         }
-        View::Age | View::Workspace => {
+        View::Age | View::Workspace | View::Suggestions => {
             p.line_segment([center + vec2(-6., -6.), center + vec2(-6., 6.)], stroke);
             p.line_segment([center + vec2(-6., 6.), center + vec2(7., 6.)], stroke);
             for (x, y) in [(-3., 2.), (1., -1.), (5., -4.)] {
@@ -248,7 +249,7 @@ fn nav_icon(ui: &Ui, center: Pos2, view: View, color: Color32) {
             p.line_segment([center + vec2(-3., 0.), center + vec2(3., 0.)], stroke);
             p.line_segment([center + vec2(0., -3.), center + vec2(0., 3.)], stroke);
         }
-        View::Cleanup => {
+        View::Cleanup | View::PastActions => {
             p.rect_stroke(box_((-5., -3.), (10., 9.)), 1, stroke, StrokeKind::Inside);
             p.line_segment([center + vec2(-7., -4.), center + vec2(7., -4.)], stroke);
             p.line_segment([center + vec2(-2., -6.), center + vec2(2., -6.)], stroke);
@@ -534,6 +535,8 @@ fn section_navigation(app: &mut App, ui: &mut Ui) {
                     (View::Age, "Size over time"),
                     (View::Applications, "Applications"),
                     (View::Workspace, "Developer & AI"),
+                    (View::Suggestions, "Suggestions"),
+                    (View::Duplicates, "Verified Duplicates"),
                 ] {
                     if ui.selectable_label(app.view == view, label).clicked() {
                         app.change_view(view, ui.ctx());
@@ -543,27 +546,29 @@ fn section_navigation(app: &mut App, ui: &mut Ui) {
         }
         View::Cleanup => {
             title(ui, "Cleanup");
-            ui.horizontal_wrapped(|ui| {
-                for (view, page, caption) in [
-                    (View::Cleanup, 0, "Suggestions".into()),
-                    (View::Duplicates, 0, "Verified duplicates".into()),
-                    (View::Rescue, 0, "Space target".into()),
-                    (
-                        View::Cleanup,
-                        1,
-                        format!("Review basket ({})", app.cleanup_review.basket.len()),
-                    ),
-                    (View::Cleanup, 2, "Past actions".into()),
+            let controls = |ui: &mut Ui| {
+                for (view, caption) in [
+                    (View::Cleanup, "Cleanup Basket"),
+                    (View::Rescue, "Space target"),
+                    (View::PastActions, "Past actions"),
                 ] {
-                    let active =
-                        app.view == view && (view != View::Cleanup || app.cleanup_page == page);
-                    if ui.selectable_label(active, caption).clicked() && !active {
-                        app.clear_visible_selection();
+                    if ui.selectable_label(app.view == view, caption).clicked() {
                         app.change_view(view, ui.ctx());
-                        app.cleanup_page = page;
                     }
                 }
-            });
+            };
+            if ui.available_width() >= 710.0 {
+                egui::Panel::left("cleanup-navigation")
+                    .exact_size(165.0)
+                    .resizable(false)
+                    .frame(Frame::new().fill(BASE).inner_margin(Margin {
+                        right: 12,
+                        ..Default::default()
+                    }))
+                    .show(ui, controls);
+            } else {
+                ui.horizontal_wrapped(controls);
+            }
         }
         _ => return,
     }
@@ -648,7 +653,7 @@ fn header(app: &mut App, ui: &mut Ui) {
             scan_controls(app, ui);
             last_scan_badge(ui, app.scan.as_deref());
             #[cfg(target_os = "macos")]
-            if (app.view == View::Overview || (app.view == View::Cleanup && app.cleanup_page == 0))
+            if matches!(app.view, View::Overview | View::Suggestions)
                 && app.current_removal_count() > 0
             {
                 let count = app.current_removal_count();
@@ -853,8 +858,8 @@ fn status(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                         | View::Rescue
                         | View::Duplicates
                         | View::Workspace
-                ) || (app.view == View::Cleanup && app.cleanup_page == 0)
-                {
+                        | View::Suggestions
+                ) {
                     return;
                 }
                 if job.cancelling() {
@@ -1146,8 +1151,7 @@ fn overview(app: &mut App, ui: &mut Ui, scan: &Scan, viewport_height: f32) {
                 ))
                 .clicked()
         {
-            app.change_view(View::Cleanup, ui.ctx());
-            app.cleanup_page = 0;
+            app.change_view(View::Suggestions, ui.ctx());
         }
         let errors = summary.errors.len();
         let caption = if errors > 0 {
@@ -1963,7 +1967,7 @@ fn explore(app: &mut App, ui: &mut Ui, scan: &Scan) {
     file_tools(app, ui, index);
     ui.add_space(4.0);
     app.update_rows(ui.ctx());
-    let reveal = if app.files.job.is_none() {
+    let reveal = if !app.files.updating() {
         app.reveal_row.take()
     } else {
         None
@@ -2043,10 +2047,14 @@ fn file_tools(app: &mut App, ui: &mut Ui, index: &Index) {
         }
         if cfg!(target_os = "macos")
             && !app.selected.is_empty()
-            && action_button(ui, "Move to Trash…", app.finder_review_ready())
-                .on_disabled_hover_text("Select files or folders from a current scan.")
-                .on_hover_text("Review explicitly selected items · ⌘Delete")
-                .clicked()
+            && action_button(
+                ui,
+                "Move to Trash…",
+                app.finder_review_ready() && app.age_actions_ready(),
+            )
+            .on_disabled_hover_text("Select files or folders from a current scan.")
+            .on_hover_text("Review explicitly selected items · ⌘Delete")
+            .clicked()
         {
             app.review_selected(ui.ctx(), Method::Trash);
         }
@@ -2054,11 +2062,23 @@ fn file_tools(app: &mut App, ui: &mut Ui, index: &Index) {
             && action_button(
                 ui,
                 "Add to cleanup",
-                !app.stale && app.cleanup_job_label().is_none(),
+                !app.stale
+                    && app.cleanup_job_label().is_none()
+                    && app.age_actions_ready()
+                    && (app.view != View::Age
+                        || app.selected.len() <= crate::selection::BASKET_LIMIT),
+            )
+            .on_disabled_hover_text(
+                "Wait for the current results or narrow the selection to fit the Cleanup Basket.",
             )
             .clicked()
         {
-            app.bookmark_ids(ui.ctx(), app.selected.shared_ids(), "Selected in Explore");
+            let reason = if app.view == View::Age {
+                "Selected in Size over time"
+            } else {
+                "Selected in Explore"
+            };
+            app.bookmark_ids(ui.ctx(), app.selected.shared_ids(), reason);
         }
     });
     if app.show_explorer_filters {
@@ -2096,12 +2116,12 @@ fn explore_filters(app: &mut App, ui: &mut Ui, index: &Index) {
             });
             sort_picker(ui, "explore-sort", &mut app.files.filter.sort);
             kind_picker(ui, "explore-kind", &mut app.files.filter.kind);
-        let selectable = app.files.job.is_none()
+        let selectable = !app.files.updating()
             && app.selection_merge.is_none()
             && !app.files.rows.ids.is_empty()
             && !app.stale
             && app.scan_job.is_none();
-        if action_button(ui, "Select results", selectable)
+        if app.view != View::Age && action_button(ui, "Select results", selectable)
             .on_hover_text("Add all matching rows · ⌘A")
             .clicked()
         {
@@ -2242,7 +2262,7 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
         if total < 480.0 { 68.0 } else { 90.0 },
         if total >= 565.0 { 82.0 } else { 0.0 },
         if total >= 430.0 { 95.0 } else { 0.0 },
-        if total >= 730.0 { 48.0 } else { 0.0 },
+        if total >= 730.0 { 64.0 } else { 0.0 },
     ];
     let category_width = if total >= 675.0 {
         (total * 0.19).clamp(98.0, 230.0)
@@ -2261,13 +2281,24 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
     let filter = &app.files.filter;
     let by_access = filter.date_field == DateField::Accessed;
     let by_creation = filter.date_field == DateField::Created
-        || matches!(filter.sort, Sort::CreatedOldest | Sort::CreatedNewest);
+        || (!age && matches!(filter.sort, Sort::CreatedOldest | Sort::CreatedNewest));
+    let age_at = app
+        .scan
+        .as_ref()
+        .and_then(|scan| platform::unix_seconds(Some(scan.started_at)));
     let labels = [
         ("NAME", Some(Sort::Name)),
         ("ALLOCATED", Some(Sort::Largest)),
         ("APPARENT", None),
         if by_creation {
-            ("CREATED UTC", Some(Sort::CreatedNewest))
+            (
+                "CREATED UTC",
+                Some(if age {
+                    Sort::Newest
+                } else {
+                    Sort::CreatedNewest
+                }),
+            )
         } else if by_access {
             ("ACCESSED UTC", Some(Sort::Newest))
         } else {
@@ -2275,7 +2306,7 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
         },
         (
             "AGE",
-            Some(if by_creation {
+            Some(if by_creation && !age {
                 Sort::CreatedOldest
             } else {
                 Sort::Oldest
@@ -2363,7 +2394,7 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
             filter.sort = sort;
         }
     }
-    if app.files.job.is_some() {
+    if app.files.updating() {
         full_card(ui, |ui| {
             progress(ui, "Updating results");
             if !age
@@ -2390,30 +2421,52 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
         state(ui, "Could not apply filters", error);
         return;
     }
-    let rows = &app.files.rows.ids;
+    let Some(rows) = app.visible_file_rows() else {
+        progress(ui, "Preparing chart results");
+        return;
+    };
     if rows.is_empty() {
-        state(
-            ui,
-            "No matching items",
-            "Change the filters, search text or selected folder.",
-        );
+        let (title, help) = match app.age_table() {
+            AgeTable::Selected if age => (
+                "No items selected",
+                "Switch to all results or chart matches to select items.",
+            ),
+            AgeTable::Matches if age => (
+                "No chart matches in these results",
+                "Adjust the chart, filters or search.",
+            ),
+            _ => (
+                "No matching items",
+                "Change the filters, search text or selected folder.",
+            ),
+        };
+        state(ui, title, help);
         return;
     }
-    let groups = &app.files.rows.groups;
-    let header_rows = &app.files.rows.headers;
+    let (groups, header_rows) = app.visible_file_groups();
     ui.spacing_mut().item_spacing.y = 2.0;
     let tree = !age
         && app.search.trim().is_empty()
         && app.category.is_none()
         && app.files.filter.hierarchical();
-    let show_location = !tree && !age && total >= 420.0;
+    let show_location = !tree && total >= 420.0;
     let row_height = if show_location { 39.0 } else { 29.0 };
     let base_folder = app.scope_folder(index);
     let mut toggle_folder = None;
+    let mut age_folder = None;
     let max_height = (ui.available_height() - 24.0).max(37.0);
     let row_total = rows.len() + groups.len();
+    let row_count = rows.len();
     let mut scroll = ScrollArea::vertical()
-        .id_salt(if age { "age-table" } else { "explore-table" })
+        .id_salt(if age {
+            match app.age_table() {
+                AgeTable::All => "age-table",
+                AgeTable::Matches => "age-matches",
+                AgeTable::Selected => "age-selected",
+            }
+        } else {
+            "explore-table"
+        })
         .max_height(max_height)
         .auto_shrink([false, false]);
     if let Some(position) = reveal.and_then(|id| rows.iter().position(|&row| row == id)) {
@@ -2482,6 +2535,8 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
                 vec2(19., ui.spacing().interact_size.y),
             );
             let mut checked = is_selected;
+            let selectable =
+                !age || ((is_selected || app.age_item_selectable(id)) && app.age_actions_ready());
             // Keep the overlay widget from advancing the virtual table's row cursor.
             let mut checkbox = ui.new_child(
                 egui::UiBuilder::new()
@@ -2489,8 +2544,25 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
                     .id_salt(("select-entry", id)),
             );
             let check = checkbox
-                .add(egui::Checkbox::without_text(&mut checked))
-                .on_hover_text("Include or remove this item from Selection");
+                .add_enabled(selectable, egui::Checkbox::without_text(&mut checked))
+                .on_hover_text(if age && n.folder {
+                    "Check or uncheck this folder and its contents"
+                } else {
+                    "Include or remove this item from Selection"
+                })
+                .on_disabled_hover_text(
+                    "This item is unavailable for cleanup selection. You can still inspect it.",
+                );
+            if age {
+                check.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::CheckBox,
+                        selectable,
+                        is_selected,
+                        format!("Select {}", index.label(id)),
+                    )
+                });
+            }
             let mut left = rect.left() + CHECK_COLUMN;
             let parent = n
                 .parent
@@ -2581,7 +2653,15 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
                 size(n.a.allocated),
                 size(n.a.apparent),
                 date(timestamp),
-                age_days(timestamp).map_or_else(|| "—".into(), |d| format!("{d}d")),
+                timestamp
+                    .and_then(|stamp| {
+                        age_at
+                            .map(|at| {
+                                at.saturating_sub(stamp).max(0) as u64 / open_gdu::model::DAY as u64
+                            })
+                            .or_else(|| age_days(Some(stamp)))
+                    })
+                    .map_or_else(|| "—".into(), |d| format!("{d}d")),
                 index.category(app.category_for(index, id)).into(),
             ];
             for (i, value) in values.into_iter().enumerate() {
@@ -2638,11 +2718,15 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
             if check.changed() {
                 click = Some((id, position, true, range));
             } else if r.double_clicked() {
-                action = Some(if n.folder {
-                    Action::Explore(id)
+                if age && n.folder {
+                    age_folder = Some(id);
                 } else {
-                    Action::Preview(id)
-                });
+                    action = Some(if n.folder {
+                        Action::Explore(id)
+                    } else {
+                        Action::Preview(id)
+                    });
+                }
             } else if r.clicked() {
                 click = Some((id, position, multi, range));
             }
@@ -2657,7 +2741,9 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
             }
         }
     });
-    if let Some(id) = toggle_folder {
+    if let Some(id) = age_folder {
+        app.open_age_folder(index, id);
+    } else if let Some(id) = toggle_folder {
         let expanded = std::sync::Arc::make_mut(&mut app.files.filter.expanded);
         if !expanded.remove(&id) {
             expanded.insert(id);
@@ -2670,8 +2756,8 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
     }
     ui.label(label(
         format!(
-            "{} matched · {} selected",
-            commas(app.files.rows.ids.len()),
+            "{} shown · {} selected",
+            commas(row_count),
             commas(app.selected.len())
         ),
         MUTED,
@@ -2697,11 +2783,16 @@ fn native_category_picker(ui: &mut Ui, id: &str, selection: &mut Option<&'static
 fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
     let index = &scan.index;
     let mut plot = app.age_plot.take().unwrap_or_default();
+    plot.age_at = platform::unix_seconds(Some(scan.started_at));
     file_tools(app, ui, index);
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("age-dates")
             .selected_text(if plot.elapsed {
-                "Elapsed age"
+                match app.files.filter.date_field {
+                    DateField::Modified => "Since modification",
+                    DateField::Created => "Since creation",
+                    DateField::Accessed => "Since last access",
+                }
             } else {
                 app.files.filter.date_field.label()
             })
@@ -2755,92 +2846,161 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
         }
     });
     app.update_rows(ui.ctx());
-    let action = full_card(ui, |ui| {
-        if let Some(error) = &app.files.chart_error {
-            ui.label(error);
-            if ui.button("Retry chart").clicked() {
-                app.files.chart_error = None;
-            }
-            return None;
-        }
-        if app.files.job.is_some()
-            || (app.files.rows.spatial.is_none() && app.files.error.is_none())
-        {
-            progress(ui, "Updating the storage map");
-            return None;
-        }
-        if app.files.error.is_some() {
-            return None;
-        }
-        plot.sync(&app.files.rows);
-        if plot.mode == AgeMode::Distribution {
-            let at = platform::unix_seconds(Some(scan.started_at)).unwrap_or(0);
-            plot.distribution(
-                ui,
-                at,
-                app.files.rows.ids.len(),
-                app.files.filter.date_field,
-            )
-        } else if plot.mode == AgeMode::Clusters {
-            plot.clusters(
-                ui,
-                index,
-                &app.files.rows,
-                app.files.filter.date_field,
-                RelationshipSources {
-                    rules: &app.settings.workspace_rules,
-                    duplicates: app.dup.clone(),
-                    applications: app.inventory.as_deref(),
-                    inventory_failed: app.inventory_error.is_some(),
-                },
-                &app.selected,
-            )
-        } else {
-            plot.map(
-                ui,
-                index,
-                &app.selected,
-                app.files.filter.date_field,
-                &[],
-                &app.files.rows,
-            )
-        }
-    });
+    let chart_height = (ui.available_height() - 238.0).max(92.0);
+    let action = ScrollArea::vertical()
+        .id_salt("age-chart-panel")
+        .max_height(chart_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_max_height(chart_height);
+            full_card(ui, |ui| {
+                if let Some(error) = &app.files.chart_error {
+                    ui.label(error);
+                    if ui.button("Retry chart").clicked() {
+                        app.files.chart_error = None;
+                    }
+                    return None;
+                }
+                if app.files.updating()
+                    || (app.files.rows.spatial.is_none() && app.files.error.is_none())
+                {
+                    progress(ui, "Updating the storage map");
+                    return None;
+                }
+                if app.files.error.is_some() {
+                    return None;
+                }
+                plot.sync(&app.files.rows);
+                if plot.mode == AgeMode::Distribution {
+                    let at = plot.age_at.unwrap_or_else(open_gdu::model::now);
+                    plot.distribution(
+                        ui,
+                        at,
+                        app.files.rows.ids.len(),
+                        app.files.filter.date_field,
+                        app.age_bands(),
+                        app.age_actions_ready(),
+                    )
+                } else if plot.mode == AgeMode::Clusters {
+                    plot.clusters(
+                        ui,
+                        index,
+                        &app.files.rows,
+                        app.files.filter.date_field,
+                        RelationshipSources {
+                            rules: &app.settings.workspace_rules,
+                            duplicates: app.dup.clone(),
+                            applications: app.inventory.as_deref(),
+                            inventory_failed: app.inventory_error.is_some(),
+                        },
+                        &app.selected,
+                    )
+                } else {
+                    plot.map(
+                        ui,
+                        index,
+                        &app.selected,
+                        app.files.filter.date_field,
+                        &[],
+                        &app.files.rows,
+                    )
+                }
+            })
+        })
+        .inner;
     app.age_plot = Some(plot);
     let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-    let reveal = match action {
+    match action {
         Some(PlotAction::Click(id)) => {
-            app.select(id, multi);
-            if !app.selected.contains(&id) {
-                app.focus = app.selected.ids().first().copied();
-            }
-            app.focus
+            app.choose_age_point(id, multi);
         }
         Some(PlotAction::Select(spatial, bounds)) => {
-            app.select_age_region(ui.ctx(), spatial, bounds, multi);
-            None
+            app.select_age_region(ui.ctx(), spatial, bounds, multi, None);
         }
+        Some(PlotAction::AgeBand(spatial, bounds, band)) => {
+            app.select_age_region(ui.ctx(), spatial, bounds, true, Some(band));
+        }
+        Some(PlotAction::GroupMembers(groups, at)) => {
+            app.select_chart_matches(ui.ctx(), false, None, move |_| {
+                Ok(groups[at].members.to_vec())
+            });
+        }
+        Some(PlotAction::ClearMatches) => app.clear_selection(),
         #[cfg(target_os = "macos")]
         Some(PlotAction::AskMembers(ids)) => {
             app.ask_ai(ui.ctx(), ids, "Explain what these group members have in common and what I should check before removing any.");
-            None
         }
         Some(PlotAction::Explore(id)) => {
-            app.open_explorer(index, id);
+            if index.get(id).folder {
+                app.open_age_folder(index, id);
+            } else {
+                app.action(ui.ctx(), Action::Preview(id));
+            }
             return;
         }
         Some(PlotAction::Snapshot(id)) => {
             app.select_history_range(id, None);
             app.show_snapshot = true;
-            None
         }
         Some(PlotAction::LoadApplications) => {
             app.load_inventory(ui.ctx());
-            None
         }
-        Some(PlotAction::Cluster(_)) | None => None,
-    };
+        Some(PlotAction::Cluster(_)) | None => (),
+    }
     ui.add_space(5.0);
+    ui.horizontal_wrapped(|ui| {
+        for (mode, title) in [
+            (AgeTable::All, "All results"),
+            (AgeTable::Matches, "Chart matches"),
+            (AgeTable::Selected, "Selected items"),
+        ] {
+            if mode == AgeTable::Matches && !app.has_age_matches() && app.age_table() != mode {
+                continue;
+            }
+            if ui
+                .selectable_label(app.age_table() == mode, title)
+                .clicked()
+            {
+                app.set_age_table(mode);
+            }
+        }
+        let can_select =
+            app.age_actions_ready() && app.visible_file_rows().is_some_and(|rows| !rows.is_empty());
+        if action_button(ui, "Select results", can_select)
+            .on_hover_text("Check eligible visible files · ⌘A")
+            .clicked()
+        {
+            app.select_results(ui.ctx());
+        }
+        if (!app.selected.is_empty() || app.has_age_matches() || app.age_bands() != 0)
+            && ui.button("Clear selection").clicked()
+        {
+            app.clear_selection();
+        }
+    });
+    if app.age_table() == AgeTable::Matches {
+        ui.label(label("Bulk selection checks eligible files. Check folders individually to include their contents.", MUTED, 10.5));
+    }
+    if !app.selected.is_empty() && app.age_actions_ready() {
+        let allocation = app.selection_totals.as_ref().map_or_else(
+            || "calculating allocation".into(),
+            |totals| format!("up to {} allocated", size(totals.upper_bound)),
+        );
+        ui.label(label(
+            format!(
+                "{} · {allocation}",
+                counted(app.selected.len(), "checked item", "checked items")
+            ),
+            SILVER,
+            11.0,
+        ));
+    }
+    app.prepare_age_table(ui.ctx());
+    let reveal = if app.visible_file_rows().is_some() && !app.files.updating() {
+        app.reveal_row.take()
+    } else {
+        None
+    };
     table(app, ui, index, true, reveal);
 }
 
@@ -3587,7 +3747,7 @@ fn cleanup_item_heading(
     opened
 }
 
-fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
+fn suggestions(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
     let index = &scan.index;
     full_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3778,6 +3938,9 @@ fn cleanup(app: &mut App, ui: &mut Ui, scan: &std::sync::Arc<Scan>) {
                 }
                 line(ui, display_path(index, id), MUTED, 11.)
                     .on_hover_text(index.path(id).display().to_string());
+                #[cfg(target_os = "macos")]
+                let title = open_gdu::operations::safety_classification(index, id).label();
+                #[cfg(not(target_os = "macos"))]
                 let title = if matched.confidence == "safe" {
                     "Rebuildable"
                 } else {
@@ -3918,8 +4081,8 @@ fn past_actions(app: &mut App, ui: &mut Ui) {
                     ui.label(label(
                         if entry.recovery_reviewed_at.is_some() {
                             "RECOVERY REVIEWED"
-                        } else if entry.verified {
-                            "VERIFIED"
+                        } else if entry.verified || entry.removal.is_some() {
+                            entry.state().label()
                         } else {
                             "NEEDS REVIEW"
                         },
@@ -3989,11 +4152,11 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         full_card(ui, |ui| {
             visual::notice(
                 ui,
-                "Your review basket is empty",
+                "Your Cleanup Basket is empty",
                 "Add files, folders or applications from Explore, or choose a cleanup suggestion.",
             );
-            if ui.button("Browse opportunities").clicked() {
-                app.cleanup_page = 0;
+            if ui.button("Browse suggestions").clicked() {
+                app.change_view(View::Suggestions, ui.ctx());
             }
             if ui.button("Open Explore").clicked() {
                 app.change_view(View::Explore, ui.ctx());
@@ -4002,8 +4165,28 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         return;
     }
     let mut method: Option<Method> = None;
+    let mut validate = false;
+    let mut reconcile = false;
     full_card(ui, |ui| {
         section(ui, "Selected for cleanup", "");
+        let active = app
+            .cleanup_review
+            .lifecycle
+            .as_ref()
+            .and_then(|batch| batch.try_lock().ok());
+        let counts =
+            open_gdu::operations::BasketCounts::of(app.cleanup_review.basket.entries().iter().map(
+                |item| crate::app::CleanupReview::lifecycle_for(item, active.as_deref()).state,
+            ));
+        drop(active);
+        ui.label(label(
+            format!(
+                "{} in basket · {} ready · {} blocked · {} failed · {} unresolved",
+                counts.total, counts.ready, counts.blocked, counts.failed, counts.unresolved
+            ),
+            SILVER,
+            12.0,
+        ));
         if scan.is_some_and(|s| s.no_delete) {
             ui.label(label(
                 "Removal is unavailable because the scan’s GDU policy could not be verified.",
@@ -4043,7 +4226,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
             let count = app.cleanup_review.checked.len();
             let review = &mut app.cleanup_review;
             let totals = review.selection_summary.get_or_insert_with(|| review.basket.totals(&review.checked));
-            ui.label(label(format!("{count} of {total} selected · {} recorded",size(totals.bytes)),SILVER,12.0))
+            ui.label(label(format!("{count} of {total} selected · Up to {} allocated",size(totals.bytes)),SILVER,12.0))
                 .on_hover_text("Each selected path counts once. Shared blocks, snapshots and Trash can retain the allocation.");
             if totals.covered > 0 { ui.weak(format!("{} covered by another selection",totals.covered)); }
             if totals.unmeasured > 0 { ui.weak(format!("{} unmeasured",totals.unmeasured)); }
@@ -4051,8 +4234,24 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         ui.horizontal_wrapped(|ui| {
             let count = app.cleanup_review.checked.len();
             let total = app.cleanup_review.basket.len();
-            let ready =
-                count != 0 && app.cleanup_job_label().is_none() && app.finder_review_ready();
+            let idle = app.cleanup_job_label().is_none()
+                && app.cleanup_review.reconciling.is_none()
+                && app.finder_review_job.is_none()
+                && app.finder_review_ready();
+            let ready = idle
+                && app.cleanup_review.basket.entries().iter().any(|item| {
+                    app.cleanup_review.checked.contains(&item.path)
+                        && item.lifecycle.state != open_gdu::operations::State::Reconciling
+                });
+            validate = ui
+                .add_enabled(ready, Button::new("Validate selection"))
+                .clicked();
+            reconcile = ui
+                .add_enabled(
+                    app.cleanup_review.reconciling.is_none() && !app.finder_pending(),
+                    Button::new("Recheck paths"),
+                )
+                .clicked();
             if cfg!(target_os = "macos") {
                 if ui
                     .add_enabled(ready, Button::new("Move to Trash…"))
@@ -4087,6 +4286,19 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
     });
     if let Some(method) = method {
         app.review_basket_selection(ui.ctx(), method);
+    } else if validate {
+        app.validate_basket_selection(ui.ctx());
+    } else if reconcile {
+        app.reconcile_cleanup_basket(ui.ctx());
+    }
+    if app.cleanup_review.reconciling.is_some() {
+        progress(ui, "Checking original paths");
+    }
+    if app.finder_review_job.is_some()
+        && app.finder_approval_job.is_none()
+        && ui.button("Cancel basket validation").clicked()
+    {
+        app.close_finder_review();
     }
     let mut inspect = None;
     let mut scan_location = None;
@@ -4101,6 +4313,8 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
         }
     });
     let items = review.basket.entries();
+    let lifecycle = review.lifecycle.clone();
+    let lifecycle = lifecycle.as_ref().and_then(|batch| batch.try_lock().ok());
     if review
         .sorted_basket
         .as_ref()
@@ -4129,7 +4343,7 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                 .min(ui.clip_rect().height())
                 .max(128.0),
         )
-        .show_rows(ui, 73.0, review.basket.len(), |ui, visible| {
+        .show_rows(ui, 87.0, review.basket.len(), |ui, visible| {
             for row in visible {
                 let entry = &items[order[row]];
                 let path = &entry.path;
@@ -4158,15 +4372,26 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                             review.checked.remove(path);
                         }
                     }
-                    let display = path.to_string_lossy().escape_debug().to_string();
-                    line(ui, &display, SILVER, 11.0).on_hover_text(&display);
+                    let absolute = path.to_string_lossy().escape_debug().to_string();
+                    let display = indexed.map_or_else(|| absolute.clone(), |(index, id)| display_path(index, id));
+                    line(ui, &display, SILVER, 11.0).on_hover_text(absolute);
                     let (status, color) = match indexed {
                         None => ("Outside this scan", AMBER),
                         #[cfg(target_os = "macos")]
-                        Some(_) if open_gdu::operations::basket_protected_location(path) => {
-                            ("Protected location", AMBER)
+                        Some((index, id)) if index.get(id).folder && open_gdu::inventory::review::standalone_location(path, dirs::home_dir().as_deref()) => {
+                            ("Application · verified Trash review required", SILVER)
                         }
-                        Some(_) if platform::cloud_location(path) => ("Synced location", AMBER),
+                        #[cfg(target_os = "macos")]
+                        Some((index, id)) => {
+                            use open_gdu::operations::SafetyClass;
+                            let class = open_gdu::operations::safety_classification(index, id);
+                            let color = match class {
+                                SafetyClass::Regenerable | SafetyClass::UserManaged => SILVER,
+                                _ => AMBER,
+                            };
+                            (class.label(), color)
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         Some((index, id))
                             if index.get(id).folder
                                 && path
@@ -4175,15 +4400,33 @@ fn queue(app: &mut App, ui: &mut Ui, scan: Option<&Scan>) {
                         {
                             ("Application bundle", SILVER)
                         }
+                        #[cfg(not(target_os = "macos"))]
                         Some(_) if let Some(kind) = platform::selected_data_kind(path) => {
                             (kind, SILVER)
                         }
+                        #[cfg(not(target_os = "macos"))]
                         Some((index, id)) if index.get(id).a.notreg => {
                             ("Link or special entry · checked during review", SILVER)
                         }
+                        #[cfg(not(target_os = "macos"))]
                         Some((index, id)) if index.get(id).folder => ("Folder", SILVER),
+                        #[cfg(not(target_os = "macos"))]
                         Some(_) => ("File", SILVER),
                     };
+                    let phase = crate::app::CleanupReview::lifecycle_for(entry, lifecycle.as_deref());
+                    ui.horizontal(|ui| {
+                        let phase_color = match phase.state {
+                            open_gdu::operations::State::Ready => GREEN,
+                            open_gdu::operations::State::Blocked | open_gdu::operations::State::Failed
+                            | open_gdu::operations::State::Missing | open_gdu::operations::State::Stale
+                            | open_gdu::operations::State::Reconciling => AMBER,
+                            _ => SILVER,
+                        };
+                        line(ui, phase.state.label(), phase_color, 11.0).on_hover_text(&phase.detail);
+                        if !phase.detail.is_empty() {
+                            line(ui, &phase.detail, SILVER, 11.0).on_hover_text(&phase.detail);
+                        }
+                    });
                     ui.horizontal(|ui| {
                         line(ui, format!("{status}   ·   {}", entry.reasons()), color, 11.0);
                         if indexed.is_none() && ui.small_button("Scan location…").on_hover_text("Choose this location in the scan picker. Your basket stays saved.").clicked() {
@@ -4713,9 +4956,10 @@ fn inspector_content(ui: &mut Ui, content: &Content, height: f32) {
 }
 
 fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
-    if app.finder_review_job.is_none()
-        && app.finder_review.is_none()
-        && app.finder_approval_job.is_none()
+    if app.basket_validation_only()
+        || app.finder_review_job.is_none()
+            && app.finder_review.is_none()
+            && app.finder_approval_job.is_none()
     {
         return;
     }
@@ -4739,6 +4983,10 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(if app.finder_approval_job.is_some() { "Processing the approved selection…" } else { "Checking the selected paths…" });
+                    if let Some(counts) = app.cleanup_review.batch_counts() {
+                        ui.weak(format!("{} processing · {} verifying · {} of {} finished",
+                            counts.processing(), counts.verifying(), counts.finished(), counts.total));
+                    }
                 });
             }
             Some(Err(error)) => {
@@ -4831,7 +5079,11 @@ fn finder_review_dialog(app: &mut App, ctx: &Context, index: &Index) {
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(Ok(batch)) = &app.finder_review {
-                let enabled = !permanent || app.finder_confirmation == "DELETE";
+                let saving = app.basket_review_waiting_for_save();
+                let enabled = (!permanent || app.finder_confirmation == "DELETE") && !saving;
+                if saving {
+                    ui.weak("Saving basket changes…");
+                }
                 #[cfg(target_os = "macos")]
                 if batch.can_remove_here() {
                     let caption = if permanent { "Delete permanently" } else { "Move to Trash" };
@@ -4898,8 +5150,11 @@ fn finder_outcomes(app: &mut App, ctx: &Context) {
             if ui.button("Verify original paths").clicked() { verify = true; }
             return;
         }
-        let verified = app.finder_outcomes.iter().filter(|result| result.verified).count();
-        ui.label(label(format!("{verified} of {} original paths verified absent", app.finder_outcomes.len()), WHITE, 13.0));
+        let outcomes = open_gdu::operations::BasketCounts::of(app.finder_outcomes.iter().map(|row| row.state()));
+        let counts = app.cleanup_review.latest_batch.filter(|batch| batch.is_resolved()).unwrap_or(outcomes);
+        ui.label(label(format!("{} · {} completed · {} failed · {} blocked · {} unresolved · {} cancelled",
+            counts.batch_state().label(), counts.completed, counts.failed, counts.blocked, counts.unresolved, counts.cancelled), WHITE, 13.0));
+        ui.weak("Allocated sizes are estimates. Check Overview for current available space.");
         if app.scan_job.is_some() { ui.label("Refreshing the GDU scan…"); }
         ScrollArea::vertical().max_height(270.0).show_rows(ui, 51.0, app.finder_outcomes.len(), |ui, rows| {
             for row in rows {
@@ -4908,7 +5163,7 @@ fn finder_outcomes(app: &mut App, ctx: &Context) {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 ui.add(egui::Label::new(label(name.to_string_lossy().escape_debug().to_string(), WHITE, 11.0)).truncate())
                     .on_hover_text(path.to_string_lossy().escape_debug().to_string());
-                line(ui, &result.result, if result.verified { GREEN } else { AMBER }, 11.0)
+                line(ui, format!("{} · {}", result.state().label(), result.result), if result.verified { GREEN } else { AMBER }, 11.0)
                     .on_hover_text(&result.result);
             }
         });

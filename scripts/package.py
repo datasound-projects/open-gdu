@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,12 +31,36 @@ def staged_version(path):
 
 
 def existing_app(path, identifier):
-    if path.is_symlink() or path.exists():
-        info = path / "Contents/Info.plist"
-        if path.is_symlink() or not info.is_file() or plistlib.loads(info.read_bytes()).get("CFBundleIdentifier") != identifier:
-            raise SystemExit(f"Refusing to replace an unrelated bundle at {path}")
-        return True
-    return False
+    if not path.exists() and not path.is_symlink():
+        return False
+    contents = path / "Contents"
+    info_path = contents / "Info.plist"
+    binary = contents / "MacOS/open-gdu"
+    helper = contents / "Resources/gdu-classify"
+    for member in (path, contents, contents / "MacOS", contents / "Resources", info_path, binary, helper):
+        if member.is_symlink() or not member.exists() or member.stat().st_uid not in (0, os.geteuid()):
+            raise SystemExit(f"Refusing to replace an unrelated or unverified bundle at {path}")
+    try:
+        info = plistlib.loads(info_path.read_bytes())
+        version = info.get("CFBundleShortVersionString", "")
+        valid = (info.get("CFBundleIdentifier") == identifier
+                 and info.get("CFBundlePackageType") == "APPL"
+                 and info.get("CFBundleExecutable") == "open-gdu"
+                 and info.get("CFBundleVersion") == version
+                 and isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version))
+    except (OSError, ValueError, AttributeError, plistlib.InvalidFileException):
+        valid = False
+    if not valid or not binary.is_file() or not helper.is_file():
+        raise SystemExit(f"Refusing to replace an unrelated or unverified bundle at {path}")
+    verified = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(path)], capture_output=True)
+    if verified.returncode:
+        raise SystemExit(f"Refusing to replace a bundle whose signature could not be verified at {path}")
+    open_files = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(binary), str(helper)], capture_output=True)
+    if open_files.stdout:
+        raise SystemExit("Quit Open-GDU and finish its scans before replacing it.")
+    if open_files.returncode != 1 or open_files.stderr:
+        raise SystemExit(f"Could not verify that the existing bundle is unused at {path}")
+    return True
 
 
 parser = ArgumentParser(description=__doc__)

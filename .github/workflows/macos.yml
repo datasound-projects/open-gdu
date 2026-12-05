@@ -23,6 +23,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Audit locked Rust dependencies
+        run: |
+          cargo +stable install cargo-audit --version 0.22.2 --locked
+          cargo +stable audit --no-yanked
       - name: Package the exact checkout
         id: package
         shell: bash
@@ -33,6 +37,14 @@ jobs:
           TZ=Asia/Tokyo bash scripts/release-source.sh "$RUNNER_TEMP/timezone-check" "$tag"
           cmp "$RUNNER_TEMP/source/Open-GDU.zip" "$RUNNER_TEMP/timezone-check/Open-GDU.zip"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ -n "$tag" ]]; then
+            awk -v heading="## ${tag#v}" '
+              $0 == heading { section = 1; next }
+              section && /^## / { exit }
+              section { print }
+            ' CHANGELOG.md > "$RUNNER_TEMP/source/release-notes.md"
+            grep -q '^-' "$RUNNER_TEMP/source/release-notes.md"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-source
@@ -80,12 +92,17 @@ jobs:
           rustup show active-toolchain
           python3 scripts/fetch-engine.py
           echo "RUSTFLAGS=--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/build/open-gdu" >> "$GITHUB_ENV"
+      - name: Audit the Go scanner
+        run: |
+          GOBIN="$RUNNER_TEMP" go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          cd engine
+          "$RUNNER_TEMP/govulncheck" ./...
       - name: Test
         run: |
           cargo fmt --all -- --check
-          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo clippy --release --locked --all-targets --all-features -- -D warnings
           (cd engine && go mod verify && test -z "$(gofmt -l .)" && go vet ./... && go test -race -c -o "$RUNNER_TEMP/gdu-tests")
-          cargo test --release --locked --no-run --message-format=json > "$RUNNER_TEMP/rust-test-build.jsonl"
+          cargo test --release --locked --all-features --no-run --message-format=json > "$RUNNER_TEMP/rust-test-build.jsonl"
           python3 scripts/test-isolated-macos.py --go "$RUNNER_TEMP/gdu-tests" --cargo-artifacts "$RUNNER_TEMP/rust-test-build.jsonl" --storage-checks --native-volume-checks
       - name: Build and verify package
         env:
@@ -129,11 +146,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TESTED_COMMIT: ${{ needs.source.outputs.commit }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           sha256sum --check SHA256SUMS
           # Refuse a tag that moved after checkout (lightweight or annotated).
           refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}")
           test "$(echo "$refs" | tail -1 | cut -f1)" = "$TESTED_COMMIT"
+          # A release commit must also be on the repository's default branch.
+          branch_status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$TESTED_COMMIT...$DEFAULT_BRANCH" --jq .status)
+          [[ "$branch_status" == ahead || "$branch_status" == identical ]]
+          printf '\nDownload Open-GDU.zip and follow the [macOS installation instructions](https://github.com/%s/blob/%s/README.md#run-on-macos) to build the app locally.\n' \
+            "$GITHUB_REPOSITORY" "$TESTED_COMMIT" >> release-notes.md
           gh release create "$GITHUB_REF_NAME" Open-GDU.zip SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Open-GDU ${GITHUB_REF_NAME#v}" \
-            --notes "Download Open-GDU.zip and follow the [macOS installation instructions](https://github.com/$GITHUB_REPOSITORY/blob/$TESTED_COMMIT/README.md#run-on-macos) to build the app locally."
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "Open-GDU ${GITHUB_REF_NAME#v}" --notes-file release-notes.md

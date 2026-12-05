@@ -268,23 +268,136 @@ pub const BASKET_FILE: &str = "cleanup-basket.json";
 pub const BASKET_LIMIT: usize = 10_000;
 
 pub fn read_basket() -> Result<Vec<crate::operations::Target>> {
-    read_bounded_at(&data_dir()?.join(BASKET_FILE), QUEUE_LIMIT_BYTES)
-        .context("Could not read the saved cleanup basket")
+    read_basket_at(&data_dir()?.join(BASKET_FILE))
 }
 
-pub type BasketEdits = HashMap<PathBuf, Option<crate::operations::Target>>;
+fn read_basket_at(path: &Path) -> Result<Vec<crate::operations::Target>> {
+    let mut entries: Vec<crate::operations::Target> = read_bounded_at(path, QUEUE_LIMIT_BYTES)
+        .context("Could not read the saved cleanup basket")?;
+    for entry in &mut entries {
+        entry.ensure_id();
+    }
+    Ok(entries)
+}
+
+/// Check the saved basket against one journal snapshot while no removal can start.
+pub fn reconcile_basket() -> Result<Vec<crate::operations::Target>> {
+    let dir = data_dir()?;
+    let Some(_removal) = try_removal_lock(&dir)? else {
+        return read_basket();
+    };
+    reconcile_basket_in(&dir, &operations_in(&dir)?)
+}
+
+fn reconcile_basket_in(
+    dir: &Path,
+    outcomes: &[crate::operations::Outcome],
+) -> Result<Vec<crate::operations::Target>> {
+    let _lock = storage_lock(dir, "basket.lock")?;
+    let basket = dir.join(BASKET_FILE);
+    if !read_settings_at(&dir.join("settings.json"))?
+        .retention
+        .remember_cleanup_queue
+    {
+        return Ok(Vec::new());
+    }
+    let mut entries = read_basket_at(&basket)?;
+    let original: Vec<_> = entries.iter().map(|item| item.lifecycle.clone()).collect();
+    crate::operations::reconcile_entries(&mut entries, outcomes, true);
+    if entries.len() != original.len()
+        || entries
+            .iter()
+            .zip(&original)
+            .any(|(item, original)| &item.lifecycle != original)
+    {
+        write_limited(&basket, &entries, QUEUE_LIMIT_BYTES as u64)?;
+    }
+    Ok(entries)
+}
+
+/// Reconcile an ephemeral basket without racing an operation in another window.
+pub fn reconcile_unsaved_basket(
+    entries: Vec<crate::operations::Target>,
+) -> Result<crate::operations::BasketReconciliation> {
+    let _lock = lock_removal()?;
+    let outcomes = operations()?;
+    Ok(crate::operations::BasketReconciliation::run(
+        entries,
+        &[],
+        &outcomes,
+        true,
+    ))
+}
+
+/// Bind the exact bookmarked identities to their journal keys before mutating
+/// any files. The caller holds the removal lock for the entire authorization.
+pub fn start_basket_operations(
+    authorization: &[crate::operations::Target],
+    remember: bool,
+) -> Result<()> {
+    if authorization.is_empty() || !remember {
+        return Ok(());
+    }
+    let dir = data_dir()?;
+    let _lock = storage_lock(&dir, "basket.lock")?;
+    if !read_settings_at(&dir.join("settings.json"))?
+        .retention
+        .remember_cleanup_queue
+    {
+        anyhow::bail!("Basket retention changed. Open the review again.");
+    }
+    let path = dir.join(BASKET_FILE);
+    let mut entries = read_basket_at(&path)?;
+    let approvals: HashMap<_, _> = authorization.iter().map(|item| (&item.id, item)).collect();
+    let mut matched = 0;
+    for item in &mut entries {
+        if let Some(approval) = approvals.get(&item.id) {
+            ensure!(
+                item.path == approval.path && !item.lifecycle.state.busy(),
+                "A saved basket item changed or is already being processed"
+            );
+            item.lifecycle = approval.lifecycle.clone();
+            matched += 1;
+        }
+    }
+    ensure!(
+        matched == authorization.len(),
+        "The saved basket changed. Reopen the review before removing files."
+    );
+    write_limited(&path, &entries, QUEUE_LIMIT_BYTES as u64)
+}
+
+#[derive(Clone)]
+pub enum BasketEdit {
+    Add(Box<crate::operations::Target>),
+    Dismiss(String),
+}
+
+pub type BasketEdits = HashMap<PathBuf, BasketEdit>;
+pub type BasketStates = HashMap<String, crate::operations::Lifecycle>;
 
 /// Keep concurrent edits to unrelated bookmarks inside the same locked transaction.
-pub fn update_basket(
+pub fn update_basket_states(
     edits: &BasketEdits,
+    states: &BasketStates,
     remember: bool,
 ) -> Result<Option<Vec<crate::operations::Target>>> {
-    update_basket_in(&data_dir()?, edits, remember)
+    write_basket_changes(&data_dir()?, edits, states, remember)
 }
 
+#[cfg(test)]
 fn update_basket_in(
     dir: &Path,
     edits: &BasketEdits,
+    remember: bool,
+) -> Result<Option<Vec<crate::operations::Target>>> {
+    write_basket_changes(dir, edits, &BasketStates::new(), remember)
+}
+
+fn write_basket_changes(
+    dir: &Path,
+    edits: &BasketEdits,
+    states: &BasketStates,
     remember: bool,
 ) -> Result<Option<Vec<crate::operations::Target>>> {
     let _lock = storage_lock(dir, "basket.lock")?;
@@ -299,25 +412,43 @@ fn update_basket_in(
     if !remember {
         return Ok(None);
     }
-    let stored: Vec<crate::operations::Target> = read_bounded_at(&path, QUEUE_LIMIT_BYTES)
-        .context("Could not update the saved cleanup basket")?;
-    if edits.is_empty() {
+    let stored = read_basket_at(&path)?;
+    if edits.is_empty() && states.is_empty() {
         return Ok(Some(stored));
     }
     let mut entries: BTreeMap<_, _> = stored
         .into_iter()
-        .map(|item| (item.path.clone(), item))
+        .map(|item| (crate::platform::volume_alias(&item.path).to_owned(), item))
         .collect();
     for (path, change) in edits {
-        if let Some(item) = change {
-            ensure!(&item.path == path, "Cleanup bookmark path mismatch");
-            let mut item = item.clone();
-            if let Some(previous) = entries.get(path) {
-                item.merge_evidence(previous);
+        let alias = crate::platform::volume_alias(path);
+        let previous = entries.get(alias);
+        if previous.is_some_and(|item| item.lifecycle.state.busy()) {
+            continue;
+        }
+        match change {
+            BasketEdit::Add(item) => {
+                ensure!(&item.path == path, "Cleanup bookmark path mismatch");
+                let mut item = (**item).clone();
+                item.ensure_id();
+                if let Some(previous) = previous {
+                    item.merge_evidence(previous);
+                }
+                entries.insert(alias.to_owned(), item);
             }
-            entries.insert(path.clone(), item);
-        } else {
-            entries.remove(path);
+            BasketEdit::Dismiss(id) => {
+                if previous.is_some_and(|item| item.id == *id) {
+                    entries.remove(alias);
+                }
+            }
+        }
+    }
+    for item in entries.values_mut() {
+        if let Some(state) = states.get(&item.id)
+            && !item.lifecycle.state.busy()
+            && item.lifecycle.at < state.at
+        {
+            item.lifecycle = state.clone();
         }
     }
     ensure!(
@@ -1500,6 +1631,18 @@ fn recover_journal_tail(path: &Path) -> Result<()> {
 }
 
 pub fn local_recovery_pending(outcome: &crate::operations::Outcome) -> bool {
+    if outcome.recovery_reviewed_at.is_none()
+        && outcome.removal.as_ref().is_some_and(|trace| {
+            matches!(
+                trace.phase.state,
+                crate::operations::State::Processing
+                    | crate::operations::State::Verifying
+                    | crate::operations::State::Reconciling
+            )
+        })
+    {
+        return true;
+    }
     outcome.recovery_reviewed_at.is_none()
         && !outcome.verified
         && outcome.finder_witness.is_none()
@@ -1527,11 +1670,36 @@ fn acknowledge_local_recovery_at(dir: &Path, key: &str) -> Result<()> {
         local_recovery_pending(outcome),
         "This record has no pending local recovery"
     );
+    if let Some(trace) = &outcome.removal
+        && trace.phase.state == crate::operations::State::Reconciling
+    {
+        use crate::operations::State;
+        match trace.witness.observe(&outcome.path) {
+            Ok(true) => outcome.transition(State::Missing, "Recovery reviewed. The original path is absent, and the removal outcome remains unverified.")?,
+            Ok(false) => outcome.transition(State::Failed, "Recovery reviewed. The original item remains in place. Validate it again to retry.")?,
+            Err(_) => (),
+        }
+    }
     outcome.recovery_reviewed_at = Some(crate::model::now());
     let limit = read_settings_at(&dir.join("settings.json"))?
         .retention
         .journal_entries;
     rewrite_journal(&path, entries, limit, Some(key))
+}
+
+fn removal_reservations(journal: &Path) -> Result<HashSet<String>> {
+    Ok(read_basket_at(&journal.with_file_name(BASKET_FILE))?
+        .into_iter()
+        .filter(|item| {
+            matches!(
+                item.lifecycle.state,
+                crate::operations::State::Processing
+                    | crate::operations::State::Verifying
+                    | crate::operations::State::Reconciling
+            )
+        })
+        .filter_map(|item| item.lifecycle.operation)
+        .collect())
 }
 
 fn rewrite_journal(
@@ -1542,12 +1710,13 @@ fn rewrite_journal(
 ) -> Result<()> {
     use std::io::Write;
     let limit = usize::from(limit.clamp(32, 4096));
+    let reserved = removal_reservations(path)?;
     let mut required = Vec::new();
     let mut completed = Vec::new();
     let mut required_bytes = 0;
     let mut required_completed = 0;
     for (key, outcome) in entries.into_iter().rev() {
-        let recovery = recoverable_record(&outcome);
+        let recovery = recoverable_record(&outcome) || reserved.contains(&key);
         let keep = recovery || new_record == Some(key.as_str());
         if !keep && completed.len() == limit {
             continue;
@@ -1588,16 +1757,21 @@ fn rewrite_journal(
 }
 
 pub fn operations() -> Result<Vec<crate::operations::Outcome>> {
-    let dir = data_dir()?;
-    let _lock = storage_lock(&dir, "journal.lock")?;
-    Ok(read_journal(&dir.join(JOURNAL_NAME))?
+    operations_in(&data_dir()?)
+}
+
+fn operations_in(dir: &Path) -> Result<Vec<crate::operations::Outcome>> {
+    let _lock = storage_lock(dir, "journal.lock")?;
+    let mut outcomes: Vec<_> = read_journal(&dir.join(JOURNAL_NAME))?
         .into_iter()
         .rev()
         .map(|(key, mut outcome)| {
             outcome.journal_key = Some(key);
             outcome
         })
-        .collect())
+        .collect();
+    outcomes.sort_by_key(|outcome| std::cmp::Reverse(outcome.at));
+    Ok(outcomes)
 }
 
 pub fn validate_removal_journal() -> Result<()> {
@@ -1608,7 +1782,7 @@ pub fn reconcile_finder_handoffs() -> Result<()> {
     reconcile_finder_handoffs_at(&data_dir()?)
 }
 
-fn reconcile_finder_handoffs_at(dir: &Path) -> Result<()> {
+pub(crate) fn reconcile_finder_handoffs_at(dir: &Path) -> Result<()> {
     let Some(_removal_lock) = try_removal_lock(dir)? else {
         return Ok(());
     };
@@ -1618,6 +1792,52 @@ fn reconcile_finder_handoffs_at(dir: &Path) -> Result<()> {
     let mut entries = read_journal(&path)?;
     let mut updated = false;
     for outcome in entries.values_mut() {
+        use crate::operations::State;
+        if let Some(trace) = &outcome.removal {
+            let phase = trace.phase.state;
+            if outcome.recovery_reviewed_at.is_none()
+                && matches!(
+                    phase,
+                    State::Processing | State::Verifying | State::Reconciling
+                )
+            {
+                let observed = trace.witness.observe(&outcome.path);
+                let staged = trace.staged.as_ref().is_some_and(|path| {
+                    !path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
+                if phase != State::Verifying
+                    && trace.checked_mutation
+                    && phase == State::Reconciling
+                {
+                    outcome.transition(State::Verifying, "Rechecking the recorded removal")?;
+                }
+                let trace = outcome.removal.as_ref().expect("typed removal");
+                let finder = trace.finder;
+                let checked_mutation = trace.checked_mutation;
+                if outcome.state() == State::Verifying
+                    && outcome
+                        .verify("Recovered removal using the recorded filesystem evidence.")
+                        .is_ok()
+                {
+                    updated = true;
+                } else if finder && matches!(&observed, Ok(true)) {
+                    outcome.transition(State::Missing, "Original path is absent. Finder did not provide a verified removal outcome.")?;
+                } else if observed.is_ok_and(|missing| !missing) && !staged && !checked_mutation {
+                    outcome.transition(
+                        State::Cancelled,
+                        "Interrupted before removal. The reviewed item is still in place.",
+                    )?;
+                } else if outcome.state() != State::Reconciling {
+                    let detail = format!("Interrupted removal requires review. {}", outcome.result);
+                    outcome.transition(State::Reconciling, detail)?;
+                }
+                outcome.finder_witness = None;
+                updated |= phase != outcome.state();
+            }
+            continue;
+        }
         let Some(witness) = outcome.finder_witness.take() else {
             continue;
         };
@@ -1631,9 +1851,24 @@ fn reconcile_finder_handoffs_at(dir: &Path) -> Result<()> {
     }
     let limit = read_settings_at(&dir.join("settings.json"))
         .map_or(1024, |settings| settings.retention.journal_entries);
-    if updated || entries.len() > usize::from(limit.clamp(32, 4096)) {
-        rewrite_journal(&path, entries, limit, None)?;
+    if !updated {
+        let limit = usize::from(limit.clamp(32, 4096));
+        if entries.len() <= limit {
+            return Ok(());
+        }
+        let reserved = removal_reservations(&path)?;
+        if entries
+            .iter()
+            .filter(|(key, outcome)| !recoverable_record(outcome) && !reserved.contains(*key))
+            .take(limit + 1)
+            .count()
+            <= limit
+        {
+            // Recoverable entries can exceed retention. Rewriting them would wake every open window again.
+            return Ok(());
+        }
     }
+    rewrite_journal(&path, entries, limit, None)?;
     Ok(())
 }
 
@@ -1745,6 +1980,7 @@ mod tests {
             finder_witness: None,
             recovery_reviewed_at: None,
             journal_key: None,
+            removal: None,
         };
         let entries = BTreeMap::from([("one".into(), outcome.clone()), ("two".into(), outcome)]);
         rewrite_journal(&journal, entries, 32, None).unwrap();
@@ -1762,6 +1998,97 @@ mod tests {
     }
 
     #[test]
+    fn recovery_records_over_retention_do_not_rewrite_the_journal_on_each_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let journal = dir.join(JOURNAL_NAME);
+        let mut settings = Settings::default();
+        settings.retention.journal_entries = 32;
+        write_limited(&dir.join("settings.json"), &settings, MAX_SETTINGS_BYTES).unwrap();
+        let records = (0..33)
+            .map(|id| {
+                (
+                    format!("{id:03}"),
+                    crate::operations::Outcome {
+                        at: 1,
+                        path: dir.join(format!("item-{id}")),
+                        action: "Move to Trash".into(),
+                        result: "Approved. If interrupted, inspect the original and staging paths."
+                            .into(),
+                        verified: false,
+                        finder_witness: None,
+                        recovery_reviewed_at: None,
+                        removal: None,
+                        journal_key: None,
+                    },
+                )
+            })
+            .collect();
+        rewrite_journal(&journal, records, 32, None).unwrap();
+        let original = fs::File::open(&journal).unwrap();
+        reconcile_finder_handoffs_at(&dir).unwrap();
+        assert_eq!(read_journal(&journal).unwrap().len(), 33);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                original.metadata().unwrap().ino(),
+                fs::metadata(&journal).unwrap().ino()
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_journal_never_prunes_without_identity_and_removal_evidence() {
+        use crate::operations::{Outcome, State, Target};
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().canonicalize().unwrap();
+        let removed = dir.join("removed");
+        let child = removed.join("child");
+        let failed = dir.join("failed");
+        let replaced = dir.join("replacement");
+        fs::create_dir(&removed).unwrap();
+        for path in [&child, &failed, &replaced] {
+            fs::write(path, b"recorded data").unwrap();
+        }
+        let entries = [
+            (&removed, true),
+            (&child, false),
+            (&failed, false),
+            (&replaced, false),
+        ]
+        .into_iter()
+        .map(|(path, folder)| Target::bookmark(path.clone(), 1, folder, "Fixture".into()))
+        .collect::<Vec<_>>();
+        let basket = dir.join(BASKET_FILE);
+        write_limited(&basket, &entries, QUEUE_LIMIT_BYTES as u64).unwrap();
+        fs::remove_file(&child).unwrap();
+        fs::remove_dir(&removed).unwrap();
+        fs::write(&replaced, b"new data at the same path").unwrap();
+        let legacy = Outcome {
+            at: 1,
+            path: removed,
+            action: "Move to Trash".into(),
+            result: String::new(),
+            verified: true,
+            finder_witness: None,
+            recovery_reviewed_at: None,
+            journal_key: None,
+            removal: None,
+        };
+        let entries = reconcile_basket_in(&dir, &[legacy]).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].lifecycle.state, State::Missing);
+        assert_eq!(entries[2].lifecycle.state, State::Queued);
+        assert_eq!(entries[3].lifecycle.state, State::Stale);
+        assert_eq!(
+            read_basket_at(&basket).unwrap()[3].lifecycle.state,
+            State::Stale
+        );
+        assert_eq!(fs::read(&replaced).unwrap(), b"new data at the same path");
+    }
+
+    #[test]
     fn basket_writers_preserve_unrelated_changes_and_report_unreadable_state() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().canonicalize().unwrap();
@@ -1776,12 +2103,12 @@ mod tests {
             let path = dir.join(name);
             (
                 path.clone(),
-                Some(crate::operations::Target::bookmark(
+                BasketEdit::Add(Box::new(crate::operations::Target::bookmark(
                     path,
                     123,
                     false,
                     "Fixture".into(),
-                )),
+                ))),
             )
         };
         let add_a = BasketEdits::from([bookmark("a")]);
@@ -1792,9 +2119,35 @@ mod tests {
             one.join().unwrap().unwrap();
             two.join().unwrap().unwrap();
         });
-        let remove_a = BasketEdits::from([(dir.join("a"), None)]);
+        let from_disk = read_basket_at(&dir.join(BASKET_FILE)).unwrap();
+        let id = from_disk
+            .iter()
+            .find(|item| item.path == dir.join("a"))
+            .unwrap()
+            .id
+            .clone();
+        let wrong_id = BasketEdits::from([(
+            dir.join("a"),
+            BasketEdit::Dismiss("different identity".into()),
+        )]);
+        assert_eq!(
+            update_basket_in(&dir, &wrong_id, true)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        let remove_a = BasketEdits::from([(dir.join("a"), BasketEdit::Dismiss(id.clone()))]);
         let saved = update_basket_in(&dir, &remove_a, true).unwrap().unwrap();
         assert_eq!(saved.len(), 1);
+        let stale_update = BasketStates::from([(id, crate::operations::Lifecycle::queued())]);
+        assert_eq!(
+            write_basket_changes(&dir, &BasketEdits::new(), &stale_update, true)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(saved[0].path, dir.join("b"));
         let file = dir.join(BASKET_FILE);
         fs::write(&file, b"incomplete JSON").unwrap();
@@ -1848,6 +2201,7 @@ mod tests {
                 finder_witness: None,
                 recovery_reviewed_at: None,
                 journal_key: None,
+                removal: None,
             },
         };
         let mut prefix = serde_json::to_vec(&pending).unwrap();
@@ -1944,6 +2298,7 @@ mod tests {
                     finder_witness: None,
                     recovery_reviewed_at: None,
                     journal_key: None,
+                    removal: None,
                 },
             );
         }
@@ -1985,6 +2340,7 @@ mod tests {
                 finder_witness: Some(review.witness()),
                 recovery_reviewed_at: None,
                 journal_key: None,
+                removal: None,
             },
         )]);
         rewrite_journal(&journal, entries, 32, None).unwrap();
@@ -2025,6 +2381,7 @@ mod tests {
                     finder_witness: None,
                     recovery_reviewed_at: None,
                     journal_key: None,
+                    removal: None,
                 },
             );
         }

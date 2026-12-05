@@ -57,7 +57,7 @@ impl FinderBatch {
 
     /// Consume the exact review approved in the modal. Nothing is resumed from the journal.
     pub fn remove_here(
-        mut self,
+        self,
         scan: &Scan,
         settings: &Settings,
         retained: &[Id],
@@ -65,25 +65,66 @@ impl FinderBatch {
         cancel: &AtomicBool,
         confirmation: &str,
     ) -> Result<LocalRemoval> {
+        self.remove_here_reporting(
+            scan,
+            settings,
+            retained,
+            duplicates,
+            cancel,
+            confirmation,
+            &[],
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn remove_here_reporting(
+        mut self,
+        scan: &Scan,
+        settings: &Settings,
+        retained: &[Id],
+        duplicates: Option<&Report>,
+        cancel: &AtomicBool,
+        confirmation: &str,
+        authorization: &[Target],
+        mut notify: impl FnMut(&Outcome),
+    ) -> Result<LocalRemoval> {
         ensure!(self.can_remove_here(), "Use Finder for this selection");
         ensure!(
             self.method != Method::Permanent || confirmation == "DELETE",
             "Permanent deletion requires the typed confirmation"
         );
         let _removal_lock = crate::history::lock_removal()?;
-        self.revalidate(scan, settings, retained, cancel)?;
         crate::history::validate_removal_journal()?;
-        let keepers = self.confirm_duplicate_copies(duplicates, cancel)?;
-        if !self.rescue_ids.is_empty() {
-            self.revalidate_rescue(duplicates.context("Verify the installer copies again")?)?;
-        }
-        self.revalidate_paths(settings)?;
-        Self::revalidate_duplicate_keepers(&keepers)?;
+        let basket_review = !authorization.is_empty();
+        let direct_keepers = if basket_review {
+            crate::gdu::verify_review_policy(scan)?;
+            Vec::new()
+        } else {
+            self.revalidate(scan, settings, retained, cancel)?;
+            let keepers = self.confirm_duplicate_copies(duplicates, cancel)?;
+            if !self.rescue_ids.is_empty() {
+                self.revalidate_rescue(duplicates.context("Verify the installer copies again")?)?;
+            }
+            self.revalidate_paths(settings)?;
+            Self::revalidate_duplicate_keepers(&keepers)?;
+            keepers
+        };
+        let saved = crate::history::read_settings()?;
+        let mut copy_evidence = self.verified_copies;
+        copy_evidence.sort_unstable_by_key(|(id, _, _)| *id);
+        let mut active = basket::ActiveFiles::capture(cancel)?;
+        let mut checked_at = std::time::Instant::now();
         let mut results = LocalRemoval {
             outcomes: Vec::with_capacity(self.items.len()),
             changed: false,
         };
+        crate::history::start_basket_operations(
+            authorization,
+            settings.retention.remember_cleanup_queue,
+        )?;
         let mut progress = RemovalProgress::default();
+        let operation_id = self.operation.clone();
         for item in &mut self.items {
             progress.removed = 0;
             let rescue_copy = self.rescue_ids.contains(&item.entries.start);
@@ -93,6 +134,7 @@ impl FinderBatch {
                 Method::Trash => "Move to Trash",
                 Method::Permanent => "Delete permanently",
             };
+            let key = format!("{operation_id}-{:010}", item.entries.start);
             let mut outcome = Outcome {
                 at: crate::model::now(),
                 path: item.path.clone(),
@@ -101,15 +143,59 @@ impl FinderBatch {
                 verified: false,
                 finder_witness: None,
                 recovery_reviewed_at: None,
-                journal_key: None,
+                journal_key: Some(key.clone()),
+                removal: Some(RemovalTrace::new(
+                    operation_id.clone(),
+                    self.method,
+                    item.witness(),
+                    false,
+                )),
             };
-            let key = crate::history::journal_key();
+            let mut link_warning = None;
+            let mut preflight_complete = false;
+            let mut attempted = false;
+            let mut uncertain = false;
             let mut operation = || -> Result<PathBuf> {
                 ensure!(
                     !cancel.load(Ordering::Relaxed),
                     "Cancelled before moving this item"
                 );
-                Self::revalidate_duplicate_keepers(&keepers)?;
+                let reviewed_keepers;
+                let keepers = if basket_review {
+                    Self::revalidate_item(
+                        item,
+                        scan,
+                        settings,
+                        &saved,
+                        retained,
+                        cancel,
+                        self.method,
+                    )?;
+                    let first =
+                        copy_evidence.partition_point(|(id, _, _)| *id < item.entries.start);
+                    let end = copy_evidence.partition_point(|(id, _, _)| *id < item.entries.end);
+                    reviewed_keepers = Self::confirm_duplicates(
+                        std::slice::from_ref(item),
+                        &copy_evidence[first..end],
+                        duplicates,
+                        cancel,
+                    )?;
+                    if rescue_copy {
+                        Self::revalidate_rescue_item(
+                            item,
+                            duplicates.context("Verify the installer copies again")?,
+                        )?;
+                    }
+                    &reviewed_keepers
+                } else {
+                    &direct_keepers
+                };
+                Self::revalidate_duplicate_keepers(keepers)?;
+
+                if checked_at.elapsed() >= std::time::Duration::from_secs(2) {
+                    active = basket::ActiveFiles::capture(cancel)?;
+                    checked_at = std::time::Instant::now();
+                }
                 if let Some((original, current)) = progress.links.get(&item.fingerprint.identity) {
                     ensure!(
                         &item.fingerprint == original,
@@ -118,13 +204,17 @@ impl FinderBatch {
                     item.fingerprint = current.clone();
                 }
                 item.revalidate(settings)?;
+                active.check(&item.path, &item.fingerprint)?;
                 let mut staged = Staging::new(item)?;
+                outcome.removal.as_mut().expect("removal trace").staged =
+                    Some(staged.payload.clone());
                 outcome.result = format!(
                     "Approved. If interrupted, check the original path, Trash and {}.",
                     staged.payload.display()
                 );
                 crate::history::record(&key, &outcome)
                     .context("Could not write the removal journal")?;
+                notify(&outcome);
                 item.revalidate_saved_policy(&crate::history::read_settings()?)?;
                 item.revalidate(settings)?;
                 ensure!(
@@ -147,20 +237,32 @@ impl FinderBatch {
                 } else {
                     None
                 };
+                preflight_complete = true;
                 staged.take(item)?;
+                attempted = true;
                 results.changed = true;
                 let moved = staged
                     .check(item, scan, self.method, cancel, &progress.links)
                     .and_then(|checked| {
                         item.revalidate_saved_policy(&crate::history::read_settings()?)?;
-                        Self::revalidate_duplicate_keepers(&keepers)?;
+                        Self::revalidate_duplicate_keepers(keepers)?;
+                        if item.contains_disk_image
+                            || checked_at.elapsed() >= std::time::Duration::from_secs(2)
+                        {
+                            active = basket::ActiveFiles::capture(cancel)?;
+                            checked_at = std::time::Instant::now();
+                            active.check(&item.path, &item.fingerprint)?;
+                            active.check(&staged.payload, &item.fingerprint)?;
+                        }
                         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled before removal");
                         staged.finish(item, scan, self.method, checked, cancel, &mut progress)
                     });
                 match moved {
                     Ok(destination) => {
-                        if let Some(handle) = linked {
-                            progress.record_link(&item.fingerprint, &handle, self.method == Method::Permanent)?;
+                        if let Some(handle) = linked
+                            && let Err(error) = progress.record_link(&item.fingerprint, &handle, self.method == Method::Permanent)
+                        {
+                            link_warning = Some(format!(" Further linked entries need a fresh review. {error:#}"));
                         }
                         Ok(destination)
                     },
@@ -169,33 +271,82 @@ impl FinderBatch {
                             "Removal stopped after deleting {} reviewed entries. Remaining contents were restored", progress.removed
                         ))),
                         Ok(()) => Err(error.context("Removal stopped. The item was restored")),
-                        Err(restore) => Err(error.context(format!(
-                            "Removal stopped. Check Trash, {} and the original path. Restore returned: {restore:#}",
-                            staged.payload.display()
-                        ))),
+                        Err(restore) => {
+                            uncertain = true;
+                            Err(error.context(format!(
+                                "Removal stopped. Check Trash, {} and the original path. Restore returned: {restore:#}",
+                                staged.payload.display()
+                            )))
+                        },
                     },
                 }
             };
+            let mut verification = None;
             match (operation)() {
                 Ok(destination) => {
-                    outcome.verified = matches!(Self::original_path_absent(item), Ok(true));
-                    outcome.result = match self.method {
+                    let trace = outcome.removal.as_mut().expect("removal trace");
+                    trace.checked_mutation = true;
+                    if self.method == Method::Trash {
+                        trace.destination = Some(destination.clone());
+                    }
+                    let detail = match self.method {
                         Method::Trash => format!("Moved to Trash at {}.", destination.display()),
                         Method::Permanent => "Permanently deleted the reviewed item.".into(),
                     };
-                    if !outcome.verified {
-                        outcome
-                            .result
-                            .push_str(" The original path could not be verified absent.");
+                    outcome.transition(State::Verifying, &detail)?;
+                    verification = Some(outcome.clone());
+                    let verified = crate::history::record(&key, &outcome).and_then(|()| {
+                        notify(&outcome);
+                        outcome.verify(&detail)
+                    });
+                    if let Err(error) = verified {
+                        outcome.transition(
+                            State::Reconciling,
+                            format!("{detail} Verification needs review. {error:#}"),
+                        )?;
+                    }
+                    if let Some(warning) = link_warning {
+                        outcome.result.push_str(&warning);
                     }
                 }
-                Err(error) => outcome.result = format!("Removal needs review. {error:#}"),
+                Err(error) => {
+                    let observed = outcome
+                        .removal
+                        .as_ref()
+                        .expect("removal trace")
+                        .witness
+                        .observe(&item.path);
+                    let state = if uncertain {
+                        State::Reconciling
+                    } else if attempted {
+                        if item.path.symlink_metadata().is_ok() {
+                            State::Failed
+                        } else {
+                            State::Reconciling
+                        }
+                    } else {
+                        match observed {
+                            Ok(true) => State::Missing,
+                            Ok(false) if cancel.load(Ordering::Relaxed) => State::Cancelled,
+                            Ok(false) if !preflight_complete => State::Blocked,
+                            Ok(false) => State::Failed,
+                            Err(_) if item.path.symlink_metadata().is_ok() => State::Stale,
+                            Err(_) => State::Reconciling,
+                        }
+                    };
+                    outcome.transition(state, format!("Removal needs review. {error:#}"))?;
+                }
             }
             if let Err(error) = crate::history::record(&key, &outcome) {
-                outcome
-                    .result
-                    .push_str(&format!(" Journal write failed. {error:#}"));
+                let detail = format!("{} Journal write failed. {error:#}", outcome.result);
+                if outcome.state().completed() {
+                    outcome = verification.expect("verified operation has a preceding receipt");
+                    outcome.transition(State::Reconciling, detail)?;
+                } else {
+                    outcome.result = detail;
+                }
             }
+            notify(&outcome);
             results.outcomes.push(outcome);
         }
         Ok(results)
@@ -292,9 +443,7 @@ impl Staging {
             "The private removal directory moved"
         );
         let live = platform::open_removal_entry(&self.payload)?.1;
-        if item.kind == ReviewKind::Basket {
-            basket::check_flags(&live)?;
-        }
+        basket::check_flags(&live)?;
         platform::check_mutable_flags(&live)?;
         let mut fingerprint = platform::live_fingerprint(&live);
         fingerprint.changed = item.fingerprint.changed; // A rename updates ctime.
@@ -322,7 +471,7 @@ impl Staging {
         }
         if let Some(expected) = item.subtree {
             let start = scan.started_at.duration_since(std::time::UNIX_EPOCH)?;
-            let (digest, _) = verify_folder(
+            let (digest, _, _) = verify_folder(
                 &scan.index,
                 item.entries.start,
                 item.kind,
@@ -395,7 +544,7 @@ impl Staging {
                 if item.folder {
                     self.remove_entries(item, &scan.index, &checked.members, cancel, progress)?;
                 } else {
-                    remove_entry(&self.directory, &self.leaf, false)?;
+                    remove_entry(&self.directory, &self.leaf, false, &checked.root.identity)?;
                     progress.removed += 1;
                 }
                 Ok(PathBuf::new())
@@ -436,9 +585,7 @@ impl Staging {
                 .links
                 .get(&expected.identity)
                 .map_or(expected, |pair| &pair.1);
-            if item.kind == ReviewKind::Basket {
-                basket::check_flags(&meta)?;
-            }
+            basket::check_flags(&meta)?;
             platform::check_mutable_flags(&meta)?;
             ensure!(
                 meta.is_dir() == directory
@@ -448,7 +595,7 @@ impl Staging {
                 path.display()
             );
             if id == first {
-                remove_entry(&self.directory, &self.leaf, true)?;
+                remove_entry(&self.directory, &self.leaf, true, &current.identity)?;
             } else {
                 let parent_id = index
                     .get(id)
@@ -468,7 +615,7 @@ impl Staging {
                 );
                 let name =
                     CString::new(path.file_name().context("Missing entry name")?.as_bytes())?;
-                remove_entry(&parent, &name, directory)?;
+                remove_entry(&parent, &name, directory, &current.identity)?;
             }
             progress.removed += 1;
             if !directory && current.links > 1 {
@@ -479,7 +626,25 @@ impl Staging {
     }
 }
 
-fn remove_entry(parent: &File, leaf: &CStr, folder: bool) -> Result<()> {
+fn remove_entry(parent: &File, leaf: &CStr, folder: bool, expected: &Identity) -> Result<()> {
+    let mut entry = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            entry.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error())
+            .context("The reviewed directory entry is no longer available");
+    }
+    let entry = unsafe { entry.assume_init() };
+    ensure!(
+        entry.st_dev as u64 == expected.volume && entry.st_ino == expected.inode,
+        "The reviewed directory entry changed before removal"
+    );
     // AT_REMOVEDIR removes only empty directories. Entries absent from the reviewed
     // GDU interval are never traversed or removed here.
     let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
@@ -690,6 +855,196 @@ mod tests {
             scan.root_identity(&root),
             Some(&platform::capture_directory(&root).unwrap().identity)
         );
+    }
+
+    #[test]
+    fn basket_finishes_independently_when_another_approved_path_changes() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for name in ["one.txt", "two.txt"] {
+            fs::write(root.join(name), b"reviewed").unwrap();
+        }
+        let (scan, _) = scanned(&root, "one.txt");
+        let mut settings = scan.settings.clone();
+        settings.retention.remember_cleanup_queue = false;
+        let cancel = AtomicBool::new(false);
+        let selected = ["one.txt", "two.txt"]
+            .map(|name| Target::bookmark(root.join(name), 4096, false, "fixture".into()))
+            .to_vec();
+        let mut lifecycle = BasketBatch::validate(&selected).unwrap();
+        for item in &selected {
+            lifecycle.finish_review(&item.id, Ok(()), false);
+        }
+        let plan = FinderBatch::review_checked_basket(
+            &scan,
+            selected.clone(),
+            &settings,
+            &[],
+            Method::Permanent,
+            &cancel,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let first = plan.items[0].path.clone();
+        let second = plan.items[1].path.clone();
+        let authorization = lifecycle.authorize(&plan, &scan).unwrap();
+        let mut visited = Vec::new();
+        let result = plan
+            .remove_here_reporting(
+                &scan,
+                &settings,
+                &[],
+                None,
+                &cancel,
+                "DELETE",
+                &authorization,
+                |outcome| {
+                    visited.push((outcome.path.clone(), outcome.state()));
+                    lifecycle.observe(outcome);
+                    if outcome.path == first && outcome.state() == State::PermanentlyDeleted {
+                        fs::write(
+                            &second,
+                            b"replacement changed while the first operation completed",
+                        )
+                        .unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(result.outcomes[0].state(), State::PermanentlyDeleted);
+        assert!(visited.contains(&(first.clone(), State::Verifying)));
+        assert_eq!(result.outcomes[1].state(), State::Stale);
+        assert!(!first.exists());
+        assert_eq!(
+            fs::read(&second).unwrap(),
+            b"replacement changed while the first operation completed"
+        );
+        let checked = BasketReconciliation::run(selected, &authorization, &result.outcomes, true);
+        lifecycle.finish(&checked, &result.outcomes);
+        assert_eq!(checked.removed.len(), 1);
+        assert_eq!(checked.entries[0].path, second);
+        let counts = BasketCounts::of(lifecycle.members().map(|item| item.lifecycle.state));
+        assert_eq!(counts.batch_state(), BatchState::PartiallyCompleted);
+        assert_eq!((counts.completed, counts.unresolved), (1, 1));
+    }
+
+    #[test]
+    fn typed_journal_reconciles_two_process_crash_boundaries() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+        };
+        if cfg!(debug_assertions) {
+            return;
+        }
+        const MODE: &str = "OPEN_GDU_TEST_BASKET_CRASH_MODE";
+        const FIXTURE: &str = "OPEN_GDU_TEST_BASKET_CRASH_FIXTURE";
+        if let Some(mode) = std::env::var_os(MODE) {
+            let root = PathBuf::from(std::env::var_os(FIXTURE).expect("fixture root"));
+            let (scan, id) = scanned(&root, "item.txt");
+            let cancel = AtomicBool::new(false);
+            let plan = FinderBatch::prepare(
+                &scan,
+                &[id],
+                id,
+                &scan.settings,
+                &[],
+                Method::Permanent,
+                &cancel,
+            )
+            .unwrap();
+            let wait_for_exit = || -> ! {
+                println!("BASKET_CRASH_BOUNDARY");
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            };
+            if mode == "staged" {
+                let item = &plan.items[0];
+                let stage = Staging::new(item).unwrap();
+                let mut trace = plan.removal_trace(item, false);
+                trace.staged = Some(stage.payload.clone());
+                let key = plan.operation_key(item);
+                let outcome = Outcome {
+                    at: crate::model::now(),
+                    path: item.path.clone(),
+                    action: "Delete permanently".into(),
+                    result: "Staging authorization".into(),
+                    verified: false,
+                    finder_witness: None,
+                    recovery_reviewed_at: None,
+                    journal_key: Some(key.clone()),
+                    removal: Some(trace),
+                };
+                let _lock = crate::history::lock_removal().unwrap();
+                crate::history::record(&key, &outcome).unwrap();
+                stage.take(item).unwrap();
+                wait_for_exit();
+            }
+            plan.remove_here_reporting(
+                &scan,
+                &scan.settings,
+                &[],
+                None,
+                &cancel,
+                "DELETE",
+                &[],
+                |outcome| {
+                    if outcome.state() == State::Verifying {
+                        wait_for_exit();
+                    }
+                },
+            )
+            .unwrap();
+            panic!("expected to stop at the verification boundary");
+        }
+        for (mode, expected) in [
+            ("staged", State::Reconciling),
+            ("verifying", State::PermanentlyDeleted),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().canonicalize().unwrap();
+            let data = root.join("profile");
+            let location = root.join("scan");
+            fs::create_dir(&location).unwrap();
+            let path = location.join("item.txt");
+            fs::write(&path, b"disposable crash evidence").unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operations::local::tests::typed_journal_reconciles_two_process_crash_boundaries", "--nocapture"])
+                .env(MODE, mode).env(FIXTURE, &location).env("OPEN_GDU_DATA", &data)
+                .stdout(Stdio::piped()).spawn().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            let reached_boundary = output
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == "BASKET_CRASH_BOUNDARY");
+            let _ = child.kill();
+            let status = child.wait().unwrap();
+            assert!(
+                reached_boundary && !status.success(),
+                "crash boundary {mode}"
+            );
+            assert!(!path.exists());
+            crate::history::reconcile_finder_handoffs_at(&data).unwrap();
+            let pending = fs::read_to_string(data.join("operation-journal.jsonl")).unwrap();
+            let record: serde_json::Value =
+                serde_json::from_str(pending.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                record["outcome"]["removal"]["phase"]["state"],
+                serde_json::to_value(expected).unwrap()
+            );
+            assert_eq!(record["outcome"]["verified"], expected.completed());
+            let staged = PathBuf::from(record["outcome"]["removal"]["staged"].as_str().unwrap());
+            if mode == "staged" {
+                assert_eq!(fs::read(staged).unwrap(), b"disposable crash evidence");
+            } else {
+                assert!(!staged.exists());
+            }
+        }
     }
 
     #[test]
@@ -906,7 +1261,11 @@ mod tests {
         std::os::unix::fs::symlink("A", assets.parent().unwrap().join("Current")).unwrap();
         let data = home.join("Library/Application Support/Editor/workspace");
         fs::create_dir_all(data.join(".git")).unwrap();
-        let photo = data.join("image.jpg");
+        let protected_photo = data.join("image.jpg");
+        fs::write(&protected_photo, b"protected application data").unwrap();
+        let pictures = home.join("Pictures");
+        fs::create_dir(&pictures).unwrap();
+        let photo = pictures.join("image.jpg");
         fs::write(&photo, b"synthetic image").unwrap();
         let alias = home.join("other-image.jpg");
         fs::hard_link(&photo, &alias).unwrap();
@@ -942,22 +1301,22 @@ mod tests {
                 &cancel,
             )
         };
-        assert!(review_path(&package_file).is_ok());
+        assert!(review_path(&package_file).is_err());
         assert!(review_path(&package).is_err());
-        let selected = [
+        let selected = [&file, &shortcut, &alias, &disk_image];
+        let blocked = [
             &folder,
-            &file,
             &app,
             &data,
-            &shortcut,
-            &alias,
-            &disk_image,
             &synced,
+            &key,
+            &package_file,
+            &protected_photo,
         ];
         let bookmarks: Vec<_> = selected
             .iter()
             .copied()
-            .chain([&key])
+            .chain(blocked)
             .map(|p| {
                 let node = scan.index.get(scan.index.find(p).unwrap());
                 Target::bookmark(
@@ -980,10 +1339,9 @@ mod tests {
             )
             .unwrap()
         };
-        let mut baseline = scan.settings.clone();
-        baseline.protected.push(key.clone());
+        let baseline = scan.settings.clone();
         let mut settings = baseline.clone();
-        settings.protected.push(inside.clone());
+        settings.protected.push(file.clone());
         let with_protection = prepare(&settings);
         assert_eq!(
             with_protection.items.len(),
@@ -993,8 +1351,12 @@ mod tests {
         );
         let plan = prepare(&baseline);
         assert_eq!(plan.items.len(), selected.len(), "{:?}", plan.skipped);
-        assert_eq!(plan.skipped.len(), 1);
-        assert_eq!(plan.skipped[0].0, key);
+        assert_eq!(plan.skipped.len(), blocked.len());
+        assert!(
+            blocked
+                .iter()
+                .all(|path| plan.skipped.iter().any(|(skipped, _)| skipped == *path))
+        );
         if !cfg!(debug_assertions) {
             let result = plan
                 .remove_here(&scan, &baseline, &[], None, &cancel, "DELETE")
@@ -1011,7 +1373,82 @@ mod tests {
             assert!(selected.iter().all(|p| p.symlink_metadata().is_err()));
             assert_eq!(fs::read(&outside).unwrap(), b"synthetic image");
         }
-        assert!(keep.is_file() && key.is_file());
+        assert!(keep.is_file() && blocked.iter().all(|path| path.exists()));
+        assert_eq!(fs::read(&inside).unwrap(), b"synthetic data");
+    }
+
+    #[test]
+    fn a_file_opened_after_review_is_retained_and_the_rest_of_the_batch_continues() {
+        use std::{
+            io::Read,
+            process::{Command, Stdio},
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let held = root.join("held.txt");
+        let other = root.join("other.txt");
+        fs::write(&held, b"held data").unwrap();
+        fs::write(&other, b"reviewed data").unwrap();
+        let (scan, _) = scanned(&root, "held.txt");
+        let cancel = AtomicBool::new(false);
+        let bookmark = |path: &PathBuf| Target::bookmark(path.clone(), 0, false, "Fixture".into());
+        let review = FinderBatch::review_checked_basket(
+            &scan,
+            vec![bookmark(&held), bookmark(&other)],
+            &scan.settings,
+            &[],
+            Method::Permanent,
+            &cancel,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let mut reader = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "exec 3<\"$1\"; printf x; exec /bin/sleep 15",
+                "fixture",
+            ])
+            .arg(&held)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        reader
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        let result = if cfg!(debug_assertions) {
+            review.check_active(&cancel).map(|_| None)
+        } else {
+            review
+                .remove_here(&scan, &scan.settings, &[], None, &cancel, "DELETE")
+                .map(Some)
+        };
+        let _ = reader.kill();
+        let _ = reader.wait();
+        if cfg!(debug_assertions) {
+            assert!(
+                result
+                    .err()
+                    .expect("active file blocked")
+                    .to_string()
+                    .contains("in use")
+            );
+            return;
+        }
+        let outcomes = result.unwrap().unwrap().outcomes;
+        assert!(outcomes.iter().any(|outcome| outcome.path == held
+            && !outcome.verified
+            && outcome.result.contains("in use")));
+        assert!(
+            outcomes
+                .iter()
+                .any(|outcome| outcome.path == other && outcome.verified)
+        );
+        assert_eq!(fs::read(held).unwrap(), b"held data");
+        assert!(!other.exists());
     }
 
     #[test]

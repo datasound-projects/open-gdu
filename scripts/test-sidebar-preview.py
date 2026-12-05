@@ -44,13 +44,18 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
         disk = home / ".colima" / "_lima" / "colima-team" / "diffdisk"
         disk.parent.mkdir(parents=True)
         disk.write_bytes(b"synthetic disk" * 250000)
-        for folder in (home / ".codex" / "sessions", home / "Copies"):
+        for folder in (home / ".codex" / "sessions", home / "Downloads", home / "Copies"):
             folder.mkdir(parents=True)
             copy = folder / "test-export.txt"
             copy.write_bytes(b"fixture data" * 2048)
-            # The later copy is the default keeper. The older copy is inside the selected resource.
+            # The later copy is the keeper. The app's session copy stays protected.
             modified = 1700000000 + (3600 if folder.name == "Copies" else 0)
             os.utime(copy, (modified, modified))
+        for name, days in (("Age old.txt", 400), ("Age middle.txt", 120), ("Age recent.txt", 2)):
+            path = home / "Downloads" / name
+            path.write_text("Age-selection fixture\n")
+            modified = int(time.time()) - days * 86_400
+            os.utime(path, (modified, modified))
         # A local finding lets the filter test run without collecting host telemetry.
         profile = scratch / "profile"
         profile.mkdir(mode=0o700, exist_ok=True)
@@ -199,9 +204,8 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 add = next(w["name"] for w in frame["widgets"] if w["name"].startswith("Add to cleanup ("))
                 click(add)
                 until("1 queued")
-                click("Cleanup")
-                until("Verified duplicates")
-                click("Verified duplicates")
+                until("Verified Duplicates")
+                click("Verified Duplicates")
                 until("Verify duplicates")
                 click("Verify duplicates")
                 until("Select all eligible copies in this group")
@@ -211,16 +215,17 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 click("Select all eligible")
                 until("Add to cleanup")
                 click("Add to cleanup")
-                until("Review basket (2)")
-                click("Review basket (2)")
+                until("2 queued")
+                click("Cleanup")
+                until("Cleanup Basket")
+                click("Cleanup Basket")
                 until("Inspect")
                 click("Select all")
                 capture("basket", until("2 of 2 selected ·", prefix=True))
-                assert any(w["name"] == "1 covered by another selection" for w in frame["widgets"])
                 for action in ("Move to Trash", "Delete permanently"):
                     click(action + "…")
                     until(action)
-                    assert any(w["name"] == "1 nested selection included with its parent."
+                    assert any(w["name"] == "1 selected paths will stay in place"
                                for w in frame["widgets"]), [w["name"] for w in frame["widgets"]]
                     if action == "Delete permanently":
                         assert next(w for w in frame["widgets"] if w["name"] == action)["disabled"]
@@ -229,8 +234,9 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                     click("Cancel")
                     until("Remove from basket", absent=action)
                 click("Remove from basket")
-                until("Your review basket is empty")
-                assert all((folder / "test-export.txt").is_file() for folder in (home / ".codex" / "sessions", home / "Copies"))
+                until("Your Cleanup Basket is empty")
+                assert all((folder / "test-export.txt").is_file() for folder in
+                           (home / ".codex" / "sessions", home / "Downloads", home / "Copies"))
                 click("Overview")
                 with request("/size", {"width": 1272, "height": 977}) as response:
                     assert response.status == 204
@@ -302,6 +308,34 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 until("Age distribution")
                 click("Age distribution")
                 capture("age-distribution", until("Allocation by age", prefix=True))
+                until("1 year or older", enabled=True)
+                click("1 year or older")
+                until("Select Age old.txt", absent="Select Age recent.txt", enabled=True)
+                click("Selected items")
+                until("Select Age old.txt", absent="Select Age middle.txt")
+                until("90 days to 1 year", enabled=True)
+                click("90 days to 1 year")
+                capture("age-selected", until("Select Age middle.txt", absent="Select Age recent.txt"))
+                until("90 days to 1 year", enabled=True)
+                click("90 days to 1 year")
+                until("Select Age old.txt", absent="Select Age middle.txt")
+                click("Clear selection")
+                until("All results", absent="Chart matches")
+                click("Age distribution")
+                until("Relationship groups")
+                click("Relationship groups")
+                until("Relationship · size & age")
+                click("Relationship · size & age")
+                until("Parent folders")
+                click("Parent folders")
+                until("Downloads  ·", prefix=True)
+                download_group = next(w["name"] for w in frame["widgets"] if w["name"].startswith("Downloads  ·"))
+                click(download_group)
+                until("Chart matches")
+                until("Select Age old.txt", absent="Select Preview test.txt")
+                until("← All groups")
+                click("← All groups")
+                until("All results", absent="Chart matches")
                 click("Cleanup")
                 until("Space target")
                 click("Space target")
@@ -372,7 +406,11 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 proc = preview.process
                 preview.send({"type":"close"})
             if proc:
-                proc.wait(timeout=15)
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=10)
             server.shutdown()
             thread.join()
 

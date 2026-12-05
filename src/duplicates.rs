@@ -321,6 +321,11 @@ impl Worker<'_> {
                 .update("Checking identities and sampling blocks", false);
             let path = self.index.path(id);
             let node = self.index.get(id);
+            #[cfg(target_os = "macos")]
+            if let Err(error) = crate::operations::safety_classification(self.index, id).check() {
+                self.skip(&path, error);
+                continue;
+            }
             if platform::protected(&path)
                 || platform::cloud_location(&path)
                 || self

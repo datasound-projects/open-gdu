@@ -273,7 +273,12 @@ impl Agent {
             );
         }
         tool_result_size(&data)?;
-        tools::attach_output(&session.body, &task.reply, &data)
+        let response = super::mcp::tool_result(&task.reply.call.id, data);
+        tools::attach_output(
+            &session.body,
+            &task.reply,
+            &response["result"]["structuredContent"],
+        )
     }
 
     pub fn started(&mut self, outcome: Result<LocalWork>) -> Option<String> {
@@ -397,14 +402,24 @@ impl Agent {
                             {
                                 event = Some(PanelEvent::App(action));
                             }
-                            if evidence.proposal
-                                && !bindings.is_empty()
-                                && ui.button("Add to manual selection").clicked()
-                            {
-                                event = Some(PanelEvent::App(Interaction::Select(
-                                    evidence.scan.as_ref().expect("indexed proposal").clone(),
-                                    evidence.ids.clone(),
-                                )));
+                            if evidence.proposal && !bindings.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    let bound = || {
+                                        evidence.scan.as_ref().expect("indexed proposal").clone()
+                                    };
+                                    if ui.button("Add to manual selection").clicked() {
+                                        event = Some(PanelEvent::App(Interaction::Select(
+                                            bound(),
+                                            evidence.ids.clone(),
+                                        )));
+                                    }
+                                    if ui.button("Add to Cleanup Basket").clicked() {
+                                        event = Some(PanelEvent::App(Interaction::AddToBasket(
+                                            bound(),
+                                            evidence.ids.clone(),
+                                        )));
+                                    }
+                                });
                             }
                             ui.checkbox(&mut session.include_names, "Share item names");
                             ui.checkbox(&mut session.include_paths, "Share full paths");
@@ -564,8 +579,10 @@ mod tests {
         assert!(agent.receive(&mut reply()).unwrap());
         assert!(agent.prepare_next(&state).is_err());
         assert!(agent.audit.is_empty());
-        let session = agent.session.as_mut().unwrap();
-        session.task.as_mut().unwrap().work = Work::Requested;
+        assert!(matches!(
+            agent.approve_step(&state).unwrap(),
+            Interaction::Tool(_)
+        ));
         assert!(
             agent
                 .started(Ok(LocalWork::Ready(Evidence {

@@ -115,6 +115,7 @@ pub struct Filter {
     pub within_folder: bool,
     pub duplicates_only: bool,
     pub date_field: DateField,
+    pub age_at: Option<i64>,
     pub chart: bool,
     pub min_mib: u64,
     pub max_mib: u64,
@@ -146,6 +147,7 @@ impl Default for Filter {
             within_folder: false,
             duplicates_only: false,
             date_field: DateField::Modified,
+            age_at: None,
             chart: false,
             min_mib: 0,
             max_mib: 0,
@@ -253,7 +255,7 @@ impl Filter {
 pub struct Rows {
     pub ids: Arc<Vec<Id>>,
     pub spatial: Option<Arc<crate::age_index::Spatial>>,
-    pub groups: Vec<(usize, GroupLabel, usize, Option<u64>)>,
+    pub groups: Vec<RowGroup>,
     pub headers: Vec<usize>,
     created: Option<Arc<[i64]>>,
     accessed: Option<Arc<[i64]>>,
@@ -276,6 +278,9 @@ impl Rows {
     }
 }
 
+pub type RowGroup = (usize, GroupLabel, usize, Option<u64>);
+
+#[derive(Clone)]
 pub enum GroupLabel {
     Text(String),
     Parent(Option<Id>),
@@ -467,7 +472,7 @@ fn matching_rows(
     }
     let mut access_dates =
         (filter.date_field == DateField::Accessed).then(|| vec![i64::MIN; index.nodes.len()]);
-    let now = now();
+    let now = filter.age_at.unwrap_or_else(now);
     let (min, max) = (
         filter.min_mib.saturating_mul(1 << 20),
         filter.max_mib.saturating_mul(1 << 20),

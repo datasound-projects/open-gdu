@@ -1,6 +1,7 @@
 use open_gdu::{
     model::{Id, Index},
-    operations::Target,
+    operations::{Lifecycle, Target},
+    platform::volume_alias,
 };
 use std::{
     collections::HashMap,
@@ -27,12 +28,18 @@ pub struct BasketTotals {
     pub unmeasured: usize,
 }
 
+fn next_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Basket {
     pub fn from_entries(entries: Vec<Target>) -> Self {
         let mut basket = Self::default();
         for item in entries.into_iter().take(BASKET_LIMIT) {
             basket.insert(item);
         }
+        basket.revision = next_revision();
         basket
     }
     pub fn entries(&self) -> &[Target] {
@@ -79,37 +86,60 @@ impl Basket {
         self.totals(self.paths.keys()).bytes
     }
     pub fn get(&self, path: &Path) -> Option<&Target> {
-        self.paths.get(path).map(|&index| &self.entries[index])
+        self.paths
+            .get(volume_alias(path))
+            .map(|&index| &self.entries[index])
     }
     pub fn insert(&mut self, mut target: Target) -> bool {
-        if let Some(&position) = self.paths.get(&target.path) {
+        target.ensure_id();
+        let key = volume_alias(&target.path);
+        if let Some(&position) = self.paths.get(key) {
+            if self.entries[position].lifecycle.state.busy() {
+                return false;
+            }
             target.merge_evidence(&self.entries[position]);
             self.entries[position] = target;
         } else {
             if self.len() == BASKET_LIMIT {
                 return false;
             }
-            self.paths.insert(target.path.clone(), self.entries.len());
+            self.paths.insert(key.to_owned(), self.entries.len());
             self.entries.push(target);
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next_revision();
         true
     }
+    pub fn update_lifecycle(&mut self, path: &Path, id: &str, state: &Lifecycle) -> bool {
+        let Some(&position) = self.paths.get(volume_alias(path)) else {
+            return false;
+        };
+        let entry = &mut self.entries[position];
+        if entry.id != id || entry.lifecycle.at >= state.at {
+            return false;
+        }
+        entry.lifecycle = state.clone();
+        self.revision = next_revision();
+        true
+    }
+
     pub fn remove(&mut self, path: &Path) -> bool {
-        let Some(index) = self.paths.remove(path) else {
+        let Some(index) = self.paths.remove(volume_alias(path)) else {
             return false;
         };
         self.entries.swap_remove(index);
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next_revision();
         if let Some(moved) = self.entries.get(index) {
-            *self.paths.get_mut(&moved.path).expect("queued path") = index;
+            *self
+                .paths
+                .get_mut(volume_alias(&moved.path))
+                .expect("queued path") = index;
         }
         true
     }
     pub fn clear(&mut self) {
         self.entries.clear();
         self.paths.clear();
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next_revision();
     }
 }
 
@@ -121,10 +151,6 @@ pub struct Selection {
 
 impl Selection {
     // Parked views and workers can fork the same selection and edit it independently.
-    fn next_revision() -> u64 {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    }
     pub fn ids(&self) -> &[Id] {
         &self.ids
     }
@@ -148,7 +174,7 @@ impl Selection {
     pub fn clear(&mut self) {
         if !self.is_empty() {
             self.ids = Arc::default();
-            self.revision = Self::next_revision();
+            self.revision = next_revision();
         }
     }
 
@@ -168,11 +194,11 @@ impl Selection {
             }
             next.peek().is_none_or(|r| !r.contains(id))
         });
-        self.revision = Self::next_revision();
+        self.revision = next_revision();
     }
 
     pub fn toggle(&mut self, id: Id) {
-        self.revision = Self::next_revision();
+        self.revision = next_revision();
         let ids = Arc::make_mut(&mut self.ids);
         match ids.binary_search(&id) {
             Ok(i) => {
@@ -185,7 +211,7 @@ impl Selection {
     pub fn one(&mut self, id: Id) {
         if self.ids() != [id] {
             self.ids = Arc::new(vec![id]);
-            self.revision = Self::next_revision();
+            self.revision = next_revision();
         }
     }
 
@@ -198,7 +224,7 @@ impl Selection {
         if self.is_empty() {
             return Self {
                 ids: Arc::new(added),
-                revision: Self::next_revision(),
+                revision: next_revision(),
             };
         }
         let mut old = self.ids().iter().copied().peekable();
@@ -223,8 +249,75 @@ impl Selection {
         }
         Self {
             ids: Arc::new(ids),
-            revision: Self::next_revision(),
+            revision: next_revision(),
         }
+    }
+
+    pub fn without(&self, mut removed: Vec<Id>) -> Self {
+        removed.sort_unstable();
+        let mut removed = removed.into_iter().peekable();
+        let ids = self
+            .ids()
+            .iter()
+            .copied()
+            .filter(|id| {
+                while removed.peek().is_some_and(|other| other < id) {
+                    removed.next();
+                }
+                removed.peek() != Some(id)
+            })
+            .collect();
+        self.with_sorted_ids(ids)
+    }
+
+    pub fn restrict_to(&self, rows: &[Id], cancel: &AtomicBool) -> Result<Self, String> {
+        let mut ids = self.in_table_order(rows, cancel)?;
+        ids.sort_unstable();
+        Ok(self.with_sorted_ids(ids))
+    }
+
+    fn with_sorted_ids(&self, ids: Vec<Id>) -> Self {
+        if ids.len() == self.len() {
+            self.clone()
+        } else {
+            Self {
+                ids: Arc::new(ids),
+                revision: next_revision(),
+            }
+        }
+    }
+
+    pub fn in_table_order(&self, rows: &[Id], cancel: &AtomicBool) -> Result<Vec<Id>, String> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(self.len().min(rows.len()));
+        // A compact bitmap avoids a binary search per row for large selections on a dense index.
+        let membership = self
+            .ids()
+            .last()
+            .filter(|&&last| self.len() >= 16_384 && last as usize / 64 <= self.len())
+            .map(|&last| {
+                let mut bits = vec![0u64; last as usize / 64 + 1];
+                for &id in self.ids() {
+                    bits[id as usize / 64] |= 1 << (id % 64);
+                }
+                bits
+            });
+        for chunk in rows.chunks(8192) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            ids.extend(chunk.iter().copied().filter(|id| {
+                match &membership {
+                    Some(bits) => bits
+                        .get(*id as usize / 64)
+                        .is_some_and(|word| word & (1 << (*id % 64)) != 0),
+                    None => self.contains(id),
+                }
+            }));
+        }
+        Ok(ids)
     }
 
     pub fn totals(&self, index: &Index, cancel: &AtomicBool) -> Totals {
@@ -301,5 +394,28 @@ mod tests {
         selected.one(4);
         assert_eq!(previous.ids(), [1, 4, 7, 8, 9]);
         assert_eq!(selected.ids(), [4]);
+    }
+
+    #[test]
+    fn large_selection_projects_only_matching_rows_and_preserves_sort_order() {
+        let count = 2_000_000;
+        let selected = Selection::default().merged((0..count).step_by(4).collect());
+        let rows: Vec<_> = (0..count).rev().filter(|id| id % 3 == 0).collect();
+        let cancel = AtomicBool::new(false);
+        let projected = selected.in_table_order(&rows, &cancel).unwrap();
+        assert!(
+            projected
+                .iter()
+                .copied()
+                .eq((0..count).rev().filter(|id| id % 12 == 0))
+        );
+        let narrowed = selected
+            .restrict_to(&rows, &cancel)
+            .unwrap()
+            .without(vec![0, 12, 12]);
+        assert_eq!(narrowed.ids()[..2], [24, 36]);
+        assert_eq!(narrowed.len(), projected.len() - 2);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(selected.in_table_order(&rows, &cancel).is_err());
     }
 }

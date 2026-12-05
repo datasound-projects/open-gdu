@@ -155,6 +155,11 @@ impl State {
         self.data.as_ref().map(|data| data.modules[module as usize])
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn catalog(&self, rules: &[Rule]) -> Option<Arc<Catalog>> {
+        self.data.clone().filter(|_| self.rules == rules)
+    }
+
     pub(crate) fn module(&self) -> Module {
         self.module
     }
@@ -513,7 +518,7 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
         ));
         if let Some(id) = state.provider {
             let (name, module) = data.provider(id);
-            let key = format!("{} · {name}", module.label());
+            let key = module.provider_history_key(name);
             if let Some(delta) = trend.providers.get(&key) {
                 ui.label(label(
                     format!("Provider allocation change · {}", signed_size(*delta)),

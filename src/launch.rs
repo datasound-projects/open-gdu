@@ -431,17 +431,48 @@ mod tests {
         app.history_ready(&ctx);
         crate::app::navigation_tests::wait(&mut app, &ctx, 1100.0, App::stored_data_idle);
         app.first_scan = false;
-        app.cleanup_page = 1;
         app.cleanup_review.basket = Default::default();
         app.cleanup_review.save_error = Some("Could not read the saved cleanup basket".into());
         let size = Vec2::new(1100.0, 800.0);
         let _ = render(&mut app, &ctx, size, vec![]);
         let frame = render(&mut app, &ctx, size, vec![]);
         assert!(text_rect(&frame, "Retry basket storage").is_some());
-        assert!(text_rect(&frame, "Your review basket is empty").is_none());
+        assert!(text_rect(&frame, "Your Cleanup Basket is empty").is_none());
         app.cleanup_review.save_error = None;
         let frame = render(&mut app, &ctx, size, vec![]);
-        assert!(text_rect(&frame, "Your review basket is empty").is_some());
+        assert!(text_rect(&frame, "Your Cleanup Basket is empty").is_some());
+    }
+
+    #[test]
+    fn explore_routes_suggestions_and_duplicates_from_the_same_scan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        fs::write(root.join("fixture.txt"), b"fixture").unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root], View::Explore, None);
+        crate::app::navigation_tests::wait(&mut app, &ctx, 1120.0, App::results_current);
+        let size = Vec2::new(1120.0, 800.0);
+        let scan = app.scan.clone().unwrap();
+        for (caption, view) in [
+            ("Suggestions", View::Suggestions),
+            ("Verified Duplicates", View::Duplicates),
+        ] {
+            let _ = render(&mut app, &ctx, size, vec![]);
+            let frame = render(&mut app, &ctx, size, vec![]);
+            let button = text_rect(&frame, caption).expect("Explore tab").center();
+            click(&mut app, &ctx, size, button);
+            assert!(app.view == view);
+            assert!(std::sync::Arc::ptr_eq(app.scan.as_ref().unwrap(), &scan));
+        }
+        app.change_view(View::Cleanup, &ctx);
+        let _ = render(&mut app, &ctx, size, vec![]);
+        let frame = render(&mut app, &ctx, size, vec![]);
+        assert!(text_rect(&frame, "Verified Duplicates").is_none());
+        let basket = text_rect(&frame, "Cleanup Basket").expect("basket navigation");
+        let action = text_rect(&frame, "Select all")
+            .or_else(|| text_rect(&frame, "Your Cleanup Basket is empty"))
+            .expect("basket content");
+        assert!(basket.left() < action.left());
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub enum Interaction {
     Tool(Box<(Tool, References)>),
     Item(Weak<Scan>, Id, ItemAction),
     Select(Weak<Scan>, Vec<Id>),
+    AddToBasket(Weak<Scan>, Vec<Id>),
 }
 
 pub enum ItemAction {
@@ -155,6 +156,10 @@ impl<'a> State<'a> {
             Tool::Status => {
                 Ok("Read the current stage, discovered item count and coverage status.".into())
             }
+            Tool::Basket(args) => {
+                tools::offset(args.offset)?;
+                Ok("Read cleanup states, non-sensitive reasons and allocation estimates. Item names and paths stay local.".into())
+            }
             Tool::StartSecurity(args) => {
                 ensure!(
                     !self.newer_scan_running,
@@ -230,6 +235,7 @@ impl<'a> State<'a> {
                     Tool::Compare => Ok("Find and compare the latest complete local snapshot with the same scope and settings.".into()),
                     Tool::ApplicationStorage(args) => Ok(format!("Read local application storage and possible leftovers matching {:?}.", args.name()?)),
                     Tool::Workspaces => Ok("Read developer and AI groups from the current GDU index. Runtime services stay untouched.".into()),
+                    Tool::Models => Ok("Read model weights, caches and recognized formats from the current GDU index. No files are opened.".into()),
                     _ => Ok(format!("{} using the current GDU index.", tool.title())),
                 }
             }
@@ -316,7 +322,12 @@ impl App {
                     self.action(ctx, action);
                 }
             }
-            Interaction::Select(bound, ids) => {
+            interaction @ (Interaction::Select(..) | Interaction::AddToBasket(..)) => {
+                let (bound, ids, stage) = match interaction {
+                    Interaction::Select(bound, ids) => (bound, ids, false),
+                    Interaction::AddToBasket(bound, ids) => (bound, ids, true),
+                    _ => unreachable!(),
+                };
                 if let Some(scan) = self.scan.clone()
                     && !self.stale
                     && self.scan_job.is_none()
@@ -331,6 +342,10 @@ impl App {
                         })
                         .collect::<Vec<_>>();
                     let count = accepted.len();
+                    if count != 0 && stage {
+                        self.bookmark_ids(ctx, Arc::new(accepted), "Accepted AI proposal");
+                        return;
+                    }
                     if count != 0 {
                         self.change_view(View::Explore, ctx);
                         self.close_finder_review();
@@ -377,6 +392,10 @@ impl App {
         let ready = |data| Ok(LocalWork::Ready(Evidence::status(data)));
         match tool {
             Tool::Status => return Ok(LocalWork::Ready(state.status(self))),
+            Tool::Basket(args) => {
+                let offset = tools::offset(args.offset)?;
+                return ready(self.cleanup_basket_evidence(offset));
+            }
             Tool::StartScan(args) => {
                 ensure!(
                     self.finder_review_ready_for_scan(),
@@ -479,7 +498,8 @@ impl App {
                     total += 1;
                 }
                 return ready(json!({
-                    "snapshot":report.id, "count":total, "page":page,
+                    "snapshot":report.id, "observed_at":report.finished, "visible_processes":report.processes.len(),
+                    "count":total, "page":page,
                     "next_offset":tools::next_offset(offset,total),
                     "limitations":"User-visible socket snapshot. Process identities and IP addresses stay local. Direction and reachability are unknown."
                 }));
@@ -663,15 +683,36 @@ impl App {
                     },
                 )))
             }
-            Tool::Workspaces => {
+            Tool::Workspaces | Tool::Models => {
+                let models_only = matches!(tool, Tool::Models);
                 let dup = self.dup.clone();
-                let docker = self.intelligence.docker_summary();
+                let docker = (!models_only)
+                    .then(|| self.intelligence.docker_summary())
+                    .flatten();
+                let rules = self.settings.workspace_rules.clone();
+                let cached = self.intelligence.catalog.catalog(&rules);
                 Ok(LocalWork::Running(Job::spawn(
                     ctx,
                     "Summarising developer and AI workspace",
                     move |cancel, _| {
-                        developer_storage(&scan, dup.as_deref(), docker, cancel)
-                            .map_err(|e| e.to_string())
+                        let report = cached
+                            .map_or_else(
+                                || {
+                                    open_gdu::workspace::catalog::build(&scan.index, &rules, cancel)
+                                        .map(Arc::new)
+                                },
+                                Ok,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        developer_storage(
+                            &scan,
+                            &report,
+                            dup.as_deref(),
+                            docker,
+                            models_only,
+                            cancel,
+                        )
+                        .map_err(|e| e.to_string())
                     },
                 )))
             }
@@ -736,8 +777,61 @@ impl App {
             | Tool::SecurityFinding(_)
             | Tool::SecurityNetwork(_)
             | Tool::SecurityHistory
-            | Tool::ShowSecurity => unreachable!(),
+            | Tool::ShowSecurity
+            | Tool::Basket(_) => unreachable!(),
         }
+    }
+
+    fn cleanup_basket_evidence(&self, offset: usize) -> serde_json::Value {
+        use open_gdu::operations::{BasketCounts, State};
+        let review = &self.cleanup_review;
+        let batch = review
+            .lifecycle
+            .as_ref()
+            .and_then(|batch| batch.try_lock().ok());
+        let rows = review.basket.entries();
+        let phase = |item| crate::app::CleanupReview::lifecycle_for(item, batch.as_deref());
+        let counts = BasketCounts::of(rows.iter().map(|item| phase(item).state));
+        let totals = review.basket.totals(
+            rows.iter()
+                .filter(|item| phase(item).state == State::Ready)
+                .map(|item| &item.path),
+        );
+        let page: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(PAGE)
+            .map(|(i, item)| {
+                let phase = phase(item);
+                json!({
+                    "item_number": i + 1,
+                    "state": phase.state,
+                    "reason": phase.public_reason(),
+                    "recorded_allocated_bytes": (!item.size_unknown).then_some(item.bytes),
+                })
+            })
+            .collect();
+        let active = batch.as_ref().map(|batch| {
+            let totals = BasketCounts::of(batch.members().map(|item| item.lifecycle.state));
+            json!({"state":totals.batch_state(),"totals":totals})
+        });
+        let actions = self
+            .cleanup_events
+            .iter()
+            .take(6)
+            .map(|outcome| {
+                json!({
+                    "at":outcome.at,"state":outcome.state(),"verified":outcome.verified,
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "basket_counts":counts,"items":page,"next_offset":tools::next_offset(offset, rows.len()),
+            "ready_allocation_upper_bound_bytes":totals.bytes,"ready_unmeasured":totals.unmeasured,
+            "actual_reclaimed_bytes":null,"recent_results":actions,"current_batch":active,
+            "approval":"Only the user can validate and authorize removal from the Open-GDU review.",
+        })
     }
 
     pub fn assistant_duplicate_counts(&self, ids: &[Id]) -> Vec<Option<usize>> {
@@ -779,20 +873,16 @@ fn retains_duplicate(retained: &[Id], id: Id, end: Id) -> bool {
 
 fn reviewable_directory(scan: &Scan, id: Id, settings: &Settings) -> bool {
     let node = scan.index.get(id);
-    !scan.no_delete
-        && node.parent.is_some()
-        && !matches!(node.category, 0 | 1 | 10 | 12 | 18 | 24 | 26)
+    open_gdu::operations::suggestion_restriction(scan, id, settings).is_ok()
         && tools::can_read_path(scan, id, settings)
         && node.cleanup.is_some_and(|id| {
-            matches!(
-                scan.index.matches[id as usize].category.as_str(),
-                "build-artifact" | "package-cache" | "app-cache"
-            )
+            let rule = &scan.index.matches[id as usize];
+            rule.confidence == "safe"
+                && matches!(
+                    rule.category.as_str(),
+                    "build-artifact" | "package-cache" | "app-cache"
+                )
         })
-        && !scan
-            .index
-            .ancestors(id)
-            .any(|id| scan.index.get(id).a.read_error)
 }
 
 fn cleanup_plan(
@@ -1026,46 +1116,66 @@ fn evidence_position(ids: &mut Vec<Id>, id: Id) -> usize {
 
 fn developer_storage(
     scan: &Arc<Scan>,
+    report: &open_gdu::workspace::catalog::Catalog,
     duplicates: Option<&open_gdu::duplicates::Report>,
     docker: Option<Value>,
+    models_only: bool,
     cancel: &AtomicBool,
 ) -> Result<Evidence> {
-    use open_gdu::workspace::catalog::{Catalog, Module, build};
-    let report = build(&scan.index, &scan.settings.workspace_rules, cancel)?;
+    use open_gdu::workspace::catalog::{Catalog, Kind, Module, model_format};
+    let belongs = |provider| !models_only || report.provider(provider).1 == Module::Models;
     let mut ids = Vec::new();
     let mut samples = std::collections::HashSet::new();
+    let mut formats = std::collections::BTreeMap::new();
     for row in &report.entries {
-        if ids.len() >= 20 {
+        if !models_only && ids.len() == 20 {
             break;
         }
-        if !row.kind.private() && Catalog::is_builtin(row.provider) && samples.insert(row.provider)
+        if !belongs(row.provider) {
+            continue;
+        }
+        if models_only
+            && row.kind == Kind::Weight
+            && let Some(format) = model_format(scan.index.label(row.id))
+        {
+            *formats.entry(format).or_insert(0_u64) += 1;
+        }
+        if ids.len() < 20
+            && !row.kind.private()
+            && Catalog::is_builtin(row.provider)
+            && samples.insert(row.provider)
         {
             ids.push(row.id);
         }
     }
-    let providers = report.providers.iter().filter(|&(&id, _)| Catalog::is_builtin(id))
+    let providers = report.providers.iter().filter(|&(&id, _)| belongs(id) && Catalog::is_builtin(id))
         .map(|(&id, footprint)| {
             let (name, module) = report.provider(id);
             json!({"provider": name, "workspace": module.label(), "allocated_bytes": footprint.allocated,
                 "logical_bytes": footprint.apparent, "indexed_files": footprint.files})
         }).collect::<Vec<_>>();
-    let modules = Module::ALL.map(|module| {
+    let modules: Vec<_> = Module::ALL.into_iter().filter(|&module| !models_only || module == Module::Models).map(|module| {
         let footprint = report.modules[module as usize];
         json!({"workspace": module.label(), "allocated_bytes": footprint.allocated, "indexed_files": footprint.files})
-    });
+    }).collect();
     let duplicate_items = duplicates.map(|report| {
         ids.iter()
             .filter(|&id| report.membership.contains_key(id))
             .count()
     });
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "Local inventory read cancelled"
+    );
     Ok(Evidence::indexed(
         scan,
         ids,
         json!({
             "workspaces":modules, "providers":providers, "docker_guest_summary":docker,
+            "recognized_model_weight_formats":models_only.then_some(formats),
             "source":"GDU index with local ecosystem markers",
             "verified_duplicates_in_sample":duplicate_items,
-            "note":"File allocation is measured. Provider roles are inferred. Private coding histories, configuration and credentials are excluded from representative references. Active usage and recoverable allocation require separate evidence."
+            "note":"File allocation is measured. Provider roles are inferred. File formats do not establish an open-weight license, a loadable model, or runtime activity. Private coding histories, configuration and credentials are excluded from representative references. Recoverable allocation requires separate evidence."
         }),
     ))
 }
@@ -1327,6 +1437,10 @@ mod tests {
         assert!(work.data.to_string().contains("AI models"));
         assert!(!work.data.to_string().contains("withheld-name"));
         assert!(work.data["docker_guest_summary"].is_null());
+        let models = await_result(app.run_assistant_tool(&ctx, Tool::Models, &refs).unwrap());
+        assert_eq!(models.data["recognized_model_weight_formats"]["GGUF"], 1);
+        assert_eq!(models.data["workspaces"].as_array().unwrap().len(), 1);
+        assert!(!models.data.to_string().contains("withheld-name"));
         let work = await_result(
             app.run_assistant_tool(
                 &ctx,
