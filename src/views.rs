@@ -1,6 +1,6 @@
 use crate::{
     age_plot::{Mode as AgeMode, PlotAction, RelationshipSources},
-    app::{Action, App, Job, Projection, View, label, message},
+    app::{Action, AgeTable, App, Job, Projection, View, label, message},
     charts::*,
     visual::{self, dialog, full_card, line, paint_line, pane, progress, state},
 };
@@ -1967,7 +1967,7 @@ fn explore(app: &mut App, ui: &mut Ui, scan: &Scan) {
     file_tools(app, ui, index);
     ui.add_space(4.0);
     app.update_rows(ui.ctx());
-    let reveal = if app.files.job.is_none() {
+    let reveal = if !app.files.updating() {
         app.reveal_row.take()
     } else {
         None
@@ -2047,10 +2047,14 @@ fn file_tools(app: &mut App, ui: &mut Ui, index: &Index) {
         }
         if cfg!(target_os = "macos")
             && !app.selected.is_empty()
-            && action_button(ui, "Move to Trash…", app.finder_review_ready())
-                .on_disabled_hover_text("Select files or folders from a current scan.")
-                .on_hover_text("Review explicitly selected items · ⌘Delete")
-                .clicked()
+            && action_button(
+                ui,
+                "Move to Trash…",
+                app.finder_review_ready() && app.age_actions_ready(),
+            )
+            .on_disabled_hover_text("Select files or folders from a current scan.")
+            .on_hover_text("Review explicitly selected items · ⌘Delete")
+            .clicked()
         {
             app.review_selected(ui.ctx(), Method::Trash);
         }
@@ -2058,11 +2062,23 @@ fn file_tools(app: &mut App, ui: &mut Ui, index: &Index) {
             && action_button(
                 ui,
                 "Add to cleanup",
-                !app.stale && app.cleanup_job_label().is_none(),
+                !app.stale
+                    && app.cleanup_job_label().is_none()
+                    && app.age_actions_ready()
+                    && (app.view != View::Age
+                        || app.selected.len() <= crate::selection::BASKET_LIMIT),
+            )
+            .on_disabled_hover_text(
+                "Wait for the current results or narrow the selection to fit the Cleanup Basket.",
             )
             .clicked()
         {
-            app.bookmark_ids(ui.ctx(), app.selected.shared_ids(), "Selected in Explore");
+            let reason = if app.view == View::Age {
+                "Selected in Size over time"
+            } else {
+                "Selected in Explore"
+            };
+            app.bookmark_ids(ui.ctx(), app.selected.shared_ids(), reason);
         }
     });
     if app.show_explorer_filters {
@@ -2100,12 +2116,12 @@ fn explore_filters(app: &mut App, ui: &mut Ui, index: &Index) {
             });
             sort_picker(ui, "explore-sort", &mut app.files.filter.sort);
             kind_picker(ui, "explore-kind", &mut app.files.filter.kind);
-        let selectable = app.files.job.is_none()
+        let selectable = !app.files.updating()
             && app.selection_merge.is_none()
             && !app.files.rows.ids.is_empty()
             && !app.stale
             && app.scan_job.is_none();
-        if action_button(ui, "Select results", selectable)
+        if app.view != View::Age && action_button(ui, "Select results", selectable)
             .on_hover_text("Add all matching rows · ⌘A")
             .clicked()
         {
@@ -2246,7 +2262,7 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
         if total < 480.0 { 68.0 } else { 90.0 },
         if total >= 565.0 { 82.0 } else { 0.0 },
         if total >= 430.0 { 95.0 } else { 0.0 },
-        if total >= 730.0 { 48.0 } else { 0.0 },
+        if total >= 730.0 { 64.0 } else { 0.0 },
     ];
     let category_width = if total >= 675.0 {
         (total * 0.19).clamp(98.0, 230.0)
@@ -2265,13 +2281,24 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
     let filter = &app.files.filter;
     let by_access = filter.date_field == DateField::Accessed;
     let by_creation = filter.date_field == DateField::Created
-        || matches!(filter.sort, Sort::CreatedOldest | Sort::CreatedNewest);
+        || (!age && matches!(filter.sort, Sort::CreatedOldest | Sort::CreatedNewest));
+    let age_at = app
+        .scan
+        .as_ref()
+        .and_then(|scan| platform::unix_seconds(Some(scan.started_at)));
     let labels = [
         ("NAME", Some(Sort::Name)),
         ("ALLOCATED", Some(Sort::Largest)),
         ("APPARENT", None),
         if by_creation {
-            ("CREATED UTC", Some(Sort::CreatedNewest))
+            (
+                "CREATED UTC",
+                Some(if age {
+                    Sort::Newest
+                } else {
+                    Sort::CreatedNewest
+                }),
+            )
         } else if by_access {
             ("ACCESSED UTC", Some(Sort::Newest))
         } else {
@@ -2279,7 +2306,7 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
         },
         (
             "AGE",
-            Some(if by_creation {
+            Some(if by_creation && !age {
                 Sort::CreatedOldest
             } else {
                 Sort::Oldest
@@ -2367,7 +2394,7 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
             filter.sort = sort;
         }
     }
-    if app.files.job.is_some() {
+    if app.files.updating() {
         full_card(ui, |ui| {
             progress(ui, "Updating results");
             if !age
@@ -2394,30 +2421,52 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
         state(ui, "Could not apply filters", error);
         return;
     }
-    let rows = &app.files.rows.ids;
+    let Some(rows) = app.visible_file_rows() else {
+        progress(ui, "Preparing chart results");
+        return;
+    };
     if rows.is_empty() {
-        state(
-            ui,
-            "No matching items",
-            "Change the filters, search text or selected folder.",
-        );
+        let (title, help) = match app.age_table() {
+            AgeTable::Selected if age => (
+                "No items selected",
+                "Switch to all results or chart matches to select items.",
+            ),
+            AgeTable::Matches if age => (
+                "No chart matches in these results",
+                "Adjust the chart, filters or search.",
+            ),
+            _ => (
+                "No matching items",
+                "Change the filters, search text or selected folder.",
+            ),
+        };
+        state(ui, title, help);
         return;
     }
-    let groups = &app.files.rows.groups;
-    let header_rows = &app.files.rows.headers;
+    let (groups, header_rows) = app.visible_file_groups();
     ui.spacing_mut().item_spacing.y = 2.0;
     let tree = !age
         && app.search.trim().is_empty()
         && app.category.is_none()
         && app.files.filter.hierarchical();
-    let show_location = !tree && !age && total >= 420.0;
+    let show_location = !tree && total >= 420.0;
     let row_height = if show_location { 39.0 } else { 29.0 };
     let base_folder = app.scope_folder(index);
     let mut toggle_folder = None;
+    let mut age_folder = None;
     let max_height = (ui.available_height() - 24.0).max(37.0);
     let row_total = rows.len() + groups.len();
+    let row_count = rows.len();
     let mut scroll = ScrollArea::vertical()
-        .id_salt(if age { "age-table" } else { "explore-table" })
+        .id_salt(if age {
+            match app.age_table() {
+                AgeTable::All => "age-table",
+                AgeTable::Matches => "age-matches",
+                AgeTable::Selected => "age-selected",
+            }
+        } else {
+            "explore-table"
+        })
         .max_height(max_height)
         .auto_shrink([false, false]);
     if let Some(position) = reveal.and_then(|id| rows.iter().position(|&row| row == id)) {
@@ -2486,6 +2535,8 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
                 vec2(19., ui.spacing().interact_size.y),
             );
             let mut checked = is_selected;
+            let selectable =
+                !age || ((is_selected || app.age_item_selectable(id)) && app.age_actions_ready());
             // Keep the overlay widget from advancing the virtual table's row cursor.
             let mut checkbox = ui.new_child(
                 egui::UiBuilder::new()
@@ -2493,8 +2544,25 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
                     .id_salt(("select-entry", id)),
             );
             let check = checkbox
-                .add(egui::Checkbox::without_text(&mut checked))
-                .on_hover_text("Include or remove this item from Selection");
+                .add_enabled(selectable, egui::Checkbox::without_text(&mut checked))
+                .on_hover_text(if age && n.folder {
+                    "Check or uncheck this folder and its contents"
+                } else {
+                    "Include or remove this item from Selection"
+                })
+                .on_disabled_hover_text(
+                    "This item is unavailable for cleanup selection. You can still inspect it.",
+                );
+            if age {
+                check.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::CheckBox,
+                        selectable,
+                        is_selected,
+                        format!("Select {}", index.label(id)),
+                    )
+                });
+            }
             let mut left = rect.left() + CHECK_COLUMN;
             let parent = n
                 .parent
@@ -2585,7 +2653,15 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
                 size(n.a.allocated),
                 size(n.a.apparent),
                 date(timestamp),
-                age_days(timestamp).map_or_else(|| "—".into(), |d| format!("{d}d")),
+                timestamp
+                    .and_then(|stamp| {
+                        age_at
+                            .map(|at| {
+                                at.saturating_sub(stamp).max(0) as u64 / open_gdu::model::DAY as u64
+                            })
+                            .or_else(|| age_days(Some(stamp)))
+                    })
+                    .map_or_else(|| "—".into(), |d| format!("{d}d")),
                 index.category(app.category_for(index, id)).into(),
             ];
             for (i, value) in values.into_iter().enumerate() {
@@ -2642,11 +2718,15 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
             if check.changed() {
                 click = Some((id, position, true, range));
             } else if r.double_clicked() {
-                action = Some(if n.folder {
-                    Action::Explore(id)
+                if age && n.folder {
+                    age_folder = Some(id);
                 } else {
-                    Action::Preview(id)
-                });
+                    action = Some(if n.folder {
+                        Action::Explore(id)
+                    } else {
+                        Action::Preview(id)
+                    });
+                }
             } else if r.clicked() {
                 click = Some((id, position, multi, range));
             }
@@ -2661,7 +2741,9 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
             }
         }
     });
-    if let Some(id) = toggle_folder {
+    if let Some(id) = age_folder {
+        app.open_age_folder(index, id);
+    } else if let Some(id) = toggle_folder {
         let expanded = std::sync::Arc::make_mut(&mut app.files.filter.expanded);
         if !expanded.remove(&id) {
             expanded.insert(id);
@@ -2674,8 +2756,8 @@ fn table(app: &mut App, ui: &mut Ui, index: &Index, age: bool, reveal: Option<Id
     }
     ui.label(label(
         format!(
-            "{} matched · {} selected",
-            commas(app.files.rows.ids.len()),
+            "{} shown · {} selected",
+            commas(row_count),
             commas(app.selected.len())
         ),
         MUTED,
@@ -2701,11 +2783,16 @@ fn native_category_picker(ui: &mut Ui, id: &str, selection: &mut Option<&'static
 fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
     let index = &scan.index;
     let mut plot = app.age_plot.take().unwrap_or_default();
+    plot.age_at = platform::unix_seconds(Some(scan.started_at));
     file_tools(app, ui, index);
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("age-dates")
             .selected_text(if plot.elapsed {
-                "Elapsed age"
+                match app.files.filter.date_field {
+                    DateField::Modified => "Since modification",
+                    DateField::Created => "Since creation",
+                    DateField::Accessed => "Since last access",
+                }
             } else {
                 app.files.filter.date_field.label()
             })
@@ -2767,9 +2854,7 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
             }
             return None;
         }
-        if app.files.job.is_some()
-            || (app.files.rows.spatial.is_none() && app.files.error.is_none())
-        {
+        if app.files.updating() || (app.files.rows.spatial.is_none() && app.files.error.is_none()) {
             progress(ui, "Updating the storage map");
             return None;
         }
@@ -2778,12 +2863,14 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
         }
         plot.sync(&app.files.rows);
         if plot.mode == AgeMode::Distribution {
-            let at = platform::unix_seconds(Some(scan.started_at)).unwrap_or(0);
+            let at = plot.age_at.unwrap_or_else(open_gdu::model::now);
             plot.distribution(
                 ui,
                 at,
                 app.files.rows.ids.len(),
                 app.files.filter.date_field,
+                app.age_bands(),
+                app.age_actions_ready(),
             )
         } else if plot.mode == AgeMode::Clusters {
             plot.clusters(
@@ -2812,39 +2899,91 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
     });
     app.age_plot = Some(plot);
     let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-    let reveal = match action {
+    match action {
         Some(PlotAction::Click(id)) => {
-            app.select(id, multi);
-            if !app.selected.contains(&id) {
-                app.focus = app.selected.ids().first().copied();
-            }
-            app.focus
+            app.choose_age_point(id, multi);
         }
         Some(PlotAction::Select(spatial, bounds)) => {
-            app.select_age_region(ui.ctx(), spatial, bounds, multi);
-            None
+            app.select_age_region(ui.ctx(), spatial, bounds, multi, None);
+        }
+        Some(PlotAction::AgeBand(spatial, bounds, band)) => {
+            app.select_age_region(ui.ctx(), spatial, bounds, true, Some(band));
         }
         #[cfg(target_os = "macos")]
         Some(PlotAction::AskMembers(ids)) => {
             app.ask_ai(ui.ctx(), ids, "Explain what these group members have in common and what I should check before removing any.");
-            None
         }
         Some(PlotAction::Explore(id)) => {
-            app.open_explorer(index, id);
+            if index.get(id).folder {
+                app.open_age_folder(index, id);
+            } else {
+                app.action(ui.ctx(), Action::Preview(id));
+            }
             return;
         }
         Some(PlotAction::Snapshot(id)) => {
             app.select_history_range(id, None);
             app.show_snapshot = true;
-            None
         }
         Some(PlotAction::LoadApplications) => {
             app.load_inventory(ui.ctx());
-            None
         }
-        Some(PlotAction::Cluster(_)) | None => None,
-    };
+        Some(PlotAction::Cluster(_)) | None => (),
+    }
     ui.add_space(5.0);
+    ui.horizontal_wrapped(|ui| {
+        for (mode, title) in [
+            (AgeTable::All, "All results"),
+            (AgeTable::Matches, "Chart matches"),
+            (AgeTable::Selected, "Selected items"),
+        ] {
+            if mode == AgeTable::Matches && !app.has_age_matches() && app.age_table() != mode {
+                continue;
+            }
+            if ui
+                .selectable_label(app.age_table() == mode, title)
+                .clicked()
+            {
+                app.set_age_table(mode);
+            }
+        }
+        let can_select =
+            app.age_actions_ready() && app.visible_file_rows().is_some_and(|rows| !rows.is_empty());
+        if action_button(ui, "Select results", can_select)
+            .on_hover_text("Check eligible visible files · ⌘A")
+            .clicked()
+        {
+            app.select_results(ui.ctx());
+        }
+        if (!app.selected.is_empty() || app.has_age_matches() || app.age_bands() != 0)
+            && ui.button("Clear selection").clicked()
+        {
+            app.clear_selection();
+        }
+    });
+    if app.age_table() == AgeTable::Matches {
+        ui.label(label("Bulk selection checks eligible files. Check folders individually to include their contents.", MUTED, 10.5));
+    }
+    if !app.selected.is_empty() && app.age_actions_ready() {
+        let allocation = app.selection_totals.as_ref().map_or_else(
+            || "calculating allocation".into(),
+            |totals| format!("up to {} allocated", size(totals.upper_bound)),
+        );
+        ui.label(label(
+            format!(
+                "{} · {allocation}",
+                counted(app.selected.len(), "checked item", "checked items")
+            ),
+            SILVER,
+            11.0,
+        ));
+    }
+    app.prepare_age_table(ui.ctx());
+    let reveal = if app.visible_file_rows().is_some() && !app.files.updating() {
+        app.reveal_row.take()
+    } else {
+        None
+    };
     table(app, ui, index, true, reveal);
 }
 

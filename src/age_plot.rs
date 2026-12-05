@@ -194,6 +194,7 @@ struct Drag {
 pub enum PlotAction {
     Click(Id),
     Select(Arc<Spatial>, Bounds),
+    AgeBand(Arc<Spatial>, Bounds, u8),
     Explore(Id),
     Snapshot(usize),
     LoadApplications,
@@ -233,6 +234,7 @@ struct CachedCells {
 pub struct AgePlot {
     pub mode: Mode,
     pub elapsed: bool,
+    pub age_at: Option<i64>,
     scale: Scale,
     cached_cells: Option<CachedCells>,
     age_bands: Option<(i64, Vec<Cell>)>,
@@ -725,7 +727,14 @@ impl AgePlot {
         } else {
             by.label()
         };
-        grid(ui, rect, viewport, logarithmic, self.elapsed, caption);
+        grid(
+            ui,
+            rect,
+            viewport,
+            logarithmic,
+            self.elapsed.then(|| self.age_at.unwrap_or_else(now)),
+            caption,
+        );
         let painter = ui.painter().with_clip_rect(rect);
         let dimensions = rect.size();
         if self
@@ -871,14 +880,16 @@ impl AgePlot {
                     date(node.a.mtime),
                 ));
             } else {
-                if clicked {
+                if clicked && response.double_clicked() {
                     let expanded = View::fit(cell.bounds, logarithmic);
                     self.view = Some(View {
                         time: expanded.time.constrain(fitted.time),
                         size: expanded.size.constrain(fitted.size),
                     });
+                } else if clicked {
+                    action = Some(PlotAction::Select(data.clone(), cell.bounds));
                 }
-                response.on_hover_text(format!("{} items · {} allocated\n{} to {}\nClick to zoom. Select an area to select every item in it.",
+                response.on_hover_text(format!("{} items · {} allocated\n{} to {}\nClick to review matching items. Double-click to zoom.",
                     cell.count, size(cell.bytes), timestamp_label(cell.bounds.time[0]), timestamp_label(cell.bounds.time[1])));
             }
         }
@@ -927,6 +938,8 @@ impl AgePlot {
         at: i64,
         matched: usize,
         date_field: DateField,
+        bands: u8,
+        ready: bool,
     ) -> Option<PlotAction> {
         let source = self.source.as_ref()?;
         let Some(total) = source.summary() else {
@@ -969,20 +982,41 @@ impl AgePlot {
             11.0,
         ));
         let mut action = None;
-        for cell in &self.age_bands.as_ref()?.1 {
-            let name = names[band(cell.bounds.time[0])];
+        let binned = &self.age_bands.as_ref()?.1;
+        for (i, name) in names.into_iter().enumerate() {
+            let cell = binned.iter().find(|cell| band(cell.bounds.time[0]) == i);
+            let active = bands & (1 << i) != 0;
+            if cell.is_none() && !active {
+                continue;
+            }
+            let count = cell.map_or(0, |cell| cell.count);
+            let bytes = cell.map_or(0, |cell| cell.bytes);
+            let bounds = Bounds {
+                time: [
+                    i.checked_sub(1)
+                        .map_or(i64::MIN, |j| thresholds[j].saturating_add(1)),
+                    thresholds.get(i).copied().unwrap_or(i64::MAX),
+                ],
+                bytes: [0, u64::MAX],
+            };
             ui.horizontal(|ui| {
-                let button = ui.add_sized(
-                    [ui.available_width().clamp(90.0, 145.0), 24.0],
-                    egui::Button::new(name).truncate(),
+                let button = ui.add_enabled(
+                    ready,
+                    egui::Button::selectable(active, name)
+                        .min_size(vec2(ui.available_width().clamp(90.0, 145.0), 24.0))
+                        .truncate(),
                 );
                 if button
-                    .on_hover_text(format!("Select all {} matching items", cell.count))
+                    .on_hover_text(if active {
+                        "Clear this age band"
+                    } else {
+                        "Show matches and select eligible entries"
+                    })
                     .clicked()
                 {
-                    action = Some(PlotAction::Select(source.clone(), cell.bounds));
+                    action = Some(PlotAction::AgeBand(source.clone(), bounds, i as u8));
                 }
-                let share = cell.bytes as f64 / total.bytes.max(1) as f64;
+                let share = bytes as f64 / total.bytes.max(1) as f64;
                 ui.add(
                     egui::ProgressBar::new(share as f32)
                         .desired_width((ui.available_width() - 156.0).clamp(32.0, 480.0))
@@ -992,8 +1026,8 @@ impl AgePlot {
                 ui.label(label(
                     format!(
                         "{} · {} items",
-                        size(cell.bytes),
-                        crate::views::commas(cell.count as usize)
+                        size(bytes),
+                        crate::views::commas(count as usize)
                     ),
                     SILVER,
                     11.5,
@@ -1089,7 +1123,7 @@ impl AgePlot {
             rect,
             viewport,
             self.log_scale(),
-            false,
+            None,
             "Snapshot captured · UTC",
         );
         let samples = &self.history.as_ref()?.samples;
@@ -1544,14 +1578,14 @@ fn visible_bins(data: &Spatial, view: View, rect: Rect, log: bool, density: bool
     })
 }
 
-fn grid(ui: &Ui, rect: Rect, view: View, log: bool, elapsed: bool, caption: &str) {
+fn grid(ui: &Ui, rect: Rect, view: View, log: bool, age_at: Option<i64>, caption: &str) {
     let paint = ui.painter();
     paint.rect_filled(rect, 5.0, Color32::from_rgb(8, 15, 12));
     paint.rect_stroke(rect, 5.0, Stroke::new(1.0, EDGE), StrokeKind::Inside);
     for (t, text) in time_ticks(
         view.time,
         (rect.width() / 100.0).clamp(2.0, 9.0) as usize,
-        elapsed,
+        age_at,
     ) {
         let x = rect.left() + rect.width() * view.time.fraction(t as f64) as f32;
         paint.vline(x, rect.y_range(), Stroke::new(0.7, EDGE));
@@ -1612,7 +1646,7 @@ fn grid(ui: &Ui, rect: Rect, view: View, log: bool, elapsed: bool, caption: &str
     paint.text(
         pos2(rect.center().x, rect.bottom() + 24.0),
         Align2::CENTER_TOP,
-        if !elapsed
+        if age_at.is_none()
             && (view.time.low.floor() as i64).div_euclid(DAY)
                 == (view.time.high.floor() as i64).div_euclid(DAY)
             && let Ok(stamp) = OffsetDateTime::from_unix_timestamp(view.time.low.floor() as i64)
@@ -1641,28 +1675,29 @@ fn nice_step(step: f64) -> f64 {
         }
 }
 
-fn time_ticks(span: Span, goal: usize, elapsed: bool) -> Vec<(i64, String)> {
+fn time_ticks(span: Span, goal: usize, age_at: Option<i64>) -> Vec<(i64, String)> {
     let need = span.width() / goal as f64;
     let low = span.low.ceil() as i64;
     let high = span.high.floor() as i64;
-    let current = now();
     let mut output = Vec::new();
     let mut push = |t, fallback: String| {
-        let difference: i64 = current.saturating_sub(t);
-        let label = if !elapsed {
-            fallback
-        } else if difference.abs() < DAY {
-            format!(
-                "{}{} hr",
-                if difference < 0 { "+" } else { "" },
-                difference.abs() / 3600
-            )
+        let label = if let Some(current) = age_at {
+            let difference: i64 = current.saturating_sub(t);
+            if difference.abs() < DAY {
+                format!(
+                    "{}{} hr",
+                    if difference < 0 { "+" } else { "" },
+                    difference.abs() / 3600
+                )
+            } else {
+                format!(
+                    "{}{} d",
+                    if difference < 0 { "+" } else { "" },
+                    difference.abs() / DAY
+                )
+            }
         } else {
-            format!(
-                "{}{} d",
-                if difference < 0 { "+" } else { "" },
-                difference.abs() / DAY
-            )
+            fallback
         };
         output.push((t, label));
     };
@@ -2092,7 +2127,7 @@ mod tests {
             high: stamp(2026, Month::January, 1),
         };
         assert_eq!(calendar_window(future, span.high as i64, 7), future);
-        let ticks = time_ticks(span, 8, false);
+        let ticks = time_ticks(span, 8, None);
         assert!(ticks.iter().any(|(time, _)| *time < 0));
         assert!(
             ticks

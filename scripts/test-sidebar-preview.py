@@ -51,6 +51,11 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
             # The later copy is the keeper. The app's session copy stays protected.
             modified = 1700000000 + (3600 if folder.name == "Copies" else 0)
             os.utime(copy, (modified, modified))
+        for name, days in (("Age old.txt", 400), ("Age middle.txt", 120), ("Age recent.txt", 2)):
+            path = home / "Downloads" / name
+            path.write_text("Age-selection fixture\n")
+            modified = int(time.time()) - days * 86_400
+            os.utime(path, (modified, modified))
         # A local finding lets the filter test run without collecting host telemetry.
         profile = scratch / "profile"
         profile.mkdir(mode=0o700, exist_ok=True)
@@ -303,6 +308,19 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 until("Age distribution")
                 click("Age distribution")
                 capture("age-distribution", until("Allocation by age", prefix=True))
+                until("1 year or older", enabled=True)
+                click("1 year or older")
+                until("Select Age old.txt", absent="Select Age recent.txt", enabled=True)
+                click("Selected items")
+                until("Select Age old.txt", absent="Select Age middle.txt")
+                until("90 days to 1 year", enabled=True)
+                click("90 days to 1 year")
+                capture("age-selected", until("Select Age middle.txt", absent="Select Age recent.txt"))
+                until("90 days to 1 year", enabled=True)
+                click("90 days to 1 year")
+                until("Select Age old.txt", absent="Select Age middle.txt")
+                click("Clear selection")
+                until("All results", absent="Chart matches")
                 click("Cleanup")
                 until("Space target")
                 click("Space target")

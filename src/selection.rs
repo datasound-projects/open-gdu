@@ -253,6 +253,73 @@ impl Selection {
         }
     }
 
+    pub fn without(&self, mut removed: Vec<Id>) -> Self {
+        removed.sort_unstable();
+        let mut removed = removed.into_iter().peekable();
+        let ids = self
+            .ids()
+            .iter()
+            .copied()
+            .filter(|id| {
+                while removed.peek().is_some_and(|other| other < id) {
+                    removed.next();
+                }
+                removed.peek() != Some(id)
+            })
+            .collect();
+        self.with_sorted_ids(ids)
+    }
+
+    pub fn restrict_to(&self, rows: &[Id], cancel: &AtomicBool) -> Result<Self, String> {
+        let mut ids = self.in_table_order(rows, cancel)?;
+        ids.sort_unstable();
+        Ok(self.with_sorted_ids(ids))
+    }
+
+    fn with_sorted_ids(&self, ids: Vec<Id>) -> Self {
+        if ids.len() == self.len() {
+            self.clone()
+        } else {
+            Self {
+                ids: Arc::new(ids),
+                revision: next_revision(),
+            }
+        }
+    }
+
+    pub fn in_table_order(&self, rows: &[Id], cancel: &AtomicBool) -> Result<Vec<Id>, String> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(self.len().min(rows.len()));
+        // A compact bitmap avoids a binary search per row for large selections on a dense index.
+        let membership = self
+            .ids()
+            .last()
+            .filter(|&&last| self.len() >= 16_384 && last as usize / 64 <= self.len())
+            .map(|&last| {
+                let mut bits = vec![0u64; last as usize / 64 + 1];
+                for &id in self.ids() {
+                    bits[id as usize / 64] |= 1 << (id % 64);
+                }
+                bits
+            });
+        for chunk in rows.chunks(8192) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            ids.extend(chunk.iter().copied().filter(|id| {
+                match &membership {
+                    Some(bits) => bits
+                        .get(*id as usize / 64)
+                        .is_some_and(|word| word & (1 << (*id % 64)) != 0),
+                    None => self.contains(id),
+                }
+            }));
+        }
+        Ok(ids)
+    }
+
     pub fn totals(&self, index: &Index, cancel: &AtomicBool) -> Totals {
         let mut totals = Totals::default();
         let mut covered = 0;
@@ -327,5 +394,28 @@ mod tests {
         selected.one(4);
         assert_eq!(previous.ids(), [1, 4, 7, 8, 9]);
         assert_eq!(selected.ids(), [4]);
+    }
+
+    #[test]
+    fn large_selection_projects_only_matching_rows_and_preserves_sort_order() {
+        let count = 2_000_000;
+        let selected = Selection::default().merged((0..count).step_by(4).collect());
+        let rows: Vec<_> = (0..count).rev().filter(|id| id % 3 == 0).collect();
+        let cancel = AtomicBool::new(false);
+        let projected = selected.in_table_order(&rows, &cancel).unwrap();
+        assert!(
+            projected
+                .iter()
+                .copied()
+                .eq((0..count).rev().filter(|id| id % 12 == 0))
+        );
+        let narrowed = selected
+            .restrict_to(&rows, &cancel)
+            .unwrap()
+            .without(vec![0, 12, 12]);
+        assert_eq!(narrowed.ids()[..2], [24, 36]);
+        assert_eq!(narrowed.len(), projected.len() - 2);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(selected.in_table_order(&rows, &cancel).is_err());
     }
 }

@@ -3,7 +3,7 @@ use eframe::egui::{
     self, Color32, Context, FontFamily, FontId, Key, Modifiers, RichText, Stroke, TextStyle, Ui,
 };
 use open_gdu::{
-    analytics::{Filter, Rows},
+    analytics::{Filter, RowGroup, Rows},
     duplicates,
     gdu::{self, Drive, Scan},
     history::{self, Changes, Impact, Snapshot},
@@ -350,13 +350,113 @@ pub struct FileResults {
     parked: Option<(Filter, selection::Selection)>,
     pub rows: Rows,
     requested: Option<Filter>,
-    pub job: Option<Job<Rows>>,
+    applied: Option<Filter>,
+    job: Option<Job<FileQuery>>,
     pub error: Option<String>,
     chart_job: Option<Job<open_gdu::age_index::Spatial>>,
     pub chart_error: Option<String>,
 }
 
+struct FileQuery {
+    rows: Rows,
+    narrowed: Option<(selection::Selection, selection::Selection)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AgeTable {
+    #[default]
+    All,
+    Matches,
+    Selected,
+}
+
+#[derive(Default)]
+struct AgeReview {
+    mode: AgeTable,
+    matches: selection::Selection,
+    bands: u8,
+    projected: Option<(AgeTable, u64, AgeRows)>,
+    job: Option<(AgeTable, u64, Job<AgeRows>)>,
+}
+
+struct AgeRows {
+    ids: Arc<Vec<Id>>,
+    groups: Vec<RowGroup>,
+    headers: Vec<usize>,
+}
+
+impl AgeRows {
+    fn project(
+        index: &Index,
+        base: &[Id],
+        groups: Vec<RowGroup>,
+        selection: &selection::Selection,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let ids = selection.in_table_order(base, cancel)?;
+        let mut result = Self {
+            ids: Arc::new(ids),
+            groups: Vec::new(),
+            headers: Vec::new(),
+        };
+        let mut next = 0;
+        for (start, name, count, _) in groups {
+            let first = next;
+            let mut bytes = 0u64;
+            for chunk in base[start..start + count].chunks(8192) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                for id in chunk {
+                    if result.ids.get(next) == Some(id) {
+                        bytes = bytes.saturating_add(index.direct_allocation(*id));
+                        next += 1;
+                    }
+                }
+            }
+            if next != first {
+                result.headers.push(first + result.groups.len());
+                result.groups.push((first, name, next - first, Some(bytes)));
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn age_candidate(
+    scan: &Scan,
+    settings: &Settings,
+    retained: &[Id],
+    id: Id,
+    individual: bool,
+) -> bool {
+    let node = scan.index.get(id);
+    // Folding the selection into an ancestor would include paths outside the chart query.
+    (!node.folder || individual)
+        && !retained
+            .get(retained.partition_point(|&item| item < id))
+            .is_some_and(|&item| item < node.end)
+        && operations::suggestion_restriction(scan, id, settings).is_ok()
+}
+
+pub struct SelectionChange {
+    selected: selection::Selection,
+    chart: Option<(selection::Selection, u8)>,
+}
+
+impl From<selection::Selection> for SelectionChange {
+    fn from(selected: selection::Selection) -> Self {
+        Self {
+            selected,
+            chart: None,
+        }
+    }
+}
+
 impl FileResults {
+    pub fn updating(&self) -> bool {
+        self.job.is_some()
+    }
     fn prepare_chart(&mut self, ctx: &Context, index: Arc<Index>) {
         if self.job.is_some()
             || self.error.is_some()
@@ -601,7 +701,8 @@ pub struct App {
     pub show_selection: bool,
     pub show_explorer_filters: bool,
     pub selection_totals: Option<selection::Totals>,
-    pub selection_merge: Option<Job<selection::Selection>>,
+    pub selection_merge: Option<Job<SelectionChange>>,
+    age_review: AgeReview,
     selection_summary: Option<Job<selection::Totals>>,
     selection_revision: u64,
     selection_anchor: Option<usize>,
@@ -754,6 +855,7 @@ impl App {
             show_explorer_filters: false,
             selection_totals: Some(selection::Totals::default()),
             selection_merge: None,
+            age_review: AgeReview::default(),
             selection_summary: None,
             selection_revision: 0,
             selection_anchor: None,
@@ -1081,6 +1183,7 @@ impl App {
     }
 
     pub fn change_view(&mut self, view: View, ctx: &Context) {
+        let entering_age = self.view != View::Age && view == View::Age;
         if self.view != view && !(self.view.shows_files() && view.shows_files()) {
             if self.view.shows_files() && self.rows_current() && !self.selected.is_empty() {
                 self.files.parked = self
@@ -1111,6 +1214,37 @@ impl App {
         if view == View::Applications && self.inventory.is_none() {
             self.load_inventory(ctx);
         }
+        if entering_age && self.rows_current() && !self.selected.is_empty() {
+            let scan = self.scan.as_ref().expect("current scan").clone();
+            let settings = self.settings.clone();
+            let retained = self.duplicate_scope.retained.clone();
+            let selected = self.selected.clone();
+            if selected.len() <= 128 {
+                self.selected = selection::Selection::default().merged(
+                    selected
+                        .ids()
+                        .iter()
+                        .copied()
+                        .filter(|&id| age_candidate(&scan, &settings, &retained, id, false))
+                        .collect(),
+                );
+            } else {
+                self.selection_merge = Some(Job::spawn(
+                    ctx,
+                    "Checking inherited selection",
+                    move |cancel, _| {
+                        let eligible = Self::age_candidates(
+                            &scan,
+                            &settings,
+                            &retained,
+                            selected.ids(),
+                            cancel,
+                        )?;
+                        Ok(selection::Selection::default().merged(eligible).into())
+                    },
+                ));
+            }
+        }
     }
 
     fn place(&self) -> Place {
@@ -1133,6 +1267,7 @@ impl App {
         if previous.view != self.view
             || (matches!(self.view, View::Overview | View::Explore)
                 && previous.folder != self.folder)
+            || (self.view == View::Age && previous.folder != self.folder)
         {
             if self.navigation.back.len() == 48 {
                 self.navigation.back.remove(0);
@@ -1435,6 +1570,10 @@ impl App {
         if !self.results_current() {
             return;
         }
+        if self.view == View::Age && !self.selected.contains(&id) && !self.age_item_selectable(id) {
+            self.focus = Some(id);
+            return;
+        }
         self.close_finder_review();
         self.selection_merge = None;
         if multi {
@@ -1446,12 +1585,17 @@ impl App {
     }
 
     pub fn select_row(&mut self, ctx: &Context, id: Id, row: usize, multi: bool, range: bool) {
-        if !self.rows_current() || self.files.rows.ids.get(row) != Some(&id) {
+        if !self.rows_current()
+            || self.visible_file_rows().and_then(|ids| ids.get(row)) != Some(&id)
+        {
             return;
         }
         if range && let Some(anchor) = self.selection_anchor {
             self.add_rows(ctx, anchor.min(row)..anchor.max(row).saturating_add(1));
             self.focus = Some(id);
+        } else if self.view == View::Age && !multi {
+            self.focus = Some(id);
+            self.selection_anchor = Some(row);
         } else {
             self.select(id, multi);
             self.selection_anchor = Some(row);
@@ -1459,7 +1603,9 @@ impl App {
     }
 
     pub fn select_results(&mut self, ctx: &Context) {
-        self.add_rows(ctx, 0..self.files.rows.ids.len());
+        if let Some(ids) = self.visible_file_rows() {
+            self.add_rows(ctx, 0..ids.len());
+        }
     }
 
     fn add_rows(&mut self, ctx: &Context, rows: std::ops::Range<usize>) {
@@ -1467,29 +1613,98 @@ impl App {
             return;
         }
         if self
-            .files
-            .rows
-            .ids
-            .get(rows.clone())
+            .visible_file_rows()
+            .and_then(|ids| ids.get(rows.clone()))
             .is_none_or(|items| items.is_empty())
         {
             return;
         }
         self.close_finder_review();
         let current = self.selected.clone();
-        let ids = self.files.rows.ids.clone();
-        if rows.len() <= 2048 && current.len() <= 4096 {
+        let age = self.view == View::Age;
+        let ids = self.file_rows_handle().expect("visible results");
+        if !age && rows.len() <= 2048 && current.len() <= 4096 {
             self.selected = current.merged(ids[rows].to_vec());
             return;
         }
+        let scan = self.scan.as_ref().expect("current scan").clone();
+        let settings = self.settings.clone();
+        let retained = self.duplicate_scope.retained.clone();
         self.selection_merge = Some(Job::spawn(ctx, "Selecting results", move |cancel, _| {
-            let selected = current.merged(ids[rows].to_vec());
-            if cancel.load(Ordering::Relaxed) {
-                Err("Selection cancelled".into())
+            let ids = if age {
+                Self::age_candidates(&scan, &settings, &retained, &ids[rows], cancel)?
             } else {
-                Ok(selected)
+                ids[rows].to_vec()
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Selection cancelled".into());
             }
+            Ok(current.merged(ids).into())
         }));
+    }
+
+    fn age_candidates(
+        scan: &Scan,
+        settings: &Settings,
+        retained: &[Id],
+        ids: &[Id],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Id>, String> {
+        let mut eligible = Vec::new();
+        for chunk in ids.chunks(256) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Selection cancelled".into());
+            }
+            eligible.extend(
+                chunk
+                    .iter()
+                    .copied()
+                    .filter(|&id| age_candidate(scan, settings, retained, id, false)),
+            );
+        }
+        Ok(eligible)
+    }
+
+    pub(crate) fn age_item_selectable(&self, id: Id) -> bool {
+        self.settings_error.is_none()
+            && self.scan.as_ref().is_some_and(|scan| {
+                age_candidate(
+                    scan,
+                    &self.settings,
+                    &self.duplicate_scope.retained,
+                    id,
+                    true,
+                )
+            })
+    }
+
+    pub(crate) fn age_actions_ready(&self) -> bool {
+        self.view != View::Age || (self.rows_current() && self.selection_merge.is_none())
+    }
+
+    pub(crate) fn choose_age_point(&mut self, id: Id, additive: bool) {
+        if !self.age_actions_ready() {
+            return;
+        }
+        self.close_finder_review();
+        self.selection_anchor = None;
+        if !additive {
+            self.selected.clear();
+            self.age_review.matches.clear();
+            self.age_review.bands = 0;
+        }
+        self.age_review.matches = self.age_review.matches.merged(vec![id]);
+        if self
+            .scan
+            .as_ref()
+            .is_some_and(|scan| !scan.index.get(id).folder)
+            && self.age_item_selectable(id)
+        {
+            self.selected.toggle(id);
+        }
+        self.age_review.mode = AgeTable::Matches;
+        self.focus = Some(id);
+        self.reveal_row = Some(id);
     }
 
     pub fn select_age_region(
@@ -1498,28 +1713,49 @@ impl App {
         spatial: Arc<open_gdu::age_index::Spatial>,
         bounds: open_gdu::age_index::Bounds,
         additive: bool,
+        band: Option<u8>,
     ) {
-        if self.view != View::Age || !self.rows_current() {
+        if self.view != View::Age || !self.age_actions_ready() {
             return;
         }
         self.close_finder_review();
         self.selection_anchor = None;
-        let current = if additive {
-            self.selected.clone()
+        let (current, matches, bands) = if additive || band.is_some() {
+            (
+                self.selected.clone(),
+                self.age_review.matches.clone(),
+                self.age_review.bands,
+            )
         } else {
-            self.selected.clear();
-            self.focus = None;
-            self.selected.clone()
+            Default::default()
         };
+        let change = band.map_or(0, |band| 1 << band);
+        let scan = self.scan.as_ref().expect("current scan").clone();
+        let settings = self.settings.clone();
+        let retained = self.duplicate_scope.retained.clone();
+        let can_select = self.settings_error.is_none();
         self.selection_merge = Some(Job::spawn(
             ctx,
             "Selecting files in chart",
             move |cancel, _| {
                 let ids = spatial.select(bounds, cancel)?;
+                let (selected, matches) = if bands & change != 0 {
+                    (current.without(ids.clone()), matches.without(ids))
+                } else {
+                    let eligible = if can_select {
+                        Self::age_candidates(&scan, &settings, &retained, &ids, cancel)?
+                    } else {
+                        Vec::new()
+                    };
+                    (current.merged(eligible), matches.merged(ids))
+                };
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Selection cancelled".into());
                 }
-                Ok(current.merged(ids))
+                Ok(SelectionChange {
+                    selected,
+                    chart: Some((matches, bands ^ change)),
+                })
             },
         ));
     }
@@ -1529,6 +1765,7 @@ impl App {
         self.selection_merge = None;
         self.selection_anchor = None;
         self.selected.clear();
+        self.age_review = AgeReview::default();
     }
 
     pub(crate) fn clear_visible_selection(&mut self) {
@@ -1581,6 +1818,16 @@ impl App {
         let Some(scan) = self.scan.clone() else {
             return;
         };
+        if self.view == View::Age
+            && let Action::Stage(id) | Action::ReviewRemoval(id, _) | Action::SelectForRemoval(id) =
+                &action
+            && (!self.age_actions_ready() || !self.age_item_selectable(*id))
+        {
+            self.status =
+                "This item is unavailable for cleanup. You can still inspect its scan evidence."
+                    .into();
+            return;
+        }
         let index = &scan.index;
         match action {
             Action::Explore(id) => self.open_explorer(index, id),
@@ -2006,7 +2253,9 @@ impl App {
     }
 
     pub fn review_selected(&mut self, ctx: &Context, method: Method) {
-        if matches!(self.view, View::Explore | View::Age) && !self.rows_current() {
+        if matches!(self.view, View::Explore | View::Age)
+            && (!self.rows_current() || !self.age_actions_ready())
+        {
             self.status = "Wait for the current results before reviewing removal.".into();
             return;
         }
@@ -2391,6 +2640,14 @@ impl App {
     }
 
     fn collect_targets(&mut self, ctx: &Context, ids: Arc<Vec<Id>>, reason: &str, manual: bool) {
+        let age_selection = self.view == View::Age;
+        if age_selection && (!self.age_actions_ready() || ids.len() > selection::BASKET_LIMIT) {
+            self.status = format!(
+                "Wait for the current results and choose up to {} items to add to Cleanup.",
+                views::commas(selection::BASKET_LIMIT)
+            );
+            return;
+        }
         if let Some(error) = &self.settings_error {
             self.status = error.clone();
             return;
@@ -2411,6 +2668,7 @@ impl App {
         };
         let settings = self.settings.clone();
         let duplicates = self.dup.clone();
+        let retained = self.duplicate_scope.retained.clone();
         let rescue_copy = self.view == View::Rescue;
         if rescue_copy && !self.rescue.approves(self, &ids) {
             return;
@@ -2438,7 +2696,9 @@ impl App {
                     }
                     if manual {
                         let node = scan.index.get(id);
-                        if !node.unsafe_name {
+                        if !node.unsafe_name
+                            && (!age_selection || age_candidate(&scan, &saved, &retained, id, true))
+                        {
                             let mut entry = Target::bookmark(
                                 scan.index.path(id),
                                 node.a.allocated,
@@ -2451,7 +2711,7 @@ impl App {
                             batch.entries.push(entry);
                         } else {
                             batch.skipped += 1;
-                            batch.issue = Some("The index contains an ambiguous path.".into());
+                            batch.issue = Some(if age_selection { "An item is now protected, a retained copy, or an ambiguous path." } else { "The index contains an ambiguous path." }.into());
                         }
                         continue;
                     }
@@ -2821,6 +3081,128 @@ impl App {
             .or_else(|| (index.roots.len() == 1).then(|| index.roots[0]))
     }
 
+    pub(crate) fn age_bands(&self) -> u8 {
+        self.age_review.bands
+    }
+    pub(crate) fn has_age_matches(&self) -> bool {
+        !self.age_review.matches.is_empty()
+    }
+    pub(crate) fn age_table(&self) -> AgeTable {
+        self.age_review.mode
+    }
+
+    pub(crate) fn set_age_table(&mut self, mode: AgeTable) {
+        if self.age_review.mode != mode {
+            self.age_review.mode = mode;
+            self.selection_anchor = None;
+            self.reveal_row = None;
+        }
+    }
+
+    fn age_table_source(&self) -> &selection::Selection {
+        if self.age_review.mode == AgeTable::Matches {
+            &self.age_review.matches
+        } else {
+            &self.selected
+        }
+    }
+
+    fn visible_file_rows_handle(&self) -> Option<&Arc<Vec<Id>>> {
+        if self.view != View::Age || self.age_review.mode == AgeTable::All {
+            return Some(&self.files.rows.ids);
+        }
+        self.projected_age_rows().map(|rows| &rows.ids)
+    }
+
+    fn projected_age_rows(&self) -> Option<&AgeRows> {
+        self.age_review
+            .projected
+            .as_ref()
+            .filter(|(mode, revision, _)| {
+                *mode == self.age_review.mode && *revision == self.age_table_source().revision
+            })
+            .map(|(_, _, rows)| rows)
+    }
+
+    fn file_rows_handle(&self) -> Option<Arc<Vec<Id>>> {
+        self.visible_file_rows_handle().cloned()
+    }
+
+    pub(crate) fn visible_file_rows(&self) -> Option<&[Id]> {
+        self.visible_file_rows_handle().map(|ids| ids.as_slice())
+    }
+
+    pub(crate) fn visible_file_groups(&self) -> (&[RowGroup], &[usize]) {
+        if self.view != View::Age || self.age_review.mode == AgeTable::All {
+            (&self.files.rows.groups, &self.files.rows.headers)
+        } else {
+            self.projected_age_rows()
+                .map_or((&[], &[]), |rows| (&rows.groups, &rows.headers))
+        }
+    }
+
+    pub(crate) fn prepare_age_table(&mut self, ctx: &Context) {
+        if !self.rows_current() || self.age_review.mode == AgeTable::All {
+            self.age_review.job = None;
+            return;
+        }
+        let selection = self.age_table_source().clone();
+        let mode = self.age_review.mode;
+        let revision = selection.revision;
+        if let Some((_, _, job)) = &mut self.age_review.job
+            && let Some(result) = job.poll()
+        {
+            let (mode, revision, _) = self.age_review.job.take().expect("polled job");
+            match result {
+                Ok(rows) => self.age_review.projected = Some((mode, revision, rows)),
+                Err(error) => self.status = error,
+            }
+        }
+        if self.visible_file_rows().is_some()
+            || self
+                .age_review
+                .job
+                .as_ref()
+                .is_some_and(|(m, r, _)| *m == mode && *r == revision)
+        {
+            return;
+        }
+        let rows = self.files.rows.ids.clone();
+        let index = self.scan.as_ref().expect("current scan").index.clone();
+        let groups = self.files.rows.groups.clone();
+        if rows.len() <= 4096 || selection.is_empty() {
+            let result = if selection.is_empty() {
+                AgeRows {
+                    ids: Arc::default(),
+                    groups: Vec::new(),
+                    headers: Vec::new(),
+                }
+            } else {
+                AgeRows::project(&index, &rows, groups, &selection, &AtomicBool::new(false))
+                    .expect("not cancelled")
+            };
+            self.age_review.projected = Some((mode, revision, result));
+        } else {
+            self.age_review.job = Some((
+                mode,
+                revision,
+                Job::spawn(ctx, "Preparing chart results", move |cancel, _| {
+                    AgeRows::project(&index, &rows, groups, &selection, cancel)
+                }),
+            ));
+        }
+    }
+
+    pub(crate) fn open_age_folder(&mut self, index: &Index, id: Id) {
+        if !self.rows_current() || !index.get(id).folder {
+            return;
+        }
+        self.set_folder(Some(id));
+        self.files.filter.within_folder = true;
+        self.files.filter.global = false;
+        self.search.clear();
+    }
+
     fn row_filter(&self) -> Option<Filter> {
         let scan = self.scan.as_ref()?;
         if !matches!(self.view, View::Explore | View::Age) {
@@ -2834,6 +3216,7 @@ impl App {
         filter.parent = self.scope_folder(&scan.index);
         filter.include_roots = filter.global;
         filter.chart = false;
+        filter.age_at = platform::unix_seconds(Some(scan.started_at));
         filter.category = self.category.or(filter.category);
         Some(filter)
     }
@@ -2865,26 +3248,51 @@ impl App {
             job.cancel();
             return;
         }
-        if self.files.requested.as_ref().is_some_and(|previous| {
+        self.selection_merge = None;
+        let previous = self
+            .files
+            .applied
+            .as_ref()
+            .or(self.files.requested.as_ref());
+        let reordered_only = previous.is_some_and(|previous| {
             let mut reordered = previous.clone();
             reordered.sort = filter.sort;
             reordered.second = filter.second;
             reordered.group = filter.group;
-            reordered != filter
-        }) {
-            self.clear_selection();
-            self.focus = self.reveal_row;
+            reordered == filter
+        });
+        let mut narrowed = None;
+        if previous.is_some() && !reordered_only {
+            if self.view == View::Age
+                && previous.is_some_and(|previous| {
+                    previous.age_at == filter.age_at && previous.date_field == filter.date_field
+                })
+            {
+                self.close_finder_review();
+                narrowed = Some((self.selected.clone(), self.age_review.matches.clone()));
+            } else {
+                self.clear_selection();
+                self.focus = self.reveal_row;
+            }
         }
         let index = self.scan.as_ref().expect("current scan").index.clone();
         let observed = self.observed_categories.clone();
+        let spatial =
+            if reordered_only && filter.date_field == open_gdu::analytics::DateField::Modified {
+                self.files.rows.spatial.clone()
+            } else {
+                None
+            };
         let verified = self.dup.clone().filter(|_| filter.duplicates_only);
         self.selection_anchor = None;
         self.files.chart_job = None;
         self.files.chart_error = None;
+        self.age_review.projected = None;
+        self.age_review.job = None;
         self.files.requested = Some(filter.clone());
         self.files.error = None;
         self.files.job = Some(Job::spawn(ctx, "Updating results", move |cancel, _| {
-            open_gdu::analytics::query_with_membership(
+            let mut rows = open_gdu::analytics::query_with_membership(
                 &index,
                 &filter,
                 (!observed.is_empty()).then_some(&*observed),
@@ -2894,7 +3302,17 @@ impl App {
                         .is_some_and(|report| report.membership.contains_key(&id))
                 },
                 cancel,
-            )
+            )?;
+            rows.spatial = spatial;
+            let narrowed = if let Some((selected, matches)) = narrowed {
+                Some((
+                    selected.restrict_to(&rows.ids, cancel)?,
+                    matches.restrict_to(&rows.ids, cancel)?,
+                ))
+            } else {
+                None
+            };
+            Ok(FileQuery { rows, narrowed })
         }));
     }
 
@@ -3074,14 +3492,39 @@ impl App {
         if let Some(result) = self.selection_merge.as_mut().and_then(Job::poll) {
             self.selection_merge = None;
             match result {
-                Ok(selection) => {
-                    self.selected = selection;
+                Ok(change) if self.rows_current() => {
+                    self.selected = change.selected;
+                    if let Some((matches, bands)) = change.chart {
+                        self.age_review.matches = matches;
+                        self.age_review.bands = bands;
+                        let mode = if self.has_age_matches() {
+                            AgeTable::Matches
+                        } else if self.selected.is_empty() {
+                            AgeTable::All
+                        } else {
+                            AgeTable::Selected
+                        };
+                        self.set_age_table(mode);
+                        self.focus = self
+                            .selected
+                            .ids()
+                            .first()
+                            .or_else(|| self.age_review.matches.ids().first())
+                            .copied();
+                        self.reveal_row = self.focus;
+                    }
                     if self.view == View::Age
                         && self.focus.is_none_or(|id| !self.selected.contains(&id))
                     {
-                        self.focus = self.selected.ids().first().copied();
+                        self.focus = self
+                            .selected
+                            .ids()
+                            .first()
+                            .or_else(|| self.age_review.matches.ids().first())
+                            .copied();
                     }
                 }
+                Ok(_) => (),
                 Err(error) => self.status = error,
             }
         }
@@ -3360,10 +3803,22 @@ impl App {
         if let Some(result) = self.files.job.as_mut().and_then(Job::poll) {
             self.files.job = None;
             match result {
-                Ok(mut rows) => {
-                    rows.observed_categories = self.observed_categories.clone();
-                    self.files.rows = rows;
+                Ok(mut query) if self.row_filter().as_ref() == self.files.requested.as_ref() => {
+                    self.files.applied.clone_from(&self.files.requested);
+                    query.rows.observed_categories = self.observed_categories.clone();
+                    self.files.rows = query.rows;
+                    if let Some((selected, matches)) = query.narrowed {
+                        self.selected = selected;
+                        self.age_review.matches = matches;
+                        self.focus = self
+                            .selected
+                            .ids()
+                            .first()
+                            .or_else(|| self.age_review.matches.ids().first())
+                            .copied();
+                    }
                 }
+                Ok(_) => self.files.requested = None,
                 Err(e) if e == "Cancelled" => self.files.requested = None,
                 Err(e) => {
                     self.files.rows = Rows::default();
@@ -3752,6 +4207,7 @@ impl App {
         });
         self.selection_merge = None;
         self.selected.remove_ranges(&ranges);
+        self.age_review.matches.remove_ranges(&ranges);
         if let Some((_, selection)) = &mut self.files.parked {
             selection.remove_ranges(&ranges);
         }
@@ -4004,10 +4460,10 @@ impl App {
                 return;
             }
             for (key, down) in [(Key::ArrowDown, true), (Key::ArrowUp, false)] {
-                if ctx.input(|i| i.key_pressed(key)) {
-                    let position = self
-                        .focus
-                        .and_then(|id| self.files.rows.ids.iter().position(|&i| i == id));
+                if ctx.input(|i| i.key_pressed(key))
+                    && let Some(ids) = self.visible_file_rows()
+                {
+                    let position = self.focus.and_then(|id| ids.iter().position(|&i| i == id));
                     let next = position.map_or(0, |n| {
                         if down {
                             n.saturating_add(1)
@@ -4015,14 +4471,9 @@ impl App {
                             n.saturating_sub(1)
                         }
                     });
-                    if let Some(&id) = self
-                        .files
-                        .rows
-                        .ids
-                        .get(next.min(self.files.rows.ids.len().saturating_sub(1)))
-                    {
+                    let row = next.min(ids.len().saturating_sub(1));
+                    if let Some(&id) = ids.get(row) {
                         let shift = ctx.input(|i| i.modifiers.shift);
-                        let row = next.min(self.files.rows.ids.len().saturating_sub(1));
                         if shift {
                             self.select_row(ctx, id, row, false, true);
                         } else {
@@ -4036,7 +4487,11 @@ impl App {
             if let Some(id) = self.focus {
                 if ctx.input(|i| i.key_pressed(Key::Enter)) {
                     if scan.index.get(id).folder {
-                        self.open_explorer(&scan.index, id);
+                        if self.view == View::Age {
+                            self.open_age_folder(&scan.index, id);
+                        } else {
+                            self.open_explorer(&scan.index, id);
+                        }
                     } else {
                         self.action(ctx, Action::Preview(id));
                     }
@@ -5250,8 +5705,13 @@ pub(crate) mod navigation_tests {
         let mut app = App::new(&ctx, vec![root], View::Explore, None);
         wait(&mut app, &ctx, 940.0, App::rows_current);
         let rows = app.files.rows.ids.clone();
-        let id = rows[0];
-        app.select_row(&ctx, id, 0, false, false);
+        let scan = app.scan.as_ref().unwrap();
+        let position = rows
+            .iter()
+            .position(|&id| scan.index.label(id) == "notes.txt")
+            .unwrap();
+        let id = rows[position];
+        app.select_row(&ctx, id, position, false, false);
         app.change_view(View::Age, &ctx);
         wait(&mut app, &ctx, 940.0, |app| {
             app.files.rows.spatial.is_some()
@@ -5276,6 +5736,140 @@ pub(crate) mod navigation_tests {
             app.rows_current() && app.files.rows.ids.is_empty()
         });
         assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn age_chart_matches_are_reviewable_and_only_eligible_rows_are_checked() {
+        use open_gdu::{age_index::Bounds, analytics::Sort, model::DAY};
+        use std::{fs, time::SystemTime};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = root.join("Nested");
+        fs::create_dir(&folder).unwrap();
+        let stamp = open_gdu::model::now();
+        let old = stamp - 400 * DAY;
+        let middle = stamp - 120 * DAY;
+        for (path, timestamp) in [
+            (root.join("ancient.txt"), old),
+            (root.join(".env"), old),
+            (root.join("linked.txt"), old),
+            (root.join("middle.txt"), middle),
+            (folder.join("recent.txt"), stamp - DAY),
+        ] {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(4096).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(timestamp as u64))
+                .unwrap();
+        }
+        fs::hard_link(root.join("linked.txt"), root.join("alias.txt")).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, vec![root.clone()], View::Age, None);
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.rows_current() && a.files.rows.spatial.is_some()
+        });
+        let scan = app.scan.as_ref().unwrap().clone();
+        let id = |name| scan.index.find(&root.join(name)).unwrap();
+        let ancient = id("ancient.txt");
+        let medium = id("middle.txt");
+        let dated = app.files.rows.spatial.clone().unwrap();
+        let all_time = |time| Bounds {
+            time,
+            bytes: [0, u64::MAX],
+        };
+
+        app.select_age_region(
+            &ctx,
+            dated.clone(),
+            all_time([i64::MIN, stamp - 365 * DAY]),
+            true,
+            Some(0),
+        );
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.age_review.bands == 1 && a.visible_file_rows().is_some()
+        });
+        let rows = app.visible_file_rows().unwrap();
+        assert!(
+            rows.contains(&ancient)
+                && rows.contains(&id(".env"))
+                && rows.contains(&id("alias.txt"))
+        );
+        assert!(!rows.contains(&medium));
+        assert_eq!(app.selected.ids(), &[ancient]);
+        assert_eq!(app.current_removal_count(), 1);
+
+        let middle_bounds = all_time([stamp - 365 * DAY + 1, stamp - 90 * DAY]);
+        app.select_age_region(&ctx, dated.clone(), middle_bounds, true, Some(1));
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.age_review.bands == 3 && a.visible_file_rows().is_some()
+        });
+        assert_eq!(app.selected.len(), 2);
+        app.set_age_table(AgeTable::Selected);
+        app.files.filter.sort = Sort::Name;
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.rows_current() && a.visible_file_rows() == Some(&[ancient, medium])
+        });
+        app.select_age_region(&ctx, dated.clone(), middle_bounds, true, Some(1));
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.age_review.bands == 1 && a.visible_file_rows().is_some()
+        });
+        assert_eq!(app.selected.ids(), &[ancient]);
+
+        app.select_age_region(&ctx, dated, all_time([i64::MIN, i64::MAX]), false, None);
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.selection_merge.is_none() && a.visible_file_rows().is_some()
+        });
+        assert!(app.visible_file_rows().unwrap().contains(&id("Nested")));
+        assert!(!app.selected.contains(&id("Nested")));
+        assert!(app.selected.contains(&id("Nested/recent.txt")));
+        app.search = "ancient.txt".into();
+        assert!(!app.age_actions_ready());
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.rows_current() && a.visible_file_rows() == Some(&[ancient])
+        });
+        assert_eq!(app.selected.ids(), &[ancient]);
+        app.review_selected(&ctx, Method::Trash);
+        wait(&mut app, &ctx, 840.0, |a| a.finder_review.is_some());
+        let review = app.finder_review.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(review.items.len(), 1);
+        assert_eq!(review.items[0].path, root.join("ancient.txt"));
+        app.close_finder_review();
+        app.bookmark_ids(&ctx, app.selected.shared_ids(), "Size over time fixture");
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.cleanup_review
+                .basket
+                .get(&root.join("ancient.txt"))
+                .is_some()
+        });
+        assert!(root.join("ancient.txt").is_file());
+        app.action(&ctx, Action::Preview(ancient));
+        wait(&mut app, &ctx, 840.0, |a| {
+            a.preview.as_ref().is_some_and(|p| p.result.is_some())
+        });
+        app.close_preview();
+        for field in [
+            open_gdu::analytics::DateField::Created,
+            open_gdu::analytics::DateField::Accessed,
+        ] {
+            app.files.filter.date_field = field;
+            wait(&mut app, &ctx, 840.0, |a| {
+                a.rows_current() && a.files.rows.spatial.is_some()
+            });
+            assert!(app.selected.is_empty());
+            let spatial = app.files.rows.spatial.clone().unwrap();
+            let limits = spatial.summary().unwrap().bounds;
+            app.select_age_region(&ctx, spatial, limits, false, None);
+            wait(&mut app, &ctx, 840.0, |a| {
+                a.age_table() == AgeTable::Matches && a.visible_file_rows().is_some()
+            });
+            assert_eq!(app.selected.ids(), &[ancient]);
+        }
+        app.clear_selection();
+        assert!(
+            app.selected.is_empty()
+                && app.age_review.bands == 0
+                && app.age_table() == AgeTable::All
+        );
     }
 
     #[test]

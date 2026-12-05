@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.2
+
+- Size over time opens chart matches in the results table, with separate views for all results and checked items. Age bands can be combined or cleared individually. Sorting and filters keep the table and selection aligned.
+- Chart and bulk selections leave protected paths, hard links and folders unchecked. Individual folder choices and cleanup actions use the existing filesystem review and confirmation checks.
+
 ## 0.13.1
 
 - Cleanup tracks validation, authorization, processing and verification per item, and reports mixed outcomes independently. Verified removals clear the basket. Failures, changed paths and ambiguous results stay available for review.
