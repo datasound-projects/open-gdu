@@ -2846,57 +2846,68 @@ fn space_age(app: &mut App, ui: &mut Ui, scan: &Scan) {
         }
     });
     app.update_rows(ui.ctx());
-    let action = full_card(ui, |ui| {
-        if let Some(error) = &app.files.chart_error {
-            ui.label(error);
-            if ui.button("Retry chart").clicked() {
-                app.files.chart_error = None;
-            }
-            return None;
-        }
-        if app.files.updating() || (app.files.rows.spatial.is_none() && app.files.error.is_none()) {
-            progress(ui, "Updating the storage map");
-            return None;
-        }
-        if app.files.error.is_some() {
-            return None;
-        }
-        plot.sync(&app.files.rows);
-        if plot.mode == AgeMode::Distribution {
-            let at = plot.age_at.unwrap_or_else(open_gdu::model::now);
-            plot.distribution(
-                ui,
-                at,
-                app.files.rows.ids.len(),
-                app.files.filter.date_field,
-                app.age_bands(),
-                app.age_actions_ready(),
-            )
-        } else if plot.mode == AgeMode::Clusters {
-            plot.clusters(
-                ui,
-                index,
-                &app.files.rows,
-                app.files.filter.date_field,
-                RelationshipSources {
-                    rules: &app.settings.workspace_rules,
-                    duplicates: app.dup.clone(),
-                    applications: app.inventory.as_deref(),
-                    inventory_failed: app.inventory_error.is_some(),
-                },
-                &app.selected,
-            )
-        } else {
-            plot.map(
-                ui,
-                index,
-                &app.selected,
-                app.files.filter.date_field,
-                &[],
-                &app.files.rows,
-            )
-        }
-    });
+    let chart_height = (ui.available_height() - 238.0).max(92.0);
+    let action = ScrollArea::vertical()
+        .id_salt("age-chart-panel")
+        .max_height(chart_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_max_height(chart_height);
+            full_card(ui, |ui| {
+                if let Some(error) = &app.files.chart_error {
+                    ui.label(error);
+                    if ui.button("Retry chart").clicked() {
+                        app.files.chart_error = None;
+                    }
+                    return None;
+                }
+                if app.files.updating()
+                    || (app.files.rows.spatial.is_none() && app.files.error.is_none())
+                {
+                    progress(ui, "Updating the storage map");
+                    return None;
+                }
+                if app.files.error.is_some() {
+                    return None;
+                }
+                plot.sync(&app.files.rows);
+                if plot.mode == AgeMode::Distribution {
+                    let at = plot.age_at.unwrap_or_else(open_gdu::model::now);
+                    plot.distribution(
+                        ui,
+                        at,
+                        app.files.rows.ids.len(),
+                        app.files.filter.date_field,
+                        app.age_bands(),
+                        app.age_actions_ready(),
+                    )
+                } else if plot.mode == AgeMode::Clusters {
+                    plot.clusters(
+                        ui,
+                        index,
+                        &app.files.rows,
+                        app.files.filter.date_field,
+                        RelationshipSources {
+                            rules: &app.settings.workspace_rules,
+                            duplicates: app.dup.clone(),
+                            applications: app.inventory.as_deref(),
+                            inventory_failed: app.inventory_error.is_some(),
+                        },
+                        &app.selected,
+                    )
+                } else {
+                    plot.map(
+                        ui,
+                        index,
+                        &app.selected,
+                        app.files.filter.date_field,
+                        &[],
+                        &app.files.rows,
+                    )
+                }
+            })
+        })
+        .inner;
     app.age_plot = Some(plot);
     let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
     match action {

@@ -530,7 +530,6 @@ impl AgePlot {
             let group = &groups[at];
             ui.label(label(cluster_summary(group, by), SILVER, 11.0));
             ui.label(label(group.evidence, MUTED, 10.5));
-            let mut member = None;
             #[cfg(target_os = "macos")]
             {
                 let count = group.members.len().min(crate::assistant::MAX_ITEMS);
@@ -540,34 +539,10 @@ impl AgePlot {
                     "Ask AI about this group…".into()
                 };
                 if ui.small_button(caption).clicked() {
-                    member = Some(PlotAction::AskMembers(group.members[..count].to_vec()));
+                    return Some(PlotAction::AskMembers(group.members[..count].to_vec()));
                 }
             }
-            ScrollArea::vertical()
-                .id_salt(("relationship-members", at))
-                .max_height(112.0)
-                .auto_shrink([false, true])
-                .show_rows(ui, 22.0, group.members.len(), |ui, range| {
-                    for &id in &group.members[range] {
-                        let path = index.path(id).to_string_lossy().escape_debug().to_string();
-                        let node = index.get(id);
-                        let title = format!(
-                            "{}  ·  {}{}",
-                            index.label(id).escape_debug(),
-                            size(node.a.counted_allocation()),
-                            if node.folder { " with contents" } else { "" }
-                        );
-                        let response = ui
-                            .selectable_label(selection.contains(&id), title)
-                            .on_hover_text(path);
-                        if response.double_clicked() {
-                            member = Some(PlotAction::Explore(id));
-                        } else if response.clicked() {
-                            member = Some(PlotAction::Click(id));
-                        }
-                    }
-                });
-            action.or(member)
+            action
         } else {
             let mut chosen = None;
             ui.label(label(
@@ -716,10 +691,12 @@ impl AgePlot {
                 }),
             ));
         }
-        let reserve = if self.mode == Mode::Clusters {
-            224.0
+        let reserve = if self.mode == Mode::Clusters && self.cluster.is_none() {
+            168.0
+        } else if self.mode == Mode::Clusters {
+            78.0
         } else {
-            115.0
+            36.0
         };
         let (rect, response) = canvas(ui, "space-age-map", self.select, reserve);
         let (viewport, region, active_region) =
@@ -1410,6 +1387,7 @@ impl AgePlot {
         });
         if let Some((origin, pan_override)) = press
             && rect.contains(origin)
+            && ui.clip_rect().contains(origin)
             && ui.ctx().layer_id_at(origin) == Some(response.layer_id)
         {
             self.drag = Some(Drag {

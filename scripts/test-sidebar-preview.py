@@ -331,6 +331,7 @@ def test(bundle, scratch, cleanup=False, screenshots=None):
                 until("Downloads  ·", prefix=True)
                 download_group = next(w["name"] for w in frame["widgets"] if w["name"].startswith("Downloads  ·"))
                 click(download_group)
+                until("Chart matches")
                 until("Select Age old.txt", absent="Select Preview test.txt")
                 until("← All groups")
                 click("← All groups")
