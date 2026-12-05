@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "open-gdu"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.3
+
+- Rename Data Science to Datasets under Explore → Developer & AI. Existing snapshots still support provider growth comparisons.
+- Includes the synchronized Size over time selection and the Cleanup Basket safety and recovery improvements detailed below.
+
 ## 0.13.2
 
 - Size over time opens chart matches and relationship-group members in the results table, with separate views for all results and checked items. Age bands can be combined or cleared individually. Sorting and filters keep the table and selection aligned.

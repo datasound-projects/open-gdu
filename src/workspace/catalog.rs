@@ -34,10 +34,19 @@ impl Module {
         match self {
             Self::Coding => "AI coding tools",
             Self::Models => "AI models",
-            Self::Data => "Data science",
+            Self::Data => "Datasets",
             Self::Projects => "Development",
             Self::Infrastructure => "Infrastructure",
         }
+    }
+
+    pub fn provider_history_key(self, provider: &str) -> String {
+        // Saved scans use the original module name in their provider keys.
+        let name = match self {
+            Self::Data => "Data science",
+            _ => self.label(),
+        };
+        format!("{name} · {provider}")
     }
 }
 
@@ -362,7 +371,7 @@ impl Catalog {
         for (&provider, bytes) in &self.providers {
             let (name, module) = self.provider(provider);
             let total = totals
-                .entry(format!("{} · {}", module.label(), name))
+                .entry(module.provider_history_key(name))
                 .or_insert(0u64);
             *total = total.saturating_add(bytes.allocated);
         }
@@ -804,6 +813,13 @@ mod tests {
         assert_eq!(report.projects[&outer].files, 2);
         assert_eq!(report.projects[&inner].files, 3);
         assert_eq!(report.modules[Module::Data as usize].files, 1);
+        assert_eq!(Module::Data.label(), "Datasets");
+        assert_eq!(
+            report
+                .provider_totals()
+                .get("Data science · Datasets and training"),
+            Some(&report.modules[Module::Data as usize].allocated)
+        );
         assert!(
             report
                 .entries

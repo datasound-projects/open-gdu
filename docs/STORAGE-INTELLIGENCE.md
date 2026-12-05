@@ -57,7 +57,7 @@ Use **Explore → Developer & AI** to browse five modules and filter by provider
 | --- | --- |
 | AI coding tools | Codex, Claude Code, Cursor, Windsurf, Gemini CLI, GitHub Copilot, Cline, Roo Code, Aider and OpenCode paths. Histories, credentials, configuration, logs, caches and extensions have separate labels. |
 | AI models | Ollama, LM Studio, Hugging Face, MLX, llama.cpp, GPT4All and PyTorch store paths. Recognizes model extensions, shared blob stores, revision references and partial download candidates. |
-| Data science | Datasets, tables, notebooks, training checkpoints and MLflow or experiment folders. |
+| Datasets | Datasets, tables, notebooks, training checkpoints and MLflow or experiment folders. |
 | Development | Git and build manifests, source, package and environment directories, build artifacts and Xcode storage. |
 | Infrastructure | Docker, Podman, local Kubernetes, virtual machines, known virtual disks and database extensions. Docker runtime figures require the separate read-only Docker query. |
 

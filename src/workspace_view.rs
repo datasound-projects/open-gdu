@@ -518,7 +518,7 @@ pub fn show(app: &mut App, ui: &mut Ui, scan: &Arc<Scan>) {
         ));
         if let Some(id) = state.provider {
             let (name, module) = data.provider(id);
-            let key = format!("{} · {name}", module.label());
+            let key = module.provider_history_key(name);
             if let Some(delta) = trend.providers.get(&key) {
                 ui.label(label(
                     format!("Provider allocation change · {}", signed_size(*delta)),
